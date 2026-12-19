@@ -1,7 +1,10 @@
 package net.imadz.monarch.persistence
 
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import akka.actor.typed.scaladsl.adapter._
+import akka.persistence.typed.PersistenceId
 import com.typesafe.config.ConfigFactory
+import net.imadz.monarch.persistence.equipment.{EquipmentEvent, EquipmentLedgerState, EquipmentSerializer}
 import net.imadz.monarch.persistence.equipment.EquipmentProtocol._
 import net.imadz.monarch.persistence.equipment.{EquipmentManager, EquipmentSerialization}
 import org.scalatest.matchers.should.Matchers
@@ -11,15 +14,22 @@ import scala.concurrent.duration._
 
 /** Issue #6 equipment manager: exact-sequence assertions, coded negatives. */
 class EquipmentManagerSpec extends ScalaTestWithActorTestKit(
-  ConfigFactory.load()) with AnyWordSpecLike with Matchers {
+  ConfigFactory.parseString(
+    """akka.persistence.journal.plugin = "akka.persistence.testkit.journal"
+      |akka.persistence.snapshot-store.plugin = "akka.persistence.no-snapshot-store"
+      |""".stripMargin)
+      .withFallback(akka.persistence.testkit.scaladsl.EventSourcedBehaviorTestKit.config)
+      .withFallback(ConfigFactory.load()))
+    with AnyWordSpecLike with Matchers with org.scalatest.concurrent.Eventually {
 
   private def settings(capacity: Int = 1000, lock: FiniteDuration = 3.minutes,
       idle: FiniteDuration = 3.days) =
     EquipmentSettings(capacityItems = capacity, quotaLock = lock,
       minQuotaLock = 10.millis, feedbackAckTimeout = 200.millis, idleDeregisterAfter = idle)
 
-  private def manager(s: EquipmentSettings) =
-    testKit.spawn(EquipmentManager[String, String]("purchase", s, _.map(_ + "-done")))
+  private def manager(s: EquipmentSettings,
+      id: PersistenceId = PersistenceId.ofUniqueId(s"equipment-${java.util.UUID.randomUUID()}")) =
+    testKit.spawn(EquipmentManager[String, String](id, "purchase", s, _.map(_ + "-done")))
 
   "equipment settings and serialization pairing" should {
     "pin reference.conf defaults exactly" in {
@@ -146,6 +156,116 @@ class EquipmentManagerSpec extends ScalaTestWithActorTestKit(
       client.expectMessageType[ReservationExpired[String, String]]
       val gone = client.expectMessageType[ClientAutoDeregistered[String, String]](5.seconds)
       gone shouldBe ClientAutoDeregistered(reg.clientId, 5)
+    }
+  }
+
+  "event-sourced ledger recovery" should {
+    "rebuild the book after restart; old delegate void, rebind re-issues fresh delegate" in {
+      val id = PersistenceId.ofUniqueId(s"equipment-${java.util.UUID.randomUUID()}")
+      val m1 = manager(settings(capacity = 10), id)
+      val client = testKit.createTestProbe[ClientCommand[String, String]]()
+      val reply = testKit.createTestProbe[Registered[String, String]]()
+      m1 ! RegisterClient("purchase", "job-r1", 10, client.ref, reply.ref)
+      val reg = reply.expectMessageType[Registered[String, String]]
+      reg.quota shouldBe 10
+      testKit.stop(m1)
+
+      val m2 = manager(settings(capacity = 10), id)
+      val state = testKit.createTestProbe[Option[ClientState]]()
+      m2 ! GetClientState(reg.clientId, state.ref)
+      state.expectMessage(Some(ClientState(reg.clientId, 10, 0, 10, 0)))
+      // rebind: same client, same reservation, fresh delegate ref
+      val reply2 = testKit.createTestProbe[Registered[String, String]]()
+      m2 ! RegisterClient("purchase", "job-r1", 10, client.ref, reply2.ref)
+      val reg2 = reply2.expectMessageType[Registered[String, String]]
+      reg2.clientId shouldBe reg.clientId
+      reg2.reservationId shouldBe reg.reservationId
+      reg2.quota shouldBe 10
+      reg2.equipmentDelegateRef.get should not be reg.equipmentDelegateRef.get
+      // and the fresh delegate actually works end to end
+      val submit = testKit.createTestProbe[SubmitReply]()
+      reg2.equipmentDelegateRef.get ! SubmitTasks(reg2.clientId, reg2.reservationId.get,
+        Seq("a", "b"), 8L, submit.ref)
+      submit.expectMessage(SubmitAccepted(2, 8L))
+      val feedback = client.expectMessageType[Feedback[String, String]]
+      feedback.ackTo ! FeedbackAck(reg2.clientId, feedback.feedbackId)
+      eventually {
+        m2 ! GetClientState(reg.clientId, state.ref)
+        state.expectMessage(Some(ClientState(reg.clientId, 10, 2, 8, 0))) // supply re-grants remaining 8
+      }
+    }
+    "expire a lock whose deadline passed while down, by absolute time" in {
+      val id = PersistenceId.ofUniqueId(s"equipment-${java.util.UUID.randomUUID()}")
+      val m1 = manager(settings(capacity = 5, lock = 400.millis), id)
+      val client = testKit.createTestProbe[ClientCommand[String, String]]()
+      val reply = testKit.createTestProbe[Registered[String, String]]()
+      m1 ! RegisterClient("purchase", "job-r2", 5, client.ref, reply.ref)
+      val reg = reply.expectMessageType[Registered[String, String]]
+      reg.quota shouldBe 5
+      testKit.stop(m1)
+      Thread.sleep(600) // deadline passes while the manager is down
+      val m2 = manager(settings(capacity = 5, lock = 400.millis), id)
+      val state = testKit.createTestProbe[Option[ClientState]]()
+      // expiry is persisted on recovery: reserved back to 0, remaining intact
+      eventually {
+        m2 ! GetClientState(reg.clientId, state.ref)
+        state.expectMessage(Some(ClientState(reg.clientId, 5, 0, 0, 0)))
+      }
+      // rebind re-grants a fresh slice instead of resurrecting the dead lock
+      val reply2 = testKit.createTestProbe[Registered[String, String]]()
+      m2 ! RegisterClient("purchase", "job-r2", 5, client.ref, reply2.ref)
+      val reg2 = reply2.expectMessageType[Registered[String, String]]
+      reg2.clientId shouldBe reg.clientId
+      reg2.quota shouldBe 5
+      reg2.reservationId should not be reg.reservationId
+    }
+    "retain in-flight occupancy after crash until coordinator reconciles" in {
+      val id = PersistenceId.ofUniqueId(s"equipment-${java.util.UUID.randomUUID()}")
+      val m1 = manager(settings(capacity = 4), id)
+      val client = testKit.createTestProbe[ClientCommand[String, String]]()
+      val reply = testKit.createTestProbe[Registered[String, String]]()
+      m1 ! RegisterClient("purchase", "job-r3", 4, client.ref, reply.ref)
+      val reg = reply.expectMessageType[Registered[String, String]]
+      val submit = testKit.createTestProbe[SubmitReply]()
+      reg.equipmentDelegateRef.get ! SubmitTasks(reg.clientId, reg.reservationId.get,
+        Seq("a", "b", "c", "d"), 16L, submit.ref)
+      submit.expectMessage(SubmitAccepted(4, 16L))
+      client.expectMessageType[Feedback[String, String]] // never acked; crash now
+      testKit.stop(m1)
+
+      val m2 = manager(settings(capacity = 4), id)
+      val state = testKit.createTestProbe[Option[ClientState]]()
+      m2 ! GetClientState(reg.clientId, state.ref)
+      // occupancy retained: not released, not fabricated complete
+      state.expectMessage(Some(ClientState(reg.clientId, 4, 0, 0, 4)))
+      val rec = testKit.createTestProbe[ReconcileReply]()
+      m2 ! ReconcileCompleted(reg.clientId, reg.reservationId.get, rec.ref)
+      rec.expectMessage(ReconcileReply(reg.clientId, reg.reservationId.get, None))
+      m2 ! GetClientState(reg.clientId, state.ref)
+      state.expectMessage(Some(ClientState(reg.clientId, 4, 4, 0, 0)))
+      // idempotent replay
+      m2 ! ReconcileCompleted(reg.clientId, reg.reservationId.get, rec.ref)
+      rec.expectMessage(ReconcileReply(reg.clientId, reg.reservationId.get, None))
+      // unknown reservation is coded, not silent
+      m2 ! ReconcileCompleted(reg.clientId, "reservation-999", rec.ref)
+      rec.expectMessage(ReconcileReply(reg.clientId, "reservation-999",
+        Some(Codes.UnknownReservation)))
+    }
+    "pin serializer id and manifest; events and state round-trip exactly" in {
+      val serializer = new EquipmentSerializer(testKit.system.toClassic
+        .asInstanceOf[akka.actor.ExtendedActorSystem])
+      serializer.identifier shouldBe 77102170
+      val event = EquipmentEvent.QuotaReserved("reservation-7", "client-3", Some("req-1"),
+        600, 2457600L, 123456789L, 123000000L)
+      serializer.manifest(event) shouldBe "EE1"
+      serializer.fromBinary(serializer.toBinary(event), "EE1") shouldBe event
+      val state = EquipmentLedgerState(
+        clients = Map("client-3" -> net.imadz.monarch.persistence.equipment.LedgerClient(
+          "client-3", "job-1", "purchase", 600, 10, 5, 999L)),
+        sequence = 7L)
+      serializer.manifest(state) shouldBe "ES1"
+      serializer.fromBinary(serializer.toBinary(state), "ES1") shouldBe state
+      intercept[IllegalArgumentException](serializer.fromBinary(Array[Byte](1), "EE9"))
     }
   }
 }

@@ -22,6 +22,13 @@ import scala.util.Try
   * to the manager. Quota is released and supply callbacks are issued solely
   * on completed, so a client that receives a SupplyRequest already holds
   * the results of the previous grant.
+  *
+  * The ledger is event-sourced (see EquipmentLedger): registration,
+  * reservation, acceptance, completion, expiry and deregistration are
+  * persisted before any reply or callback. After a crash the journal
+  * rebuilds the book; delegate/client refs do not survive and are
+  * re-issued on rebind, lock deadlines are absolute, and in-flight
+  * occupancy is retained until the coordinator reconciles it.
   */
 object EquipmentProtocol {
 
@@ -41,6 +48,9 @@ object EquipmentProtocol {
     val DeregisterInFlight = "EQUIPMENT_DEREGISTER_IN_FLIGHT"
     val SerializationBindingMissing = "EQUIPMENT_SERIALIZATION_BINDING_MISSING"
     val NoCapacity = "EQUIPMENT_NO_CAPACITY"
+    val UnknownReservation = "EQUIPMENT_UNKNOWN_RESERVATION"
+    val ReservationNotInFlight = "EQUIPMENT_RESERVATION_NOT_IN_FLIGHT"
+    val ClientNotBound = "EQUIPMENT_CLIENT_NOT_BOUND"
   }
 
   /** Defaults are explicit in equipment-reference.conf and pinned equal to
@@ -152,6 +162,15 @@ object EquipmentProtocol {
       extends ManagerCommand[T, R]
   final case class DeregisterReply(clientId: String, code: Option[String])
 
+  /** Coordinator reconciliation for an accepted reservation whose
+    * delegate died with the manager (crash): outcome was unknown and
+    * occupancy was retained. Persists TasksCompleted(reconciled=true);
+    * idempotent - a repeat after completion is a no-op success.
+    */
+  final case class ReconcileCompleted[T, R](clientId: String, reservationId: String,
+      replyTo: ActorRef[ReconcileReply]) extends ManagerCommand[T, R]
+  final case class ReconcileReply(clientId: String, reservationId: String, code: Option[String])
+
   final case class GetClientState[T, R](clientId: String, replyTo: ActorRef[Option[ClientState]])
       extends ManagerCommand[T, R]
   /** Ledger view. Invariants: remaining = total - completed;
@@ -193,7 +212,9 @@ object EquipmentProtocol {
   */
 object EquipmentSerialization {
   val RequiredWireTypes: Seq[String] = Seq(
-    "net.imadz.monarch.persistence.equipment.EquipmentProtocol$Wire")
+    "net.imadz.monarch.persistence.equipment.EquipmentProtocol$Wire",
+    "net.imadz.monarch.persistence.equipment.EquipmentEvent",
+    "net.imadz.monarch.persistence.equipment.EquipmentLedgerState")
 
   def validate(config: Config, requiredTypes: Seq[String] = RequiredWireTypes): Unit = {
     val bindings = Try(config.getConfig("akka.actor.serialization-bindings")).toOption
