@@ -248,9 +248,9 @@ object BatchCoordinator {
             case None if offer.sequence != state.nextSequence || state.records.valuesIterator.exists(_.item.itemId == offer.itemId) =>
               offer.replyTo ! Rejected("input requires the next contiguous sequence and a unique itemId"); Effect.none
             case None if state.nextSequence >= settings.maxAcceptedItems =>
-              offer.replyTo ! Rejected("finite job input capacity reached; close this job and start a new identity"); Effect.none
+              offer.replyTo ! Rejected("BATCH_JOB_CAPACITY_REACHED: configured maxAcceptedItems reached; close this job and start a new identity"); Effect.none
             case None if active(state).size >= settings.maxActiveItems || occupiedBytes(state) + offer.payload.size > settings.maxActiveBytes =>
-              offer.replyTo ! Backpressured("unsettled item/byte capacity reached"); wake(); Effect.none
+              offer.replyTo ! Backpressured("BATCH_FRONTIER_FULL: unsettled item/byte capacity reached; retry after batches settle"); wake(); Effect.none
             case None =>
               val now = System.currentTimeMillis()
               val item = Item(offer.sequence, offer.itemId, offer.payload.toVector, offer.compatibilityKey, offer.area)
@@ -300,7 +300,16 @@ object BatchCoordinator {
               (!carriedPending || claims.nonEmpty) &&
               (claims.isEmpty || items.size == allHolders.size && items.size <= area.batch.maxItems) &&
               items.forall(r => r.item.execution < area.maxExecutions && r.item.lineage.size < settings.maxTransitions) &&
-              area.batch.ready(items.size, items.map(_.acceptedAt).min, now, state.closed, pressure)
+              area.batch.ready(items.size, items.map(_.acceptedAt).min, now, state.closed, pressure) &&
+              // Exact division: a partial batch waits until upstream results
+              // are fully collected (closed, nothing active, nothing pending
+              // outside this group) so re-division by this area's capacity is
+              // exact; full batches seal immediately. If collection can
+              // never complete the job reports ClosingBlocked, never a
+              // silently mis-divided partial.
+              (!area.batch.exactDivision || items.size >= area.batch.maxItems ||
+                (state.closed && state.batches.isEmpty &&
+                  pending.forall(r => items.exists(_.item.sequence == r.item.sequence))))
           }
           // Fill available slots before polling existing children. Continuations holding
           // physical occupancy outrank new intake even while their retry deadline is pending.

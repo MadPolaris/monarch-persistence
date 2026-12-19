@@ -17,6 +17,7 @@ final case class BatchManifest(jobId: String, batchId: String, area: String, pol
 
 sealed trait BatchPolicy {
   def maxItems: Int
+  def exactDivision: Boolean
   def minItems: Int
   def maxWaitMillis: Long
   def allowPartialOnClose: Boolean
@@ -25,10 +26,17 @@ sealed trait BatchPolicy {
       (closed && allowPartialOnClose && count > 0)
 }
 object BatchPolicy {
+  /** exactDivision: a partial batch seals only once every upstream result is
+    * collected (input closed, no active batch, no pending item outside this
+    * group), so re-dividing collected results by this area's fixed capacity
+    * yields the exact division (e.g. 1000-sized upstream batches re-divided
+    * into [2000, 2000, 1500]), never a pressure- or timeout-flushed partial.
+    * Full batches seal as soon as they fill.
+    */
   final case class CountOrWait(maxItems: Int, maxWaitMillis: Long, minItems: Int = 1,
-      allowPartialOnClose: Boolean = true) extends BatchPolicy {
+      allowPartialOnClose: Boolean = true, exactDivision: Boolean = false) extends BatchPolicy {
     require(maxItems > 0 && minItems > 0 && minItems <= maxItems && maxWaitMillis >= 0,
-      "invalid batch size or window")
+      "BATCH_CAPACITY_AREA_SIZE_INVALID: batch size/minimum/window must be positive and ordered")
   }
   val single: BatchPolicy = CountOrWait(1, 0L)
   def countOrWait(maxItems: Int, maxWaitMillis: Long): BatchPolicy = CountOrWait(maxItems, maxWaitMillis)
@@ -40,7 +48,8 @@ object BatchPolicy {
 final case class AreaDefinition(id: String, policyVersion: String, batch: BatchPolicy,
     resources: Map[String, Int], parallelism: Int = 1, maxExecutions: Int = 3) {
   require(id.nonEmpty && policyVersion.nonEmpty, "area identity/version required")
-  require(parallelism > 0 && maxExecutions > 0, "area execution limits must be positive")
+  require(parallelism > 0 && maxExecutions > 0,
+    "BATCH_CAPACITY_AREA_PARALLELISM_INVALID: area parallelism/maxExecutions must be positive")
   require(resources.nonEmpty && resources.forall { case (id, count) => id.nonEmpty && count > 0 }, "positive resource bundle required")
 }
 
