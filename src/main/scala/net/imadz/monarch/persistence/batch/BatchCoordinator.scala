@@ -248,9 +248,9 @@ object BatchCoordinator {
             case None if offer.sequence != state.nextSequence || state.records.valuesIterator.exists(_.item.itemId == offer.itemId) =>
               offer.replyTo ! Rejected("input requires the next contiguous sequence and a unique itemId"); Effect.none
             case None if state.nextSequence >= settings.maxAcceptedItems =>
-              offer.replyTo ! Rejected("finite job input capacity reached; close this job and start a new identity"); Effect.none
+              offer.replyTo ! Rejected("BATCH_JOB_CAPACITY_REACHED: configured maxAcceptedItems reached; close this job and start a new identity"); Effect.none
             case None if active(state).size >= settings.maxActiveItems || occupiedBytes(state) + offer.payload.size > settings.maxActiveBytes =>
-              offer.replyTo ! Backpressured("unsettled item/byte capacity reached"); wake(); Effect.none
+              offer.replyTo ! Backpressured("BATCH_FRONTIER_FULL: unsettled item/byte capacity reached; retry after batches settle"); wake(); Effect.none
             case None =>
               val now = System.currentTimeMillis()
               val item = Item(offer.sequence, offer.itemId, offer.payload.toVector, offer.compatibilityKey, offer.area)

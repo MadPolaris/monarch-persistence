@@ -19,13 +19,20 @@ object BatchCodec {
   private[persistence] val MaxWireBytes = 4 * 1024 * 1024
   private[persistence] val MaxValueBytes = 1024 * 1024
   private[persistence] val MaxRecordBytes = 24 * 1024
-  private[persistence] val MaxRecords = 1000
-  private[persistence] val MaxItems = 100
+  // Count ceilings are sanity bounds derived from the byte budgets below;
+  // the byte envelopes (state 32 MiB, live frontier 4 MiB, manifest/completion
+  // 1 MiB, record 24 KiB) are the binding limits, enforced in both directions.
+  // Capacity itself is configuration (BatchSettings / monarch.batch): a job may
+  // accept far more than the old fixed 1000 records when its configured
+  // item/result/string shape fits the history budget, and batch size may
+  // exceed the old 100 when its payload fits the manifest budget.
+  private[persistence] val MaxRecords = MaxEnvelopeBytes / 256
+  private[persistence] val MaxItems = MaxValueBytes / 128
   private[persistence] val MaxPageItems = 100
   private val MaxAreas = 32
   private val MaxTransitions = 32
   private val MaxMetadata = 64
-  private val MaxBatches = 32
+  private[persistence] val MaxBatches = MaxActiveBytes / (16 * 1024)
   private val MaxItemBytes = 4096
   private val limits = ProtocolLimits()
 
@@ -98,7 +105,7 @@ object BatchCodec {
     text(value.id, "definition id"); text(value.version, "definition version")
     bounded(value.areas, MaxAreas, "areas", nonEmpty = true); unique(value.areas.map(_.id), "area id")
     val s = value.settings
-    require(s.maxActiveItems <= MaxItems && s.maxActiveBytes <= MaxActiveBytes, "batch active capacity exceeds schema-1 limits")
+    require(s.maxActiveItems <= MaxItems && s.maxActiveBytes <= MaxActiveBytes, "BATCH_CAPACITY_ACTIVE_EXCEEDS_CODEC: batch active capacity exceeds codec byte budgets")
     val l = s.limits
     val policy = BatchSettingsPO(maxAcceptedItems = s.maxAcceptedItems, maxActiveItems = s.maxActiveItems,
       maxActiveBytes = s.maxActiveBytes, maxItemBytes = s.maxItemBytes, maxResultBytes = s.maxResultBytes,

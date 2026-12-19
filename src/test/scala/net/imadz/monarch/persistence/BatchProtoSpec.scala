@@ -176,7 +176,8 @@ class BatchProtoSpec extends ScalaTestWithActorTestKit(
           batchId = Some(manifest.batchId))).toMap,
         batches = Map(manifest.batchId -> ActiveBatch(largeManifest)))
       roundtrip(active) shouldBe active
-      intercept[IllegalArgumentException](BatchCodec.definitionDigest(definition.copy(settings = settings.copy(maxActiveItems = 101))))
+      // 101 live items is legal configuration now, not a codec ceiling.
+      BatchCodec.definitionDigest(definition.copy(settings = settings.copy(maxActiveItems = 101))) should not be empty
     }
 
     "roundtrip every public message and deliver through every restored reply reference" in {
