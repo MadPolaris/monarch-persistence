@@ -96,6 +96,7 @@ message BatchCountOrWaitPO {
   uint32 min_items = 2;
   int64 max_wait_millis = 3;
   bool allow_partial_on_close = 4;
+  bool exact_division = 5;
 }
 message BatchAreaPO {
   string id = 1;

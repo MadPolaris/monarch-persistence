@@ -300,7 +300,16 @@ object BatchCoordinator {
               (!carriedPending || claims.nonEmpty) &&
               (claims.isEmpty || items.size == allHolders.size && items.size <= area.batch.maxItems) &&
               items.forall(r => r.item.execution < area.maxExecutions && r.item.lineage.size < settings.maxTransitions) &&
-              area.batch.ready(items.size, items.map(_.acceptedAt).min, now, state.closed, pressure)
+              area.batch.ready(items.size, items.map(_.acceptedAt).min, now, state.closed, pressure) &&
+              // Exact division: a partial batch waits until upstream results
+              // are fully collected (closed, nothing active, nothing pending
+              // outside this group) so re-division by this area's capacity is
+              // exact; full batches seal immediately. If collection can
+              // never complete the job reports ClosingBlocked, never a
+              // silently mis-divided partial.
+              (!area.batch.exactDivision || items.size >= area.batch.maxItems ||
+                (state.closed && state.batches.isEmpty &&
+                  pending.forall(r => items.exists(_.item.sequence == r.item.sequence))))
           }
           // Fill available slots before polling existing children. Continuations holding
           // physical occupancy outrank new intake even while their retry deadline is pending.

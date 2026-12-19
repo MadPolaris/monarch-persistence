@@ -106,10 +106,32 @@ object BatchSettings {
   }
 }
 
+/** Per-area fixed capacity override from `monarch.batch.areas.<area-id>`:
+  * batch size and concurrent batches (parallelism) for one area. Either may
+  * be omitted in config, keeping the definition's declared value.
+  */
+final case class AreaCapacity(batchSize: Option[Int] = None, parallelism: Option[Int] = None) {
+  require(batchSize.forall(_ > 0),
+    "BATCH_CAPACITY_AREA_SIZE_INVALID: area batch-size must be positive")
+  require(parallelism.forall(_ > 0),
+    "BATCH_CAPACITY_AREA_PARALLELISM_INVALID: area parallelism must be positive")
+}
+
 final case class BatchDefinition(id: String, version: String, areas: Vector[AreaDefinition],
     settings: BatchSettings = BatchSettings()) {
   require(id.nonEmpty && version.nonEmpty && areas.nonEmpty && areas.size <= 32 &&
     areas.map(_.id).distinct.size == areas.size, "workflow must have unique bounded areas")
+  // In-flight memory bound: only unsettled work is resident, and each
+  // in-flight item is held twice (coordinator record + area manifest copy),
+  // so resident items are bounded by copyFactor * sum(parallelism * batch
+  // size) over areas. That sum must fit the live frontier; a configuration
+  // whose areas can never concurrently fill within the frontier is rejected
+  // at construction instead of silently never reaching its declared shape.
+  require(areas.map(a => a.parallelism.toLong * a.batch.maxItems).sum <= settings.maxActiveItems,
+    "BATCH_CAPACITY_IN_FLIGHT_EXCEEDS_FRONTIER: sum over areas of parallelism*batch-size=" +
+      areas.map(a => a.parallelism.toLong * a.batch.maxItems).sum +
+      s" (resident copies x${BatchDefinition.InFlightCopyFactor}) exceeds maxActiveItems=" +
+      s"${settings.maxActiveItems}; lower area parallelism/batch-size or raise max-active-items")
   require(areas.forall(a => a.batch.maxItems <= settings.maxActiveItems &&
     a.batch.maxItems.toLong * settings.maxItemBytes <= settings.maxActiveBytes),
     "BATCH_CAPACITY_AREA_EXCEEDS_FRONTIER: capacity must accommodate every area's legal batch")
@@ -118,6 +140,69 @@ final case class BatchDefinition(id: String, version: String, areas: Vector[Area
       "raise batch size only with narrower max-item-bytes")
   val byId: Map[String, AreaDefinition] = areas.map(a => a.id -> a).toMap
   def fingerprint: String = BatchCodec.definitionDigest(this)
+
+  /** Resident in-flight item copies bound for this definition. */
+  def inFlightItemBound: Long =
+    BatchDefinition.InFlightCopyFactor *
+      areas.map(a => a.parallelism.toLong * a.batch.maxItems).sum
+}
+
+object BatchDefinition {
+  /** Coordinator record + area manifest copy of each in-flight item. */
+  val InFlightCopyFactor: Long = 2L
+
+  /** Per-area capacities declared under `monarch.batch.areas`. Unknown keys
+    * inside an area block fail closed instead of being silently ignored.
+    */
+  def areaCapacities(config: Config): Map[String, AreaCapacity] = {
+    val batch = config.getConfig(BatchSettings.ConfigPath)
+    if (!batch.hasPath("areas")) Map.empty
+    else {
+      import scala.jdk.CollectionConverters._
+      val areas = batch.getConfig("areas")
+      areas.root().keySet().asScala.toVector.sorted.map { areaId =>
+        val c = areas.getConfig(areaId)
+        val unknown = c.root().keySet().asScala.toSet -- Set("batch-size", "parallelism")
+        require(unknown.isEmpty,
+          s"BATCH_CAPACITY_AREA_CONFIG_UNKNOWN: area '$areaId' has unknown keys " +
+            unknown.toVector.sorted.mkString("[", ",", "]") +
+            "; only batch-size and parallelism are declared")
+        areaId -> AreaCapacity(
+          batchSize = if (c.hasPath("batch-size")) Some(c.getInt("batch-size")) else None,
+          parallelism = if (c.hasPath("parallelism")) Some(c.getInt("parallelism")) else None)
+      }.toMap
+    }
+  }
+
+  /** Definition with settings and per-area capacities read from config.
+    * Overrides land in the AreaDefinitions themselves, so the definition
+    * digest pins the effective shape. An override naming an undeclared area
+    * fails closed (a typo must not silently fall back to defaults); areas
+    * without an override keep their declared capacity.
+    */
+  def fromConfig(id: String, version: String, areas: Vector[AreaDefinition],
+      config: Config): BatchDefinition = {
+    val capacities = areaCapacities(config)
+    val undeclared = capacities.keySet -- areas.map(_.id).toSet
+    require(undeclared.isEmpty,
+      "BATCH_CAPACITY_AREA_UNDECLARED: monarch.batch.areas names undeclared areas " +
+        undeclared.toVector.sorted.mkString("[", ",", "]") +
+        "; declared areas are " + areas.map(_.id).mkString("[", ",", "]"))
+    val effective = areas.map { area =>
+      capacities.get(area.id) match {
+        case None => area
+        case Some(capacity) =>
+          val batch = area.batch match {
+            case p: BatchPolicy.CountOrWait => capacity.batchSize match {
+              case Some(size) => p.copy(maxItems = size, minItems = math.min(p.minItems, size))
+              case None => p
+            }
+          }
+          area.copy(batch = batch, parallelism = capacity.parallelism.getOrElse(area.parallelism))
+      }
+    }
+    BatchDefinition(id, version, effective, BatchSettings.fromConfig(config))
+  }
 }
 
 /** Host-only pure mapping: no effects in prepare/classify. Side effects execute in the child Monarch run. */

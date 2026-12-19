@@ -119,8 +119,9 @@ object BatchCodec {
     val areas = value.areas.map { area =>
       text(area.id, "area id"); text(area.policyVersion, "policy version")
       val batch = area.batch match {
-        case BatchPolicy.CountOrWait(max, wait, min, partial) => BatchAreaPO.Policy.CountOrWait(
-          BatchCountOrWaitPO(maxItems = max, minItems = min, maxWaitMillis = wait, allowPartialOnClose = partial))
+        case BatchPolicy.CountOrWait(max, wait, min, partial, exact) => BatchAreaPO.Policy.CountOrWait(
+          BatchCountOrWaitPO(maxItems = max, minItems = min, maxWaitMillis = wait,
+            allowPartialOnClose = partial, exactDivision = exact))
       }
       BatchAreaPO(id = area.id, policyVersion = area.policyVersion, policy = batch,
         resources = intsToProto(area.resources, MaxMetadata, positive = true),
