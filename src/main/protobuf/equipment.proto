@@ -1,0 +1,93 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.equipment.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Schema 1. Field/oneof numbers are durable identities; never reuse removed
+// numbers. The equipment ledger is event-sourced: these events are the
+// account book. ActorRefs (client, delegate) are runtime wiring and are
+// deliberately absent - after recovery old delegate refs are void and
+// clients rebind by resending RegisterClient with the same registrationId.
+message EquipmentClientRegisteredPO {
+  string client_id = 1;
+  string registration_id = 2;
+  string area_id = 3;
+  int32 total_work = 4;
+  int64 at_millis = 5;
+}
+message EquipmentQuotaReservedPO {
+  string reservation_id = 1;
+  string client_id = 2;
+  optional string request_id = 3;
+  int32 quota = 4;
+  int64 quota_bytes = 5;
+  int64 lock_deadline_millis = 6;
+  int64 at_millis = 7;
+}
+message EquipmentTasksAcceptedPO {
+  string reservation_id = 1;
+  string client_id = 2;
+  int32 items = 3;
+  int64 bytes = 4;
+  int64 at_millis = 5;
+}
+message EquipmentTasksCompletedPO {
+  string reservation_id = 1;
+  string client_id = 2;
+  int32 items = 3;
+  int64 bytes = 4;
+  // true when the coordinator reconciled an in-flight reservation whose
+  // delegate died with the manager; false for the normal delegate report.
+  bool reconciled = 5;
+  int64 at_millis = 6;
+}
+message EquipmentReservationExpiredPO {
+  string reservation_id = 1;
+  string client_id = 2;
+  int64 at_millis = 3;
+}
+message EquipmentClientDeregisteredPO {
+  string client_id = 1;
+  int32 abandoned_remaining = 2;
+  bool auto = 3;
+  int64 at_millis = 4;
+}
+message EquipmentEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    EquipmentClientRegisteredPO client_registered = 2;
+    EquipmentQuotaReservedPO quota_reserved = 3;
+    EquipmentTasksAcceptedPO tasks_accepted = 4;
+    EquipmentTasksCompletedPO tasks_completed = 5;
+    EquipmentReservationExpiredPO reservation_expired = 6;
+    EquipmentClientDeregisteredPO client_deregistered = 7;
+  }
+}
+message EquipmentClientPO {
+  string client_id = 1;
+  string registration_id = 2;
+  string area_id = 3;
+  int32 total_work = 4;
+  int32 completed = 5;
+  int32 in_flight = 6;
+  int64 last_activity_millis = 7;
+}
+message EquipmentReservationPO {
+  string reservation_id = 1;
+  string client_id = 2;
+  optional string request_id = 3;
+  int32 quota = 4;
+  int64 quota_bytes = 5;
+  int64 lock_deadline_millis = 6;
+  // 1 = locked, 2 = accepted (in flight), 3 = finished
+  uint32 state = 7;
+  int32 accepted_items = 8;
+  int64 accepted_bytes = 9;
+}
+message EquipmentLedgerStatePO {
+  uint32 schema_version = 1;
+  repeated EquipmentClientPO clients = 2;
+  repeated EquipmentReservationPO reservations = 3;
+  repeated string supply_cursor = 4;
+  int64 sequence = 5;
+}
