@@ -1,0 +1,1942 @@
+' Monarch Class Diagram v6 — 2026-12-20 晚（文字汇总在先，图据文字画）
+' 源文件: monarch-class-diagram-v6-2026-12-20.puml（可 diff、可再生成；HTML 由本文件渲染）
+' 依据: monarch-class-inventory-v6-2026-12-20.md（最新类清单文字汇总）
+' 三档: [已定]=Barry 亲定/明确同意  [提案]=Lora 推导待裁  [现状]=Core 0.3.0/Persistence 0.3.1/PR #7 未合并
+' 渲染: PlantUML 1.2024.7, elk 布局（smetana 在本图复杂度下崩溃, 实测）
+' 范围 [Barry 21:53 定]: 概要设计的一部分, 先只做类图; 状态图/时序图先不做
+' 修订（2026-12-20 晚 Barry 裁决）: Coordinator 改名 Scheduler（真干活的执行器）;
+' WO-11/12/13 RT-12~16 EA-10/12/16 SC-08/10/11 [已定], EA-13/14/15 [提案]
+' 修订（2026-12-20 23:04 Barry 批评, 代码已改真跑 21 PASS）: 创建 Lot/ProcessBatch/policy、
+' supply 调用、派发全在 library Scheduler[Biz,Spec,Item]; prebatch 路线入口正式节点
+' (业务只占用全局 quota), Hooks 只剩 afterFinish; 新增 LotNamingPolicy/DefaultLotNaming/
+' SalaryLotNaming/EngineAssembly/Prebatch* 类; SalaryWorkOrderHooks 无 ledger
+@startuml monarch-class-diagram-v6
+!pragma layout elk
+title Monarch 类图 v6（概要设计·类图部分）· library/业务分包 + RouteFactory 编排 [已定/提案/现状三档]
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+skinparam nodesep 50
+skinparam ranksep 60
+left to right direction
+
+package "monarch.library（library 提供）" as LIB {
+
+  package "水平切分与数据规格 [已定方向, 规格形状提案]" {
+    class "WorkOrder<Biz>" as WorkOrder <<entity>> {
+      + workOrderId : WorkOrderId
+      + biz : Biz
+      + totalWork : Long
+      + executeDate : LocalDate
+      --
+      + release() : Either[Error, Released]
+      + cancel(reason) : Either[Error, Cancelled]
+      ..
+      Biz 只是配置, 不承载结果 [已定]
+      无 tenant 必需契约 [已定]
+      参数个数未定
+    }
+    abstract class "DataSpec<Spec>" as DataSpec <<abstract>> {
+      ..
+      取数规格: 可重复执行, 稳定拿同一批 [已定]
+      抽象类型只定约束, 实现归使用方
+      类比 where 条件, 逻辑/物理分开
+    }
+    abstract class LotPartitionPolicy <<abstract>> {
+      ..
+      分 lot 策略: 子集规则客户定 [已定]
+      按时间/按 ID 切 Monarch 不知道
+    }
+    class ProcessBatchPolicy <<value>> {
+      + batchSize : Int = 5000 <<旧代码>>
+    }
+    class EquipmentAreaBatchPolicy <<value>> {
+      + batchSize : Int
+      ..
+      各工作区自己的 policy
+    }
+    class Lot <<entity>> {
+      + lotId : LotId
+      + sequence : Int
+      + itemCount : Int
+      --
+      ..
+      子 lot (children): 工单开始工作时由
+      Scheduler createLots 自然创建, 命名经
+      LotNamingPolicy [已定 23:04]
+      持数据规格, 非 20 万行数据 [已定]
+      例: 20 万/lot -> 40 个 process batch
+      现状近似 job [现状]
+    }
+    class ProcessBatch <<entity>> {
+      + logicalBatchId : BatchId
+      + itemIds : List[ItemId]
+      ..
+      无 stage 实体, 节点就是区 [RT-16 已定]
+      Scheduler createProcessBatch 创建
+      (lotId+序号拼身份) [已定 23:04]
+    }
+    class EquipmentAreaBatch <<value>> {
+      + physicalBatchId : BatchId
+      + protocol : ProtocolKind
+      + itemCount : Int
+      ..
+      一批一 SFTP 文件 / P2B HTTP 批
+      例: 1000 一批 -> 200 批
+      自带具体错误信息, 直交 classifier
+    }
+    class Item <<entity>> {
+      + itemId : ItemId
+      + originLotId : LotId
+      + sequence : Long
+      + compatibilityKey : String
+      ..
+      带来源 lot 标识 [提案]
+      合批只合并投递, 不合并身份
+    }
+    class "ItemGroup<Item>" as ItemGroup <<value>> {
+      + items : List[Item]
+      ..
+      同命运一组货 [已定概念]
+      只装 item list, 不装 outcome [已定]
+      outcome 自带组, 一串进 RouteContext
+      跨 lot 合批后可按 originLotId 拆回记账 [提案]
+    }
+  }
+
+  package "供给与回调 SPI（业务实现）[已定]" {
+    interface "FeederRepository<Spec, Item>" as Feeder <<SPI>> {
+      + count(spec : DataSpec) : Long
+      + supply(spec, lotSpec, batchPolicy, batchIndex) : ItemGroup[Item]
+      ..
+      被动: 引擎 kick off 后节点来调 [已定]
+      supply 三规格 + 第几个 process batch
+      不是 client, 不主动调 Scheduler
+      规格幂等业务负责, Monarch 发现 count
+      对不上/切片重漏带码停 [WO-11 已定]
+      查询不绑状态, 游标取数 [WO-12 已定]
+    }
+    interface "WorkOrderHooks<Biz>" as WorkOrderHooks <<SPI>> {
+      + afterFinish(order) : Future[Unit]
+      ..
+      只剩 afterFinish: 结束后非成批回调
+      无 beforeStart [已定 23:04]
+      成批处理货/结果影响路线的事项是
+      正式节点 (prebatch), 不挂 hook
+      签名/失败语义未决
+    }
+    interface LotHooks <<SPI>> {
+      + afterFinish(lotId) : Future[Unit]
+    }
+    interface "LotNamingPolicy<Biz>" as LotNamingPolicy <<SPI>> {
+      + lotId(order, index) : String
+      ..
+      lot 命名策略: library 定接口,
+      业务提供实现 (SalaryLotNaming)
+    }
+    class DefaultLotNaming <<impl>> {
+      ..
+      library 默认命名: workOrderId+序号
+      例 wo-2026-12-21-lot-0
+    }
+  }
+
+  package "编排: RouteFactory + RouteContext [已定职责, 形状提案]" {
+    interface "RouteFactory<Item, O <: Outcome[Item]>" as RouteFactory <<interface>> {
+      + next(context : RouteContext[Item, O]) : Either[RouteError, List[Decision[Item, O]]]
+      ..
+      逻辑编排唯一主人 [已定]
+      挨个 outcome 按类别答下一跳, 直派 area
+      职责不混进 area/Scheduler [已定]
+      物料调度经设备调度完成, 路线可能
+      给一组指令 [RT-13 已定]
+      outcome 兼容性归业务 protobuf [RT-12 已定]
+      v4 RouteBlueprint 改名收正, 不并存
+    }
+    class "RouteContext<Item, O>" as RouteContext <<value>> {
+      + current : NodeId
+      + history : List[Visit[Item, O]]
+      + outcomes : List[O]
+      ..
+      三件 [已定]: 当前这批货（在各 outcome
+      的 group 里）+ 加工历史（history）
+      + 本次分类结果 outcomes 一串
+      原始反馈不进来 [已定]
+      跟着货走, 不在 Scheduler 手里
+      v4 Cursor 并入此处
+    }
+    class "StaticRouteFactory<Item, O>" as StaticRouteFactory {
+      + edges : Map[(NodeId, category), DecisionTemplate]
+      ..
+      静态边表按类别查 [已定]
+      真源描述图 -> 生成实例
+      fab 动态实现形态未决
+    }
+    class NodeId <<value>> {
+      + value : String
+      ..
+      equipment area 标识
+      RouteFactory 只引用不实例化
+    }
+    class "Visit<Item, O>" as Visit <<value>> {
+      + node : NodeId
+      + outcomes : List[O]
+      ..
+      走过的一站
+    }
+    abstract class "Decision<Item, O>" as Decision <<sealed>> {
+      ..
+      下一跳五种; 工厂返回一串, 每 outcome 一个
+      无独立 Disposition 枚举 [已定删除]
+    }
+    class "Stay<Item, O>" as Stay <<value>> {
+      ..
+      监控正常原地等 feedback
+    }
+    class "MoveTo<Item, O>" as MoveTo <<value>> {
+      + next : NodeId
+      + group : ItemGroup[Item]
+      + batching : BatchingPolicy
+      ..
+      去哪 + 怎么成批 [提案]
+    }
+    class "Split<Item, O>" as Split <<value>> {
+      + branches : List[(NodeId, ItemGroup[Item])]
+      ..
+      分组分叉: 货的划分, 总量守恒
+      各组各去各的
+    }
+    class "Fork<Item, O>" as Fork <<value>> {
+      + branches : List[(NodeId, ItemGroup[Item])]
+      ..
+      并行分叉 [提案]: 同组货复制两条支路
+      业务例: 成功组一叉通知, 一叉回
+      Scheduler 成批去下一环节
+      通知只需通知, 失败重试, 不阻塞 [已定]
+      重试上限配置+超限转人工 [已定]
+      上限数值/退避未定
+    }
+    class "Exit<Item, O>" as Exit <<value>> {
+      + outcome : O
+      ..
+      带本层 Outcome 交回上一层当其输入
+      disposition 只是上一层眼里的 outcome
+    }
+    abstract class RouteError <<sealed>> {
+    }
+    class NoEdge <<value>> {
+      + node : NodeId
+      + category : String
+      ..
+      无边 fail-closed, 不许猜
+    }
+    class ConservationBroken <<value>> {
+      + expected : Int
+      + actual : Int
+      ..
+      分叉后 item 总数对不上
+    }
+    class ErasedNode <<boundary>> {
+      ..
+      异构蓝图唯一擦除点 [探针实测]
+      入口 ClassTag 逐件校验, 错类型
+      Left(ROUTE_TYPE_MISMATCH) fail-closed
+      节点内部不擦除; 采用与否待裁
+    }
+  }
+
+  package "分类: feedback -> 一串 outcome [已定]" {
+    abstract class "Feedback" as Feedback <<abstract>> {
+      ..
+      area 交回的原始事实/监控数据
+      只到 classifier 层为止 [已定]
+      量太大, 不进调度层 [已定]
+    }
+    interface "Outcome<Item>" as Outcome <<value>> {
+      + category : String
+      + group : ItemGroup[Item]
+      ..
+      一个 outcome = 一类结果 + 它那组货 [已定]
+      成功组一个/失败组一个/不确定组一个
+    }
+    interface "Classifier<Feedback, Item, O>" as Classifier <<SPI>> {
+      + classify(feedback, group) : List[O]
+      ..
+      事实->解释 [已定], 交回一串 outcome
+      每节点 Outcome 类型可不同不降格
+    }
+  }
+
+  package "调度执行与成批缓存 [已定场景, 类型提案]" {
+    class "Scheduler<Biz, Spec, Item>" as Scheduler <<entity>> {
+      --
+      + run(assembly, entryNode, spec, feeder,
+        partition, naming, routeFactory, hooks)
+      + createLots(spec, totalWork, partition, naming)
+      + createProcessBatch(lot, index, items)
+      + dispatch(assembly, nodeId, items)
+      + executeDecisions(assembly, routeFactory, decisions)
+      ..
+      原 Coordinator 改名 [已定]: 真干活的执行器,
+      收到 outcome 后把货塞进下一跳设备区,
+      不只是协调
+      work order 范围一个, 事件溯源实体 [已定]
+      创建与派发主人: run 内 count->建子 lot
+      (children)->建 policy->调 feeder supply
+      ->建 ProcessBatch->派发入口 prebatch
+      执行链: 收 outcome -> 问 RouteFactory 拿
+      下一跳 -> 向目标区 manager 申请容量 ->
+      递货给 delegate -> 设备区递进 equipment
+      -> trackIn/run/trackOut/feedback 回来
+      -> 下一跳循环到终态->afterFinish 收尾
+      定何时派, 不定去哪（去哪归 RouteFactory）
+      掌握哪些货卡在哪一锅 [已定]
+      对每个区的 manager 各注册一个
+      client session（一对多）[已定],
+      跨区 session 账本在它手里
+      实体: 独占货卡在哪/regroup buffer/窗口计时
+      无业务总量预留字段 [已定删除]
+      业务总量归业务算 [WO-13 已定]
+      创建/supply/派发全在 library,
+      业务只提供策略/接口 [已定 23:04]
+    }
+    class EngineAssembly <<value>> {
+      + registry : NodeRegistry
+      + managers : Map[String, EquipmentManager]
+      + codecs : CodecRegistry
+      ..
+      装配结果 library 形状 [已定 23:04]
+      业务组装处注册扩展, 之后创建/派发
+      全在 library; Main 只组装+trigger+探针
+    }
+    abstract class BatchingPolicy <<sealed>> {
+      ..
+      重分组/成批策略 [已定需要表达]
+      与现状 BatchPolicy.CountOrWait 同概念 [现状]
+    }
+    class Immediate <<value>> {
+      ..
+      来了就发, 不等其他 lot [已定形态]
+    }
+    class Collect <<value>> {
+      + size : Int
+      + window : FiniteDuration
+      ..
+      凑够 size 发一波, 窗口超时自己走
+      例: 等两分钟收集充值成功组
+    }
+    class RegroupBuffer <<entity>> {
+      + pending : List[ItemGroup[Item]]
+      + deadline : Option[Instant]
+      --
+      + offer(group) : Unit
+      + flush() : List[ItemGroup[Item]]
+      ..
+      Scheduler 侧缓冲区 [已定归属]
+      金融虚拟无空间, 只是内存问题
+      事件溯源 + 内存界背压拒收 [SC-08 已定]
+      形状细节未决
+    }
+    class DeviceBuffer <<entity>> {
+      + capacitySlots : Int
+      + queued : List[ItemGroup[Item]]
+      ..
+      设备区缓存: 真实存在则大小固定 [已定]
+      占物理空间, 满了天车卸不下货
+      一份在炉里, 两份在炉外排队
+    }
+    abstract class MergePolicy <<sealed>> {
+      ..
+      合批策略下发给 EquipmentArea 执行 [已定]
+      与 BatchingPolicy 不统一 [RT-15 已定]
+    }
+    class WaitAll <<value>> {
+      ..
+      进去先拆, 出来合完一起走（等齐合批）
+      部分失败处置未决
+    }
+    class PassThrough <<value>> {
+      ..
+      进去先拆, 出来一个走一个（不合）
+    }
+    class SplitMergeRecord <<entity>> {
+      + recordId : RecordId
+      + kind : Split | Merge
+      + parentBatchIds : List[BatchId]
+      + childBatchIds : List[BatchId]
+      ..
+      进出设备拆合批记录 [已定需要]
+      split/merge 分别记, 不捆绑
+      合批合回原身份 [EA-10 已定]: 子组带
+      母批标识, 合批恢复原批号, 不同母批
+      不能混, 血缘可追溯
+      归 Saga 那一块, 形状未决
+    }
+  }
+
+  package "Area 与容量协议 [现状 PR #7 + 已定]" {
+    class EquipmentArea <<entity>> {
+      + areaId : AreaId
+      + batchSize : Int
+      + parallelism : Int
+      + queue : List[ItemGroup[Item]]
+      + queueSize : Int
+      + mergePolicy : MergePolicy
+      --
+      + execute(group) : Future[Feedback]
+      + capacity() : Capacity
+      + initiateSplit(group) : List[ItemGroup[Item]]
+      + initiateMerge(groups) : ItemGroup[Item]
+      ..
+      设备区: 一片地方 + 里面所有设备
+      （机械臂/蚀刻机/天车等多种设备）
+      + 缓冲排队容量; Area 管这一片地方和
+      里面全部设备, 每次让谁干活把数据交给它
+      实体: 独占容量占用/在途/排队/设备状态
+      跨工单持久存在, 自带队列与大小界 [已定]
+      拆批/合批两个独立能力 [已定]
+      区 = equipment + 缓冲排队容量 [已定改名]
+      与 Delegate 分开: 生命周期不同 [EA-12 已定]
+      queueSize 走配置 [提案 EA-14]
+    }
+    class EquipmentManager <<entity>> {
+      + areaId : AreaId
+      + capacityItems : Long
+      + capacityBytes : Long
+      --
+      + registerClient(registrationId, totalWork) : Registered
+      + reserveCapacity(requestId, want) : Reservation
+      + reconcileCompleted(reservationId, taskIds) : Ack
+      ..
+      一个 area 的容量管家: 圈存/锁定/释放
+      控制面串行账本, 事件溯源 [现状 PR #7]
+      空闲回调 SupplyRequest 补给
+    }
+    class EquipmentDelegate <<entity>> <<transient>> {
+      + delegateRef : ActorRef
+      --
+      + submitTasks(group) : Accepted
+      + feedback(feedbackId, result) : Unit
+      ..
+      per-client 代理会话: 现创建/用完销毁
+      旧 ref 作废不复用 [现状 PR #7]
+      货经它入 area 队列, feedback 经它回递
+      feedback 一个协议多次 report,
+      交 classifier 决定 [RT-14 已定]
+    }
+    class Reservation <<entity>> {
+      + reservationId : ReservationId
+      + quotaItems : Long
+      + quotaBytes : Long
+      + lockDeadline : Instant
+      + state : ReservationState
+    }
+    class ClientSession <<entity>> {
+      + clientId : ClientId
+      + registrationId : RegistrationId
+      + totalWork : Long
+      + remainingWork : Long
+      ..
+      client = Scheduler会话身份
+      Scheduler 对每区 manager 各一份
+      session（一对多）[已定]; feeder 不是 client
+    }
+    class Capacity <<value>> {
+      + maxItems : Long
+      + maxBytes : Long
+      + parallelism : Int
+      + batchSize : Int
+      ..
+      值对象+约束, 不是实体 [提案 EA-15]
+    }
+    class Quota <<value>> {
+      + items : Long
+      + bytes : Long
+      ..
+      容量协议条数/字节额度
+      设备区容量, 非业务金融额度
+    }
+    interface "Equipment<Item, Feedback, Admission>" as Equipment <<SPI>> {
+      + trackIn(group) : Future[Either[TrackInRejection, Admission]]
+      + run(group, report) : Future[Feedback]
+      + trackOut(group, feedback) : Future[Either[TrackOutRejection, Unit]]
+      + reportState(state, freeCapacity) : Unit
+      ..
+      真干活的单元 [已定形状, 探针实测]
+      入站/出站按 fab track-in/track-out
+      一等操作: 可审计事件, 带校验, 能拒绝
+      拒绝是 Either 值, 不 throw [已定]
+      run: report 多次上报 + 最终 Feedback
+      Admission 最小集 [提案 EA-13]
+      每请求超时, 失联标不确定走查证 [EA-16 已定]
+      接口归 library, 实现归业务
+    }
+  }
+
+  package "工作项契约 [已定]" {
+    class WorkItemEnvelope <<value>> {
+      + itemId : ItemId
+      + sequence : Long
+      + compatibilityKey : String
+      + typeId : String
+      + schemaVersion : Int
+      + payload : Bytes
+      + byteCount : Long
+    }
+    interface "WorkItemCodec<T>" as Codec <<interface>> <<SPI>> {
+      + typeId : String
+      + encode(t : T) : WorkItemEnvelope
+      + decode(e : WorkItemEnvelope) : T
+    }
+  }
+}
+
+package "业务扩展 salary saving（业务侧提供, 依赖 library）" as BIZ {
+  class SalaryPlan <<example>> {
+    ..
+    存工资计划配置, 只是配置给不出分类
+    实例化: WorkOrder[SalaryPlan] 的 Biz
+    不在 library 命名空间 [已定]
+  }
+  class SalaryItem <<entity>> {
+    + userId : UserId
+    + amount : Money
+    + planId : PlanId
+    ..
+    一件货: 用户存工资计划行
+    扩展点: Item 业务形态
+  }
+  class SalaryDataSpec <<value>> {
+    ..
+    STATUS=Active AND NEXT_EXECUTION_DATE
+    =executeDate, 稳定排序可重复执行
+    实现: DataSpec<Spec>
+  }
+  class SalaryLotPartition <<value>> {
+    ..
+    按 ID 区间/兼容键切子集 [提案示例]
+    实现: LotPartitionPolicy
+  }
+  class SalaryLotNaming <<impl>> {
+    ..
+    lot 命名策略业务实现, 组装时注入
+    Scheduler 替代默认命名
+    实现: LotNamingPolicy<SalaryPlan>
+  }
+  class PrebatchFeedback <<value>> {
+    ..
+    prebatch 原始事实 (占用结果)
+    扩展点: Feedback 业务形态
+  }
+  class PrebatchOutcome <<value>> {
+    ..
+    ready/rejected 各一个 outcome, 各带组
+    扩展点: Outcome[SalaryItem] 一串进 RouteContext
+  }
+  class PrebatchAdmission <<value>> {
+    + recipeVersion : String = prebatch-v1
+    ..
+    扩展点: Admission 占位实例
+  }
+  class PrebatchEquipment <<impl>> {
+    ..
+    路线入口正式节点: 业务只做一件事--
+    run 里占用全局 quota (总额度预留),
+    其余无关 [已定 23:04]
+    实现: Equipment[SalaryItem,
+    PrebatchFeedback, PrebatchAdmission]
+  }
+  class PrebatchClassifier <<impl>> {
+    ..
+    PrebatchFeedback -> ready/rejected
+    实现: Classifier[PrebatchFeedback,
+    SalaryItem, PrebatchOutcome]
+  }
+  class SalaryFeeder <<impl>> {
+    ..
+    count 定 totalWork; supply 由 Scheduler
+    调用, 游标分页源头过滤, 三规格+批号
+    实现: FeederRepository<SalaryDataSpec, SalaryItem>
+  }
+  class TransferFeedback <<value>> {
+    ..
+    逐 item 成功/失败/不确定明细
+    扩展点: Feedback 业务形态
+  }
+  class TransferOutcome <<value>> {
+    ..
+    成功/失败/不确定各一个 outcome, 各带组
+    扩展点: Outcome[SalaryItem] 一串进 RouteContext
+  }
+  class TransferAdmission <<value>> {
+    + recipeVersion : String
+    ..
+    准入凭证带文件协议版本 [探针实测]
+    扩展点: Admission 占位实例
+  }
+  class TransferEquipment <<impl>> {
+    ..
+    提交转账: trackIn 验金额为正, run 生成
+    SFTP 文件上传拉回确认, trackOut 记录
+    实现: Equipment[SalaryItem,
+    TransferFeedback, TransferAdmission]
+  }
+  class TransferClassifier <<impl>> {
+    ..
+    TransferFeedback -> 三个 outcome
+    实现: Classifier[TransferFeedback,
+    SalaryItem, TransferOutcome]
+  }
+  class ReconfirmEquipment <<impl>> {
+    ..
+    查证区: 不确定项查证归成功/失败
+    实现: Equipment[SalaryItem,
+    ReconfirmFeedback, _]
+  }
+  class ReconfirmClassifier <<impl>> {
+    ..
+    实现: Classifier[ReconfirmFeedback,
+    SalaryItem, ReconfirmOutcome] [提案示例]
+  }
+  class P2pNotifyEquipment <<impl>> {
+    ..
+    Fork 副作用支路: 只需通知, 失败独立
+    重试, 超限转人工, 不阻塞主支路 [已定]
+    实现: Equipment[SalaryItem,
+    NotifyFeedback, _]
+  }
+  class PurchaseFeedback <<value>> {
+    ..
+    申购原始事实（受理/驳回/不确定）
+    扩展点: Feedback 业务形态
+  }
+  class PurchaseOutcome <<value>> {
+    ..
+    扩展点: Outcome[Item] 一串进 RouteContext
+  }
+  class PurchaseEquipment <<impl>> {
+    ..
+    发起申购: 文件协议与充值同构
+    错误码不同
+    实现: Equipment[SalaryItem,
+    PurchaseFeedback, _]
+  }
+  class PurchaseClassifier <<impl>> {
+    ..
+    实现: Classifier[PurchaseFeedback,
+    Item, PurchaseOutcome]
+  }
+  class SalaryRouteFactory <<config>> {
+    ..
+    异构边表实例 (Business.scala): 按类别查
+    prebatch ready->transfer, rejected->Exit
+    success->Fork(通知+Collect 成批申购)
+    failed->Exit; uncertain->verify
+    verify success->Collect 申购; notify sent->Exit
+    扩展点: StaticRouteFactory 边表实例
+    异构边表形状未决（探针）
+  }
+  class QuotaLedger <<entity>> {
+    --
+    + reserve(itemId, amount) : Either[Error, Reserved]
+    + release(itemId, stage) : Either[Error, Released]
+    ..
+    金融代销额度池, fab 可能不存在
+    PrebatchEquipment run 占用全局 quota
+    时写入, 非 Monarch 核心/不经 hook [已定]
+    带 itemId 幂等, 只算一次
+  }
+  class LedgerEntry <<entity>> {
+    + itemId : ItemId
+    + kind : Total | User
+    + amount : Money
+    + state : Reserved | Released
+  }
+  class SalaryWorkOrderHooks <<impl>> {
+    ..
+    只剩 afterFinish 非成批回调, 无 ledger
+    锁额度在 PrebatchEquipment, 不在 hook
+    实现: WorkOrderHooks<SalaryPlan>
+  }
+  class SalaryItemCodec <<impl>> {
+    ..
+    typeId=salary-item, 与 Akka serializer
+    成对注册 [探针往返实测]
+    实现: WorkItemCodec<SalaryItem>
+  }
+}
+
+' --- 依赖方向: 业务 -> library 单向 [已定]（类级边表达, 包级边 smetana 会崩） ---
+SalaryPlan ..> WorkOrder : 业务->library: Biz 实例化
+SalaryItem ..|> Item : Item 业务形态
+SalaryDataSpec ..|> DataSpec : 实现规格
+SalaryLotPartition ..|> LotPartitionPolicy : 实现策略
+SalaryFeeder ..|> Feeder : 实现供数
+TransferFeedback ..|> Feedback
+TransferEquipment ..|> Equipment : 实现 trackIn/run/trackOut
+TransferClassifier ..|> Classifier : 实现分类
+ReconfirmEquipment ..|> Equipment
+ReconfirmClassifier ..|> Classifier
+P2pNotifyEquipment ..|> Equipment
+PurchaseFeedback ..|> Feedback
+PurchaseEquipment ..|> Equipment
+PurchaseClassifier ..|> Classifier
+SalaryRouteFactory ..|> StaticRouteFactory : 异构边表实例 (Business.scala)
+SalaryWorkOrderHooks ..|> WorkOrderHooks : 实现 afterFinish
+SalaryLotNaming ..|> LotNamingPolicy : 实现命名策略
+DefaultLotNaming ..|> LotNamingPolicy : library 默认实现
+PrebatchEquipment ..|> Equipment : 入口正式节点
+PrebatchClassifier ..|> Classifier : 实现分类
+PrebatchFeedback ..|> Feedback
+PrebatchEquipment ..> PrebatchFeedback : 交回事实
+PrebatchClassifier ..> PrebatchOutcome : 分类产出一串
+SalaryItemCodec ..|> Codec : 实现 codec
+QuotaLedger "1" *-- "0..*" LedgerEntry : entries
+LedgerEntry --> "1" Item : itemId
+PrebatchEquipment ..> QuotaLedger : run 占用全局 quota
+TransferEquipment ..> TransferFeedback : 交回事实
+TransferClassifier ..> TransferOutcome : 分类产出一串
+PurchaseEquipment ..> PurchaseFeedback : 交回事实
+PurchaseClassifier ..> PurchaseOutcome : 分类产出一串
+
+' --- 水平切分创建链 [已定] ---
+WorkOrder "1" *-- "1..*" Lot : 子 lot children（Scheduler createLots, count 先行）>
+WorkOrder --> "1" DataSpec : 取数规格
+WorkOrder --> "1" LotPartitionPolicy : 分 lot 策略
+Lot --> "1" DataSpec : lot 数据规格（可重复执行）
+Lot "1" *-- "0..*" ProcessBatch : Scheduler createProcessBatch 创建>
+ProcessBatch "1" *-- "1..*" EquipmentAreaBatch : 执行时再拆 >
+ProcessBatch "1" o-- "1..*" Item : itemIds
+EquipmentAreaBatch "1" o-- "1..*" Item : items
+ItemGroup "1" o-- "1..*" Item : items
+Item --> "1" Lot : originLotId（来源血缘）
+ProcessBatch --> "1" ProcessBatchPolicy : batch policy
+EquipmentAreaBatch --> "1" EquipmentAreaBatchPolicy : 工作区 policy
+
+' --- feeder 被动 (Scheduler 调用 supply) + afterFinish hook + 命名策略 [已定] ---
+Feeder ..> ItemGroup : supply 产出（Scheduler 调用）
+Feeder ..> DataSpec : 按规格取数
+WorkOrder ..> WorkOrderHooks : afterFinish 回调
+Lot ..> LotHooks : afterFinish 回调
+LotNamingPolicy ..> WorkOrder : lotId(order, index)
+
+' --- 编排主线: context -> RouteFactory -> Decision [已定] ---
+RouteContext --> "0..*" ItemGroup : 各 outcome 的组
+RouteContext --> "1" NodeId : current（在哪站）
+RouteContext *-- "0..*" Visit : 加工历史
+Visit --> "1" NodeId : node
+RouteFactory ..> RouteContext : next(context) 读三件
+RouteFactory ..> Decision : 回答下一跳
+RouteFactory ..> RouteError : Left（fail-closed）
+StaticRouteFactory ..|> RouteFactory : 静态实现
+Stay --|> Decision
+MoveTo --|> Decision
+Split --|> Decision
+Fork --|> Decision
+Exit --|> Decision
+NoEdge --|> RouteError
+ConservationBroken --|> RouteError
+MoveTo --> "1" NodeId : next（直派 equipment area）
+MoveTo --> "1" ItemGroup : group
+MoveTo --> "1" BatchingPolicy : batching（怎么成批）
+Split --> "1..*" NodeId : branches 目标
+Split --> "1..*" ItemGroup : branches 分组
+Fork --> "1..*" NodeId : 并行支路目标
+Fork --> "1" ItemGroup : 同组复制
+NodeId ..> EquipmentArea : 标识 area（areaId）
+
+' --- 分类链 [已定] ---
+EquipmentArea ..> Feedback : execute 交回原始事实
+EquipmentDelegate ..> Feedback : feedback 回递
+EquipmentAreaBatch ..> Feedback : 自带错误信息
+Feedback ..> Classifier : classify 入参（到此为止）
+Classifier ..> RouteContext : 一串 outcome 写进 context
+EquipmentArea ..> Classifier : 结果事实交分类
+
+' --- Scheduler 执行派发 [已定场景] ---
+Scheduler ..> EngineAssembly : run/dispatch 读装配 (registry/managers/codecs)
+Scheduler ..> LotNamingPolicy : createLots 命名子 lot
+Scheduler ..> Feeder : count/supply 调用（业务只实现接口）
+Scheduler ..> Lot : createLots 创建子 lot (children)
+Scheduler ..> ProcessBatch : createProcessBatch 创建
+Scheduler ..> ProcessBatchPolicy : 建 policy
+Scheduler ..> RouteContext : 每组货的 context 随组
+Scheduler ..> RouteFactory : 每组问下一跳（去哪）
+Scheduler "1" *-- "0..*" RegroupBuffer : 内存缓冲区（何时派）
+Scheduler "1" -- "1..*" ClientSession : 每区 manager 各一份 session（一对多）
+Scheduler ..> SplitMergeRecord : 一级拆合记账
+RegroupBuffer ..> BatchingPolicy : 按策略 flush
+RegroupBuffer o-- "0..*" ItemGroup : pending（几锅卡在哪）
+Immediate --|> BatchingPolicy
+Collect --|> BatchingPolicy
+WaitAll --|> MergePolicy
+PassThrough --|> MergePolicy
+EquipmentArea --> "1" MergePolicy : 下发执行
+
+' --- 三者连通: 谁管容量/谁是代理/货经谁的手 [已定要求] ---
+EquipmentManager "1" -- "1" EquipmentArea : 管这个 area 的容量账
+Scheduler ..> EquipmentManager : ① register/reserve 申请容量圈存
+EquipmentManager "1" *-- "0..*" EquipmentDelegate : ② 分容量 quota 时现创建/用完销毁
+Reservation "1" -- "0..1" EquipmentDelegate : ② grantedRef 随圈存下发
+Scheduler ..> EquipmentDelegate : ③ submitTasks 递货给 delegate
+EquipmentDelegate ..> EquipmentArea : ③ 验 chunk≤容量 quota 后入 area 队列
+EquipmentArea "1" *-- "0..1" DeviceBuffer : 设备缓存（物理空间时）
+DeviceBuffer o-- "0..*" ItemGroup : 炉外排队
+EquipmentArea --> "1..*" Equipment : ④ dispatch 派批 -> trackIn/run/trackOut >
+Equipment ..> EquipmentArea : ④ run report 多次 + trackOut 交回
+Equipment ..> EquipmentArea : ④ reportState 状态/可用容量上报
+EquipmentDelegate --> "1" Equipment : delegatesTo（一个 delegate 一个 equipment）>
+EquipmentDelegate ..> Scheduler : ⑤ feedback 先给 Scheduler, Ack 后才报 manager
+Scheduler ..> EquipmentArea : 递货进下一跳设备区（经 delegate 入队列）
+Scheduler ..> Equipment : 递进 equipment 干活, feedback 回 Scheduler
+EquipmentManager "1" -- "0..*" ClientSession : 多个 Scheduler 可注册同一 manager
+EquipmentManager "1" -- "0..*" Reservation : grants
+ClientSession "1" -- "0..*" Reservation : holds
+EquipmentManager --> "1" Capacity : configuredBy
+EquipmentArea --> "1" Capacity : boundedBy（队列满背压/拒收）
+Reservation --> "1" Quota : 容量 quota
+EquipmentDelegate ..> SplitMergeRecord : 二级拆批记账
+EquipmentArea ..> SplitMergeRecord : initiateSplit/Merge 分别记账
+SplitMergeRecord ..> EquipmentAreaBatch : parent/child 批血缘
+SplitMergeRecord ..> ItemGroup : 合批分组血缘
+EquipmentArea ..> EquipmentAreaBatch : 执行物理批
+PrebatchEquipment ..> QuotaLedger : 入口占用全局 quota（业务侧）
+
+' --- 工作项契约 ---
+Item ..> WorkItemEnvelope : 编码为
+Codec ..> WorkItemEnvelope : encode/decode
+EquipmentDelegate ..> WorkItemEnvelope : 只见 envelope
+
+legend right
+  范围: 概要设计的一部分, 先只做类图;
+  状态图/时序图先不做 [Barry 21:53 定]。
+  泛型参数标在类名上; 业务类为具体化
+  （非泛型）, 具体参数写在类体扩展点行。
+  ----
+  分包 [已定]: monarch.library 提供机制与 SPI;
+  业务扩展 salary saving 完整展开（配置/货/
+  规格/feeder/命名策略/各节点 Equipment+
+  Classifier（含 prebatch）/边表实例/
+  afterFinish hook/codec）, 每类标扩展点。
+  依赖单向业务->library, library 不知道
+  SalaryPlan/业务总量/tenant。
+  ----
+  改名 [已定]: ExternalArea->EquipmentArea
+  （区=equipment+缓冲排队容量）;
+  PhysicalBatch->EquipmentAreaBatch（按区
+  容量切批）; LogicalBatch->ProcessBatch
+  （流程层批管身份, 设备区批管容量）。
+  ----
+  编排 [已定]: 规划是逻辑编排层面的事, 只归
+  RouteFactory; area 只管干活与本地拆合,
+  Scheduler（原 Coordinator, work order 范围
+  一个, 事件溯源）是真干活的执行器: 收
+  outcome->问 RouteFactory->向 manager 申请
+  容量->递货 delegate->区递进 equipment->
+  feedback 回来循环到终态; 对每区 manager
+  各注册一个 client session（一对多）。
+  RouteContext 三件: 当前这批货（在各
+  outcome 的 group 里）+加工历史+本次
+  分类 outcomes 一串, 跟着货走; 一个
+  outcome=一类结果+它那组货 [已定]。
+  原始反馈只到 classifier。
+  ----
+  Equipment [已定更强形状]: track-in/track-out
+  一等操作, 可审计事件带校验能拒绝（Either
+  值不 throw）, 中间 run 真正运行（report
+  多次+最终 Feedback）; Admission 占位可带
+  recipeVersion。接口归 library, 实现归业务。
+  三者连通: EquipmentArea 是地方（队列/状态,
+  跨工单持久）; EquipmentManager 管容量账
+  （一个区一个, 多 Scheduler 可注册）;
+  EquipmentDelegate 是 per-client 代理会话
+  （现创建/销毁/旧 ref 作废, 一个 delegate
+  一个 equipment）, 货经 delegate 入 area
+  队列, feedback 经 delegate 回 Scheduler,
+  Ack 后才报 manager 发下一份。
+  约束: Σlocked+ΣinFlight ≤ capacity（双维）;
+  chunk ≤ 容量 quota; offered=accepted+rejected;
+  Split 总量守恒; 合批只合并投递。
+  ----
+  泛型探针 [实测]: 能工作但擦除躲不掉只能
+  收敛——异构蓝图擦除收敛 ErasedNode 一处
+  入口校验 fail-closed; history 异构 outcome
+  静默 unknown 风险; codec 注册表往返可工作。
+  ----
+  已删除: CompositeArea（编排不进 area）;
+  Disposition 枚举; Area 接口 [提案];
+  RouteBlueprint/Cursor 改名不并存。
+  实体判据: 独占什么状态, 答不上不进类图。
+  ----
+  成批: 三 lot 成功率各约三分之一, 直递批太小;
+  Immediate 立即发, Collect 等窗口凑够/超时走。
+  两级拆合: 一级 Scheduler, 二级设备区;
+  拆/合独立能力; MergePolicy WaitAll/PassThrough。
+  业务示例流转: 入口 prebatch 只占用全局
+  quota, ready->transfer 三分, uncertain
+  ->verify, success Fork（通知+Collect
+  成批申购）, failed Exit。创建/supply/
+  派发全在 Scheduler, hook 只 afterFinish。
+  ----
+  现状: Core 0.3.0 无 job/batch/area/equipment;
+  Persistence 0.3.1 area 静态定义,
+  BatchPolicy.CountOrWait 已有; equipment 协议
+  PR #7 已实现未合并。本图为目标形 v6。
+  ----
+  裁决 [已定]: WO-11/12/13、RT-12~16、
+  EA-10/12/16、SC-08; SC-10 message
+  transport 与 SC-11 embedding contract
+  槽位已定排后。EA-13/14/15 [提案]。
+  未决: 异构边表 Any/分片、history 审计/回读、
+  Admission 最小集细节、DataSpec/Feeder 再探、
+  buffer 形状细节、两级拆接口、拆合记录
+  归 Saga、泛化是否成立、queueSize 配置细节、
+  通知重试数值/退避、规格形状、动态图形态、
+  hook 签名、WorkOrder 参数个数。
+endlegend
+@enduml
+
+@startuml monarch-workorder-v6
+!pragma layout elk
+title Monarch 类图 v6 · 模块一 工单管理（概要设计·类图部分）
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+left to right direction
+
+class "WorkOrder<Biz>" as WorkOrder <<entity>> {
+      + workOrderId : WorkOrderId
+      + biz : Biz
+      + totalWork : Long
+      + executeDate : LocalDate
+      --
+      + release() : Either[Error, Released]
+      + cancel(reason) : Either[Error, Cancelled]
+      ..
+      Biz 只是配置, 不承载结果 [已定]
+      无 tenant 必需契约 [已定]
+      参数个数未定
+    }
+
+class Lot <<entity>> {
+      + lotId : LotId
+      + sequence : Int
+      + itemCount : Int
+      --
+      ..
+      子 lot (children): 工单开始工作时由
+      Scheduler createLots 自然创建, 命名经
+      LotNamingPolicy [已定 23:04]
+      持数据规格, 非 20 万行数据 [已定]
+      例: 20 万/lot -> 40 个 process batch
+      现状近似 job [现状]
+    }
+
+class ProcessBatch <<entity>> {
+      + logicalBatchId : BatchId
+      + itemIds : List[ItemId]
+      ..
+      无 stage 实体, 节点就是区 [RT-16 已定]
+      Scheduler createProcessBatch 创建
+      (lotId+序号拼身份) [已定 23:04]
+    }
+
+class EquipmentAreaBatch <<value>> {
+      + physicalBatchId : BatchId
+      + protocol : ProtocolKind
+      + itemCount : Int
+      ..
+      一批一 SFTP 文件 / P2B HTTP 批
+      例: 1000 一批 -> 200 批
+      自带具体错误信息, 直交 classifier
+    }
+
+class Item <<entity>> {
+      + itemId : ItemId
+      + originLotId : LotId
+      + sequence : Long
+      + compatibilityKey : String
+      ..
+      带来源 lot 标识 [提案]
+      合批只合并投递, 不合并身份
+    }
+
+class "ItemGroup<Item>" as ItemGroup <<value>> {
+      + items : List[Item]
+      ..
+      同命运一组货 [已定概念]
+      只装 item list, 不装 outcome [已定]
+      outcome 自带组, 一串进 RouteContext
+      跨 lot 合批后可按 originLotId 拆回记账 [提案]
+    }
+
+abstract class "DataSpec<Spec>" as DataSpec <<abstract>> {
+      ..
+      取数规格: 可重复执行, 稳定拿同一批 [已定]
+      抽象类型只定约束, 实现归使用方
+      类比 where 条件, 逻辑/物理分开
+    }
+
+abstract class LotPartitionPolicy <<abstract>> {
+      ..
+      分 lot 策略: 子集规则客户定 [已定]
+      按时间/按 ID 切 Monarch 不知道
+    }
+
+class ProcessBatchPolicy <<value>> {
+      + batchSize : Int = 5000 <<旧代码>>
+    }
+
+class EquipmentAreaBatchPolicy <<value>> {
+      + batchSize : Int
+      ..
+      各工作区自己的 policy
+    }
+
+interface "FeederRepository<Spec, Item>" as Feeder <<SPI>> {
+      + count(spec : DataSpec) : Long
+      + supply(spec, lotSpec, batchPolicy, batchIndex) : ItemGroup[Item]
+      ..
+      被动: 引擎 kick off 后节点来调 [已定]
+      supply 三规格 + 第几个 process batch
+      不是 client, 不主动调 Scheduler
+      规格幂等业务负责, Monarch 发现 count
+      对不上/切片重漏带码停 [WO-11 已定]
+      查询不绑状态, 游标取数 [WO-12 已定]
+    }
+
+interface "WorkOrderHooks<Biz>" as WorkOrderHooks <<SPI>> {
+      + afterFinish(order) : Future[Unit]
+      ..
+      只剩 afterFinish: 结束后非成批回调
+      无 beforeStart [已定 23:04]
+      成批处理货/结果影响路线的事项是
+      正式节点 (prebatch), 不挂 hook
+      签名/失败语义未决
+    }
+
+interface LotHooks <<SPI>> {
+      + afterFinish(lotId) : Future[Unit]
+    }
+
+interface "LotNamingPolicy<Biz>" as LotNamingPolicy <<SPI>> {
+      + lotId(order, index) : String
+      ..
+      lot 命名策略: library 定接口,
+      业务提供实现 (SalaryLotNaming)
+    }
+
+class DefaultLotNaming <<impl>> {
+      ..
+      library 默认命名: workOrderId+序号
+      例 wo-2026-12-21-lot-0
+    }
+
+class SalaryPlan <<example>> {
+    ..
+    存工资计划配置, 只是配置给不出分类
+    实例化: WorkOrder[SalaryPlan] 的 Biz
+    不在 library 命名空间 [已定]
+  }
+
+class SalaryItem <<entity>> {
+    + userId : UserId
+    + amount : Money
+    + planId : PlanId
+    ..
+    一件货: 用户存工资计划行
+    扩展点: Item 业务形态
+  }
+
+class SalaryDataSpec <<value>> {
+    ..
+    STATUS=Active AND NEXT_EXECUTION_DATE
+    =executeDate, 稳定排序可重复执行
+    实现: DataSpec<Spec>
+  }
+
+class SalaryLotPartition <<value>> {
+    ..
+    按 ID 区间/兼容键切子集 [提案示例]
+    实现: LotPartitionPolicy
+  }
+
+class SalaryLotNaming <<impl>> {
+    ..
+    lot 命名策略业务实现, 组装时注入
+    Scheduler 替代默认命名
+    实现: LotNamingPolicy<SalaryPlan>
+  }
+
+class PrebatchEquipment <<impl>> {
+    ..
+    路线入口正式节点: 业务只占用全局
+    quota, 其余无关 [已定 23:04]
+    实现: Equipment[SalaryItem,
+    PrebatchFeedback, PrebatchAdmission]
+  }
+
+class PrebatchClassifier <<impl>> {
+    ..
+    ready/rejected 各带组
+    实现: Classifier[PrebatchFeedback,
+    SalaryItem, PrebatchOutcome]
+  }
+
+class SalaryFeeder <<impl>> {
+    ..
+    count 定 totalWork; supply 由 Scheduler
+    调用, 游标分页源头过滤, 三规格+批号
+    实现: FeederRepository<SalaryDataSpec, SalaryItem>
+  }
+
+class QuotaLedger <<entity>> {
+    --
+    + reserve(itemId, amount) : Either[Error, Reserved]
+    + release(itemId, stage) : Either[Error, Released]
+    ..
+    金融代销额度池, fab 可能不存在
+    PrebatchEquipment run 占用全局 quota
+    时写入, 非 Monarch 核心/不经 hook [已定]
+    带 itemId 幂等, 只算一次
+  }
+
+class LedgerEntry <<entity>> {
+    + itemId : ItemId
+    + kind : Total | User
+    + amount : Money
+    + state : Reserved | Released
+  }
+
+class SalaryWorkOrderHooks <<impl>> {
+    ..
+    只剩 afterFinish 非成批回调, 无 ledger
+    锁额度在 PrebatchEquipment, 不在 hook
+    实现: WorkOrderHooks<SalaryPlan>
+  }
+
+SalaryPlan ..> WorkOrder : 业务->library: Biz 实例化
+SalaryItem ..|> Item : Item 业务形态
+SalaryDataSpec ..|> DataSpec : 实现规格
+SalaryLotPartition ..|> LotPartitionPolicy : 实现策略
+SalaryFeeder ..|> Feeder : 实现供数
+SalaryWorkOrderHooks ..|> WorkOrderHooks : 实现 afterFinish
+SalaryLotNaming ..|> LotNamingPolicy : 实现命名策略
+DefaultLotNaming ..|> LotNamingPolicy : library 默认实现
+QuotaLedger "1" *-- "0..*" LedgerEntry : entries
+LedgerEntry --> "1" Item : itemId
+PrebatchEquipment ..> QuotaLedger : run 占用全局 quota
+WorkOrder "1" *-- "1..*" Lot : 子 lot children（Scheduler createLots, count 先行）>
+WorkOrder --> "1" DataSpec : 取数规格
+WorkOrder --> "1" LotPartitionPolicy : 分 lot 策略
+Lot --> "1" DataSpec : lot 数据规格（可重复执行）
+Lot "1" *-- "0..*" ProcessBatch : Scheduler createProcessBatch 创建>
+ProcessBatch "1" *-- "1..*" EquipmentAreaBatch : 执行时再拆 >
+ProcessBatch "1" o-- "1..*" Item : itemIds
+EquipmentAreaBatch "1" o-- "1..*" Item : items
+ItemGroup "1" o-- "1..*" Item : items
+Item --> "1" Lot : originLotId（来源血缘）
+ProcessBatch --> "1" ProcessBatchPolicy : batch policy
+EquipmentAreaBatch --> "1" EquipmentAreaBatchPolicy : 工作区 policy
+Feeder ..> ItemGroup : supply 产出（Scheduler 调用）
+Feeder ..> DataSpec : 按规格取数
+WorkOrder ..> WorkOrderHooks : afterFinish 回调
+Lot ..> LotHooks : afterFinish 回调
+LotNamingPolicy ..> WorkOrder : lotId(order, index)
+
+legend right
+  工单管理: 工单定义/三级切分/可重复取数/
+  被动供数 (Scheduler 调 supply)/prebatch
+  占用全局 quota/afterFinish hook/身份血缘。
+  创建子 lot (children) 在 Scheduler,
+  命名经 LotNamingPolicy。
+  泛型: WorkOrder<Biz>, ItemGroup<Item>,
+  DataSpec<Spec>, FeederRepository<Spec,Item>;
+  业务类为具体化（非泛型）。
+endlegend
+@enduml
+
+
+@startuml monarch-route-v6
+!pragma layout elk
+title Monarch 类图 v6 · 模块二 工艺路线管理（概要设计·类图部分）
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+left to right direction
+
+interface "RouteFactory<Item, O <: Outcome[Item]>" as RouteFactory <<interface>> {
+      + next(context : RouteContext[Item, O]) : Either[RouteError, List[Decision[Item, O]]]
+      ..
+      逻辑编排唯一主人 [已定]
+      挨个 outcome 按类别答下一跳, 直派 area
+      职责不混进 area/Scheduler [已定]
+      物料调度经设备调度完成, 路线可能
+      给一组指令 [RT-13 已定]
+      outcome 兼容性归业务 protobuf [RT-12 已定]
+      v4 RouteBlueprint 改名收正, 不并存
+    }
+
+class "RouteContext<Item, O>" as RouteContext <<value>> {
+      + current : NodeId
+      + history : List[Visit[Item, O]]
+      + outcomes : List[O]
+      ..
+      三件 [已定]: 当前这批货（在各 outcome
+      的 group 里）+ 加工历史（history）
+      + 本次分类结果 outcomes 一串
+      原始反馈不进来 [已定]
+      跟着货走, 不在 Scheduler 手里
+      v4 Cursor 并入此处
+    }
+
+class "StaticRouteFactory<Item, O>" as StaticRouteFactory {
+      + edges : Map[(NodeId, category), DecisionTemplate]
+      ..
+      静态边表按类别查 [已定]
+      真源描述图 -> 生成实例
+      fab 动态实现形态未决
+    }
+
+class NodeId <<value>> {
+      + value : String
+      ..
+      equipment area 标识
+      RouteFactory 只引用不实例化
+    }
+
+class "Visit<Item, O>" as Visit <<value>> {
+      + node : NodeId
+      + outcomes : List[O]
+      ..
+      走过的一站
+    }
+
+abstract class "Decision<Item, O>" as Decision <<sealed>> {
+      ..
+      下一跳五种; 工厂返回一串, 每 outcome 一个
+      无独立 Disposition 枚举 [已定删除]
+    }
+
+class "Stay<Item, O>" as Stay <<value>> {
+      ..
+      监控正常原地等 feedback
+    }
+
+class "MoveTo<Item, O>" as MoveTo <<value>> {
+      + next : NodeId
+      + group : ItemGroup[Item]
+      + batching : BatchingPolicy
+      ..
+      去哪 + 怎么成批 [提案]
+    }
+
+class "Split<Item, O>" as Split <<value>> {
+      + branches : List[(NodeId, ItemGroup[Item])]
+      ..
+      分组分叉: 货的划分, 总量守恒
+      各组各去各的
+    }
+
+class "Fork<Item, O>" as Fork <<value>> {
+      + branches : List[(NodeId, ItemGroup[Item])]
+      ..
+      并行分叉 [提案]: 同组货复制两条支路
+      业务例: 成功组一叉通知, 一叉回
+      Scheduler 成批去下一环节
+      通知只需通知, 失败重试, 不阻塞 [已定]
+      重试上限配置+超限转人工 [已定]
+      上限数值/退避未定
+    }
+
+class "Exit<Item, O>" as Exit <<value>> {
+      + outcome : O
+      ..
+      带本层 Outcome 交回上一层当其输入
+      disposition 只是上一层眼里的 outcome
+    }
+
+abstract class RouteError <<sealed>> {
+    }
+
+class NoEdge <<value>> {
+      + node : NodeId
+      + category : String
+      ..
+      无边 fail-closed, 不许猜
+    }
+
+class ConservationBroken <<value>> {
+      + expected : Int
+      + actual : Int
+      ..
+      分叉后 item 总数对不上
+    }
+
+class ErasedNode <<boundary>> {
+      ..
+      异构蓝图唯一擦除点 [探针实测]
+      入口 ClassTag 逐件校验, 错类型
+      Left(ROUTE_TYPE_MISMATCH) fail-closed
+      节点内部不擦除; 采用与否待裁
+    }
+
+abstract class "Feedback" as Feedback <<abstract>> {
+      ..
+      area 交回的原始事实/监控数据
+      只到 classifier 层为止 [已定]
+      量太大, 不进调度层 [已定]
+    }
+
+interface "Outcome<Item>" as Outcome <<value>> {
+      + category : String
+      + group : ItemGroup[Item]
+      ..
+      一个 outcome = 一类结果 + 它那组货 [已定]
+      成功组一个/失败组一个/不确定组一个
+    }
+    interface "Classifier<Feedback, Item, O>" as Classifier <<SPI>> {
+      + classify(feedback, group) : List[O]
+      ..
+      事实->解释 [已定], 交回一串 outcome
+      每节点 Outcome 类型可不同不降格
+    }
+
+class PrebatchFeedback <<value>> {
+    ..
+    prebatch 原始事实 (占用全局 quota 结果)
+    扩展点: Feedback 业务形态
+  }
+
+class PrebatchOutcome <<value>> {
+    ..
+    ready/rejected 各一个 outcome, 各带组
+    扩展点: Outcome[SalaryItem] 一串进 RouteContext
+  }
+
+class PrebatchClassifier <<impl>> {
+    ..
+    实现: Classifier[PrebatchFeedback,
+    SalaryItem, PrebatchOutcome]
+  }
+
+class TransferFeedback <<value>> {
+    ..
+    逐 item 成功/失败/不确定明细
+    扩展点: Feedback 业务形态
+  }
+
+class TransferOutcome <<value>> {
+    ..
+    成功/失败/不确定各一个 outcome, 各带组
+    扩展点: Outcome[SalaryItem] 一串进 RouteContext
+  }
+
+class TransferClassifier <<impl>> {
+    ..
+    TransferFeedback -> 三个 outcome
+    实现: Classifier[TransferFeedback,
+    SalaryItem, TransferOutcome]
+  }
+
+class ReconfirmClassifier <<impl>> {
+    ..
+    实现: Classifier[ReconfirmFeedback,
+    SalaryItem, ReconfirmOutcome] [提案示例]
+  }
+
+class PurchaseFeedback <<value>> {
+    ..
+    申购原始事实（受理/驳回/不确定）
+    扩展点: Feedback 业务形态
+  }
+
+class PurchaseOutcome <<value>> {
+    ..
+    扩展点: Outcome[Item] 一串进 RouteContext
+  }
+
+class PurchaseClassifier <<impl>> {
+    ..
+    实现: Classifier[PurchaseFeedback,
+    Item, PurchaseOutcome]
+  }
+
+class SalaryRouteFactory <<config>> {
+    ..
+    异构边表实例 (Business.scala): 按类别查
+    prebatch ready->transfer, rejected->Exit
+    success->Fork(通知+Collect 成批申购)
+    failed->Exit; uncertain->verify
+    verify success->Collect 申购; notify sent->Exit
+    扩展点: StaticRouteFactory 边表实例
+    异构边表形状未决（探针）
+  }
+
+abstract class BatchingPolicy <<sealed>> {
+      ..
+      重分组/成批策略 [已定需要表达]
+      与现状 BatchPolicy.CountOrWait 同概念 [现状]
+    }
+
+PrebatchFeedback ..|> Feedback
+PrebatchClassifier ..|> Classifier : 实现分类
+PrebatchClassifier ..> PrebatchOutcome : 分类产出一串
+TransferFeedback ..|> Feedback
+TransferClassifier ..|> Classifier : 实现分类
+ReconfirmClassifier ..|> Classifier
+PurchaseFeedback ..|> Feedback
+PurchaseClassifier ..|> Classifier
+SalaryRouteFactory ..|> StaticRouteFactory : 边表实例
+TransferClassifier ..> TransferOutcome : 分类产出一串
+PurchaseClassifier ..> PurchaseOutcome : 分类产出一串
+RouteContext --> "1" NodeId : current（在哪站）
+RouteContext *-- "0..*" Visit : 加工历史
+Visit --> "1" NodeId : node
+RouteFactory ..> RouteContext : next(context) 读三件
+RouteFactory ..> Decision : 回答下一跳
+RouteFactory ..> RouteError : Left（fail-closed）
+StaticRouteFactory ..|> RouteFactory : 静态实现
+Stay --|> Decision
+MoveTo --|> Decision
+Split --|> Decision
+Fork --|> Decision
+Exit --|> Decision
+NoEdge --|> RouteError
+ConservationBroken --|> RouteError
+MoveTo --> "1" NodeId : next（直派 equipment area）
+MoveTo --> "1" BatchingPolicy : batching（怎么成批）
+Split --> "1..*" NodeId : branches 目标
+Fork --> "1..*" NodeId : 并行支路目标
+Feedback ..> Classifier : classify 入参（到此为止）
+Classifier ..> RouteContext : 一串 outcome 写进 context
+
+legend right
+  工艺路线管理: 下一跳只归 RouteFactory;
+  RouteContext 三件跟着货走, outcomes 一串;
+  Fork 复制; 无边 fail-closed; 擦除收敛
+  ErasedNode 一处。泛型: RouteFactory/
+  RouteContext/Decision<Item,O>,
+  Classifier<Feedback,Item,O> 一串 outcome。
+endlegend
+@enduml
+
+
+@startuml monarch-equipmentarea-v6
+!pragma layout elk
+title Monarch 类图 v6 · 模块三 设备区管理（概要设计·类图部分）
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+left to right direction
+
+class EquipmentArea <<entity>> {
+      + areaId : AreaId
+      + batchSize : Int
+      + parallelism : Int
+      + queue : List[ItemGroup[Item]]
+      + queueSize : Int
+      + mergePolicy : MergePolicy
+      --
+      + execute(group) : Future[Feedback]
+      + capacity() : Capacity
+      + initiateSplit(group) : List[ItemGroup[Item]]
+      + initiateMerge(groups) : ItemGroup[Item]
+      ..
+      设备区: 一片地方 + 里面所有设备
+      （机械臂/蚀刻机/天车等多种设备）
+      + 缓冲排队容量; Area 管这一片地方和
+      里面全部设备, 每次让谁干活把数据交给它
+      实体: 独占容量占用/在途/排队/设备状态
+      跨工单持久存在, 自带队列与大小界 [已定]
+      拆批/合批两个独立能力 [已定]
+      区 = equipment + 缓冲排队容量 [已定改名]
+      与 Delegate 分开: 生命周期不同 [EA-12 已定]
+      queueSize 走配置 [提案 EA-14]
+    }
+
+interface "Equipment<Item, Feedback, Admission>" as Equipment <<SPI>> {
+      + trackIn(group) : Future[Either[TrackInRejection, Admission]]
+      + run(group, report) : Future[Feedback]
+      + trackOut(group, feedback) : Future[Either[TrackOutRejection, Unit]]
+      + reportState(state, freeCapacity) : Unit
+      ..
+      真干活的单元 [已定形状, 探针实测]
+      入站/出站按 fab track-in/track-out
+      一等操作: 可审计事件, 带校验, 能拒绝
+      拒绝是 Either 值, 不 throw [已定]
+      run: report 多次上报 + 最终 Feedback
+      Admission 最小集 [提案 EA-13]
+      每请求超时, 失联标不确定走查证 [EA-16 已定]
+      接口归 library, 实现归业务
+    }
+
+class EquipmentManager <<entity>> {
+      + areaId : AreaId
+      + capacityItems : Long
+      + capacityBytes : Long
+      --
+      + registerClient(registrationId, totalWork) : Registered
+      + reserveCapacity(requestId, want) : Reservation
+      + reconcileCompleted(reservationId, taskIds) : Ack
+      ..
+      一个 area 的容量管家: 圈存/锁定/释放
+      控制面串行账本, 事件溯源 [现状 PR #7]
+      空闲回调 SupplyRequest 补给
+    }
+
+class EquipmentDelegate <<entity>> <<transient>> {
+      + delegateRef : ActorRef
+      --
+      + submitTasks(group) : Accepted
+      + feedback(feedbackId, result) : Unit
+      ..
+      per-client 代理会话: 现创建/用完销毁
+      旧 ref 作废不复用 [现状 PR #7]
+      货经它入 area 队列, feedback 经它回递
+      feedback 一个协议多次 report,
+      交 classifier 决定 [RT-14 已定]
+    }
+
+class Reservation <<entity>> {
+      + reservationId : ReservationId
+      + quotaItems : Long
+      + quotaBytes : Long
+      + lockDeadline : Instant
+      + state : ReservationState
+    }
+
+class ClientSession <<entity>> {
+      + clientId : ClientId
+      + registrationId : RegistrationId
+      + totalWork : Long
+      + remainingWork : Long
+      ..
+      client = Scheduler会话身份
+      Scheduler 对每区 manager 各一份
+      session（一对多）[已定]; feeder 不是 client
+    }
+
+class Capacity <<value>> {
+      + maxItems : Long
+      + maxBytes : Long
+      + parallelism : Int
+      + batchSize : Int
+      ..
+      值对象+约束, 不是实体 [提案 EA-15]
+    }
+
+class Quota <<value>> {
+      + items : Long
+      + bytes : Long
+      ..
+      容量协议条数/字节额度
+      设备区容量, 非业务金融额度
+    }
+
+class DeviceBuffer <<entity>> {
+      + capacitySlots : Int
+      + queued : List[ItemGroup[Item]]
+      ..
+      设备区缓存: 真实存在则大小固定 [已定]
+      占物理空间, 满了天车卸不下货
+      一份在炉里, 两份在炉外排队
+    }
+
+abstract class MergePolicy <<sealed>> {
+      ..
+      合批策略下发给 EquipmentArea 执行 [已定]
+      与 BatchingPolicy 不统一 [RT-15 已定]
+    }
+
+class WaitAll <<value>> {
+      ..
+      进去先拆, 出来合完一起走（等齐合批）
+      部分失败处置未决
+    }
+
+class PassThrough <<value>> {
+      ..
+      进去先拆, 出来一个走一个（不合）
+    }
+
+class WorkItemEnvelope <<value>> {
+      + itemId : ItemId
+      + sequence : Long
+      + compatibilityKey : String
+      + typeId : String
+      + schemaVersion : Int
+      + payload : Bytes
+      + byteCount : Long
+    }
+
+interface "WorkItemCodec<T>" as Codec <<interface>> <<SPI>> {
+      + typeId : String
+      + encode(t : T) : WorkItemEnvelope
+      + decode(e : WorkItemEnvelope) : T
+    }
+
+class PrebatchAdmission <<value>> {
+    + recipeVersion : String = prebatch-v1
+    ..
+    扩展点: Admission 占位实例
+  }
+
+class PrebatchEquipment <<impl>> {
+    ..
+    路线入口正式节点: 业务只做一件事--
+    run 里占用全局 quota, 其余无关
+    实现: Equipment[SalaryItem,
+    PrebatchFeedback, PrebatchAdmission]
+  }
+
+class TransferAdmission <<value>> {
+    + recipeVersion : String
+    ..
+    准入凭证带文件协议版本 [探针实测]
+    扩展点: Admission 占位实例
+  }
+
+class TransferEquipment <<impl>> {
+    ..
+    提交转账: trackIn 验金额为正, run 生成
+    SFTP 文件上传拉回确认, trackOut 记录
+    实现: Equipment[SalaryItem,
+    TransferFeedback, TransferAdmission]
+  }
+
+class ReconfirmEquipment <<impl>> {
+    ..
+    查证区: 不确定项查证归成功/失败
+    实现: Equipment[SalaryItem,
+    ReconfirmFeedback, _]
+  }
+
+class P2pNotifyEquipment <<impl>> {
+    ..
+    Fork 副作用支路: 只需通知, 失败独立
+    重试, 超限转人工, 不阻塞主支路 [已定]
+    实现: Equipment[SalaryItem,
+    NotifyFeedback, _]
+  }
+
+class PurchaseEquipment <<impl>> {
+    ..
+    发起申购: 文件协议与充值同构
+    错误码不同
+    实现: Equipment[SalaryItem,
+    PurchaseFeedback, _]
+  }
+
+class SalaryItemCodec <<impl>> {
+    ..
+    typeId=salary-item, 与 Akka serializer
+    成对注册 [探针往返实测]
+    实现: WorkItemCodec<SalaryItem>
+  }
+
+class "ItemGroup<Item>" as ItemGroup <<value>> {
+      + items : List[Item]
+      ..
+      同命运一组货 [已定概念]
+      只装 item list, 不装 outcome [已定]
+      outcome 自带组, 一串进 RouteContext
+      跨 lot 合批后可按 originLotId 拆回记账 [提案]
+    }
+
+TransferEquipment ..|> Equipment : 实现 trackIn/run/trackOut
+ReconfirmEquipment ..|> Equipment
+P2pNotifyEquipment ..|> Equipment
+PrebatchEquipment ..|> Equipment : 入口正式节点 (只占用全局 quota)
+PurchaseEquipment ..|> Equipment
+SalaryItemCodec ..|> Codec : 实现 codec
+WaitAll --|> MergePolicy
+PassThrough --|> MergePolicy
+EquipmentArea --> "1" MergePolicy : 下发执行
+EquipmentManager "1" -- "1" EquipmentArea : 管这个 area 的容量账
+EquipmentManager "1" *-- "0..*" EquipmentDelegate : ② 分容量 quota 时现创建/用完销毁
+Reservation "1" -- "0..1" EquipmentDelegate : ② grantedRef 随圈存下发
+EquipmentDelegate ..> EquipmentArea : ③ 验 chunk≤容量 quota 后入 area 队列
+EquipmentArea "1" *-- "0..1" DeviceBuffer : 设备缓存（物理空间时）
+DeviceBuffer o-- "0..*" ItemGroup : 炉外排队
+EquipmentArea --> "1..*" Equipment : ④ dispatch 派批 -> trackIn/run/trackOut >
+Equipment ..> EquipmentArea : ④ run report 多次 + trackOut 交回
+Equipment ..> EquipmentArea : ④ reportState 状态/可用容量上报
+EquipmentDelegate --> "1" Equipment : delegatesTo（一个 delegate 一个 equipment）>
+EquipmentManager "1" -- "0..*" ClientSession : 多个 Scheduler 可注册同一 manager
+EquipmentManager "1" -- "0..*" Reservation : grants
+ClientSession "1" -- "0..*" Reservation : holds
+EquipmentManager --> "1" Capacity : configuredBy
+EquipmentArea --> "1" Capacity : boundedBy（队列满背压/拒收）
+Reservation --> "1" Quota : 容量 quota
+Codec ..> WorkItemEnvelope : encode/decode
+EquipmentDelegate ..> WorkItemEnvelope : 只见 envelope
+
+legend right
+  设备区管理: 区=equipment+缓冲容量;
+  manager 管容量账, delegate 是 per-client
+  代理, equipment track-in/run/track-out
+  一等操作。泛型: Equipment<Item,Feedback,
+  Admission>, WorkItemCodec<T>。
+endlegend
+@enduml
+
+
+@startuml monarch-scheduling-v6
+!pragma layout elk
+title Monarch 类图 v6 · 模块四 调度执行（概要设计·类图部分）
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+left to right direction
+
+class "Scheduler<Biz, Spec, Item>" as Scheduler <<entity>> {
+      --
+      + run(assembly, entryNode, spec, feeder,
+        partition, naming, routeFactory, hooks)
+      + createLots(spec, totalWork, partition, naming)
+      + createProcessBatch(lot, index, items)
+      + dispatch(assembly, nodeId, items)
+      + executeDecisions(assembly, routeFactory, decisions)
+      ..
+      原 Coordinator 改名 [已定]: 真干活的执行器,
+      收到 outcome 后把货塞进下一跳设备区,
+      不只是协调
+      work order 范围一个, 事件溯源实体 [已定]
+      创建与派发主人: run 内 count->建子 lot
+      (children)->建 policy->调 feeder supply
+      ->建 ProcessBatch->派发入口 prebatch
+      执行链: 收 outcome -> 问 RouteFactory 拿
+      下一跳 -> 向目标区 manager 申请容量 ->
+      递货给 delegate -> 设备区递进 equipment
+      -> trackIn/run/trackOut/feedback 回来
+      -> 下一跳循环到终态->afterFinish 收尾
+      定何时派, 不定去哪（去哪归 RouteFactory）
+      掌握哪些货卡在哪一锅 [已定]
+      对每个区的 manager 各注册一个
+      client session（一对多）[已定],
+      跨区 session 账本在它手里
+      实体: 独占货卡在哪/regroup buffer/窗口计时
+      无业务总量预留字段 [已定删除]
+      业务总量归业务算 [WO-13 已定]
+      创建/supply/派发全在 library,
+      业务只提供策略/接口 [已定 23:04]
+    }
+
+class EngineAssembly <<value>> {
+      + registry : NodeRegistry
+      + managers : Map[String, EquipmentManager]
+      + codecs : CodecRegistry
+      ..
+      装配结果 library 形状 [已定 23:04]
+      业务组装处注册扩展, 之后创建/派发
+      全在 library; Main 只组装+trigger+探针
+    }
+
+abstract class BatchingPolicy <<sealed>> {
+      ..
+      重分组/成批策略 [已定需要表达]
+      与现状 BatchPolicy.CountOrWait 同概念 [现状]
+    }
+
+class Immediate <<value>> {
+      ..
+      来了就发, 不等其他 lot [已定形态]
+    }
+
+class Collect <<value>> {
+      + size : Int
+      + window : FiniteDuration
+      ..
+      凑够 size 发一波, 窗口超时自己走
+      例: 等两分钟收集充值成功组
+    }
+
+class RegroupBuffer <<entity>> {
+      + pending : List[ItemGroup[Item]]
+      + deadline : Option[Instant]
+      --
+      + offer(group) : Unit
+      + flush() : List[ItemGroup[Item]]
+      ..
+      Scheduler 侧缓冲区 [已定归属]
+      金融虚拟无空间, 只是内存问题
+      事件溯源 + 内存界背压拒收 [SC-08 已定]
+      形状细节未决
+    }
+
+class SplitMergeRecord <<entity>> {
+      + recordId : RecordId
+      + kind : Split | Merge
+      + parentBatchIds : List[BatchId]
+      + childBatchIds : List[BatchId]
+      ..
+      进出设备拆合批记录 [已定需要]
+      split/merge 分别记, 不捆绑
+      合批合回原身份 [EA-10 已定]: 子组带
+      母批标识, 合批恢复原批号, 不同母批
+      不能混, 血缘可追溯
+      归 Saga 那一块, 形状未决
+    }
+
+abstract class MergePolicy <<sealed>> {
+      ..
+      合批策略下发给 EquipmentArea 执行 [已定]
+      与 BatchingPolicy 不统一 [RT-15 已定]
+    }
+
+class WaitAll <<value>> {
+      ..
+      进去先拆, 出来合完一起走（等齐合批）
+      部分失败处置未决
+    }
+
+class PassThrough <<value>> {
+      ..
+      进去先拆, 出来一个走一个（不合）
+    }
+
+class "ItemGroup<Item>" as ItemGroup <<value>> {
+      + items : List[Item]
+      ..
+      同命运一组货 [已定概念]
+      只装 item list, 不装 outcome [已定]
+      outcome 自带组, 一串进 RouteContext
+      跨 lot 合批后可按 originLotId 拆回记账 [提案]
+    }
+
+class "RouteContext<Item, O>" as RouteContext <<value>> {
+      + current : NodeId
+      + history : List[Visit[Item, O]]
+      + outcomes : List[O]
+      ..
+      三件 [已定]: 当前这批货（在各 outcome
+      的 group 里）+ 加工历史（history）
+      + 本次分类结果 outcomes 一串
+      原始反馈不进来 [已定]
+      跟着货走, 不在 Scheduler 手里
+      v4 Cursor 并入此处
+    }
+
+abstract class "Decision<Item, O>" as Decision <<sealed>> {
+      ..
+      下一跳五种; 工厂返回一串, 每 outcome 一个
+      无独立 Disposition 枚举 [已定删除]
+    }
+
+class ClientSession <<entity>> {
+      + clientId : ClientId
+      + registrationId : RegistrationId
+      + totalWork : Long
+      + remainingWork : Long
+      ..
+      client = Scheduler会话身份
+      Scheduler 对每区 manager 各一份
+      session（一对多）[已定]; feeder 不是 client
+    }
+
+RouteContext --> "0..*" ItemGroup : 各 outcome 的组
+Scheduler ..> EngineAssembly : run/dispatch 读装配
+Scheduler ..> RouteContext : 每组货的 context 随组
+Scheduler "1" *-- "0..*" RegroupBuffer : 内存缓冲区（何时派）
+Scheduler "1" -- "1..*" ClientSession : 每区 manager 各一份 session（一对多）
+Scheduler ..> SplitMergeRecord : 一级拆合记账
+RegroupBuffer ..> BatchingPolicy : 按策略 flush
+RegroupBuffer o-- "0..*" ItemGroup : pending（几锅卡在哪）
+Immediate --|> BatchingPolicy
+Collect --|> BatchingPolicy
+WaitAll --|> MergePolicy
+PassThrough --|> MergePolicy
+SplitMergeRecord ..> ItemGroup : 合批分组血缘
+
+class EquipmentManager <<entity>> {
+      ..
+      目标区容量管家（模块三）
+    }
+class EquipmentDelegate <<entity>> <<transient>> {
+      ..
+      per-client 代理会话（模块三）
+    }
+class EquipmentArea <<entity>> {
+      ..
+      一片地方+多种设备（模块三）
+    }
+interface "Equipment<Item, Feedback, Admission>" as Equipment <<SPI>> {
+      ..
+      trackIn/run/trackOut（模块三）
+    }
+class RouteFactory <<interface>> {
+      ..
+      答下一跳（模块二）
+    }
+Scheduler ..> RouteFactory : 收 outcome 后问下一跳
+Scheduler ..> EquipmentManager : 申请容量
+Scheduler ..> EquipmentDelegate : 递货
+Scheduler ..> EquipmentArea : 货进下一跳设备区
+Scheduler ..> Equipment : 设备区递进干活
+EquipmentDelegate ..> Scheduler : feedback 回递, Ack 后补给
+Equipment ..> Scheduler : feedback 回来, 下一跳循环
+
+legend right
+  调度执行: Scheduler<Biz,Spec,Item> work
+  order 范围一个, 创建 Lot/ProcessBatch/
+  policy、supply 调用、派发全在它手里,
+  业务只提供策略/接口; 跨 lot 攒批
+  RegroupBuffer; 对每区 manager 各一
+  client session（一对多）。装配形状
+  EngineAssembly (library)。
+endlegend
+@enduml
+
+
+@startuml monarch-cross-module-v6
+!pragma layout elk
+title Monarch 类图 v6 · 跨模块关系图（只画模块间边/接口/数据流）
+skinparam defaultFontName "PingFang SC, Microsoft YaHei, sans-serif"
+skinparam shadowing false
+left to right direction
+
+package "模块一 工单管理" {
+  component "WorkOrder<Biz>\n子 Lot (children) / ProcessBatch\nLotNamingPolicy/DefaultLotNaming" as M1
+  component "FeederRepository<Spec, Item>\nWorkOrderHooks / LotHooks (afterFinish only)" as M1SPI
+}
+package "模块二 工艺路线管理" {
+  component "RouteFactory<Item, O>\nRouteContext / List[Decision]" as M2
+  component "Classifier<Feedback, Item, O>\nOutcome[Item] 一串" as M2SPI
+}
+package "模块三 设备区管理" {
+  component "EquipmentArea / EquipmentManager\nEquipmentDelegate" as M3
+  component "Equipment<Item, Feedback, Admission>\nWorkItemCodec<T>" as M3SPI
+}
+package "模块四 调度执行" {
+  component "Scheduler<Biz, Spec, Item>（work order 范围一个）\n创建/supply/派发 + RegroupBuffer\nEngineAssembly（library 形状）" as M4
+}
+package "业务扩展 salary saving" {
+  component "SalaryPlan / SalaryItem / SalaryFeeder / SalaryLotNaming\n各节点 Equipment+Classifier（含 prebatch 只占用全局 quota）\nSalaryRouteFactory 异构边表 (Business.scala) / QuotaLedger" as BIZ
+}
+
+M4 --> M1 : Scheduler 创建子 Lot/ProcessBatch（策略归业务）
+M4 --> M1SPI : Scheduler 调 count/supply（feeder 被动）
+M1SPI --> M3 : supply 产出经 delegate 入区队列（入口 prebatch）
+M2 --> M4 : next(context) 回答一串 Decision（去哪）
+M4 --> M2 : 带 RouteContext 问下一跳
+M4 --> M3 : 申请容量, 递货 delegate 进下一跳设备区
+M3 --> M2SPI : Feedback 交分类
+M2SPI --> M2 : 一串 outcome 写进 RouteContext
+M3 --> M4 : feedback 先给 Scheduler, Ack 后补给
+M1 ..> BIZ : afterFinish 回调非成批事项
+BIZ ..> M1SPI : 实现 feeder/规格/命名策略/afterFinish hook
+BIZ ..> M2SPI : 实现 classifier/边表
+BIZ ..> M3SPI : 实现 equipment/codec
+
+legend right
+  只画模块间边、接口与数据流, 不重复
+  模块内部细节（见四张模块图）。
+  依赖: 调度依赖路线（问下一跳）与设备区
+  （派货）; 路线不依赖调度/设备区实现,
+  只引用 NodeId; 设备区不依赖路线;
+  工单子 lot 由 Scheduler 创建。业务依赖 library SPI,
+  library 不依赖业务。
+endlegend
+@enduml
+
