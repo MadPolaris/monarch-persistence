@@ -372,15 +372,37 @@ object ControlPlaneActor {
       }
     }
 
-    private def handleStuckTimerTick(state: ControlPlaneState): CpEf = {
-      val ignore = ctx.system.ignoreRef[Either[RejectCode, UpdateAuthoritativeGeneration]]
-      handleMarkStuck(state, MarkRotationStuckCommand(ignore))
-    }
+    private def handleStuckTimerTick(state: ControlPlaneState): CpEf =
+      onThresholdOrRearm(state, RotationPhase.RotationInitiated, settings.rotationStuckThreshold, StuckTimerKey, StuckTimerTick) {
+        val ignore = ctx.system.ignoreRef[Either[RejectCode, UpdateAuthoritativeGeneration]]
+        handleMarkStuck(state, MarkRotationStuckCommand(ignore))
+      }
 
-    private def handleEscalateTimerTick(state: ControlPlaneState): CpEf = {
-      val ignore = ctx.system.ignoreRef[Either[RejectCode, ControlPlaneView]]
-      handleEscalate(state, EscalateRotationCommand(ignore))
-    }
+    private def handleEscalateTimerTick(state: ControlPlaneState): CpEf =
+      onThresholdOrRearm(state, RotationPhase.RotationStuck, settings.rotationEscalateThreshold, EscalateTimerKey, EscalateTimerTick) {
+        val ignore = ctx.system.ignoreRef[Either[RejectCode, ControlPlaneView]]
+        handleEscalate(state, EscalateRotationCommand(ignore))
+      }
+
+    private def onThresholdOrRearm(
+        state: ControlPlaneState,
+        expectedPhase: RotationPhase,
+        threshold: FiniteDuration,
+        key: Any,
+        tick: ControlPlaneCommand
+    )(onElapsed: => CpEf): CpEf =
+      state.barrierMeta match {
+        case Some(meta) if meta.barrier.phase == expectedPhase =>
+          val elapsed = clock().toEpochMilli - meta.initiatedAtMillis
+          if (elapsed < threshold.toMillis) {
+            timers.startSingleTimer(key, tick, math.max(1L, threshold.toMillis - elapsed).millis)
+            Effect.none
+          } else {
+            onElapsed
+          }
+        case _ =>
+          Effect.none
+      }
 
     private def handleResignTimerTick(state: ControlPlaneState): CpEf = {
       state.barrierMeta.foreach(meta => resignAndBroadcast(state.ledger, meta.barrier.pendingAreas))

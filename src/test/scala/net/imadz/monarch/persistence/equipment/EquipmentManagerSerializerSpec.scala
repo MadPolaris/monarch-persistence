@@ -140,13 +140,13 @@ class EquipmentManagerSerializerSpec
         EquipmentManagerEvent.AreaPrepareFailedAccounted(
           eab1,
           CoreRejectCodes.retryable("UNIT_BUSY"),
-          PrepareFailureAction.RedispatchInArea(1, 0),
+          PrepareFailureAction.RedispatchInArea(1, 2),
           1400L
         ),
         EquipmentManagerEvent.AreaPrepareFailedAccounted(
           eab1,
           CoreRejectCodes.harmless("BAD_PARAM"),
-          PrepareFailureAction.ReleaseAndReturnSameStep(25L, 4096L, Vector.empty),
+          PrepareFailureAction.ReleaseAndReturnSameStep(25L, 4096L, Vector(pb1, pb2)),
           1500L
         ),
         EquipmentManagerEvent.AreaPrepareFailedAccounted(

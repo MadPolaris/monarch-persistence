@@ -310,12 +310,25 @@ class EquipmentManagerSpec
       pull(mgr, eq1, grouped = true, custom = Some(droppedBatch)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
 
-      // Custom builder returning fabricated unknown processBatchId is also rejected fail-closed
+      // Custom builder returning duplicate processBatchId (matching cohort.size) is rejected fail-closed
+      val dupPbBuilder: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort => {
+        val h = cohort.head
+        Right(
+          Vector(
+            PulledBatchDescriptor(EquipmentAreaBatchId("dup-1"), h.processBatchId, h.workOrderId, h.lotId, h.originalLotId, h.itemCount, h.amountMinor),
+            PulledBatchDescriptor(EquipmentAreaBatchId("dup-2"), h.processBatchId, h.workOrderId, h.lotId, h.originalLotId, h.itemCount, h.amountMinor)
+          )
+        )
+      }
+      pull(mgr, eq1, grouped = true, custom = Some(dupPbBuilder)) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+
+      // Custom builder returning distinct fabricated unknown processBatchIds is also rejected fail-closed
       val fabricatedBuilder: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
-        Right(cohort.map { e =>
+        Right(cohort.zipWithIndex.map { case (e, idx) =>
           PulledBatchDescriptor(
-            EquipmentAreaBatchId("fab"),
-            ProcessBatchId("pb-fabricated"),
+            EquipmentAreaBatchId(s"fab-$idx"),
+            ProcessBatchId(s"pb-fabricated-$idx"),
             e.workOrderId,
             e.lotId,
             e.originalLotId,
@@ -461,6 +474,20 @@ class EquipmentManagerSpec
       prepareFailed(mgr, pd2.equipmentAreaBatchId, CoreRejectCodes.dangerousKeepAlive("D2")).toOption.get
       snapshotOf(mgr).heldVerificationCount shouldBe 2
 
+      // HeldForVerification batch MUST reject subsequent AccountPrepareFailedCommand across all 3 dispositions (EM_PREPFAIL_UNKNOWN)
+      val frozenBefore = snapshotOf(mgr)
+      prepareFailed(mgr, pd1.equipmentAreaBatchId, CoreRejectCodes.harmless("BYPASS_HARMLESS")) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.AreaBatchNotInFlight}:${pd1.equipmentAreaBatchId.value}"))
+      prepareFailed(mgr, pd1.equipmentAreaBatchId, CoreRejectCodes.retryable("BYPASS_RETRYABLE")) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.AreaBatchNotInFlight}:${pd1.equipmentAreaBatchId.value}"))
+      prepareFailed(mgr, pd1.equipmentAreaBatchId, CoreRejectCodes.dangerousKeepAlive("BYPASS_DANGEROUS")) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.AreaBatchNotInFlight}:${pd1.equipmentAreaBatchId.value}"))
+      val frozenAfter = snapshotOf(mgr)
+      frozenAfter.usedItems shouldBe frozenBefore.usedItems
+      frozenAfter.usedBytes shouldBe frozenBefore.usedBytes
+      frozenAfter.heldVerificationCount shouldBe 2
+      frozenAfter.occupancyMode shouldBe AreaOccupancyMode.HeldForVerification
+
       // Physical departure (reconcileUnstarted = false) cleanly releases pd1 even though heldForVerification = true (Fix #1!)
       val afterPhysHeld = releaseCap(mgr, pd1.equipmentAreaBatchId, reconcileUnstarted = false).toOption.get
       afterPhysHeld.heldVerificationCount shouldBe 1
@@ -505,15 +532,29 @@ class EquipmentManagerSpec
         )
       )
 
+      // Pre-sync WorkOrderScope(wo2) gen 2 (with 0 hosts before registering eq1/eq2) so we can verify
+      // idempotent WorkOrderScope(wo2) gen 2 during AreaScope gen 2 fanout does NOT collide on newGeneration!
+      val cp0 = ControlPlaneLedger()
+      val wo2Gen2Cmd = cp0
+        .initiateRotation(RotationScope.WorkOrderScope(wo2), Set(areaId), signer, baseTime)
+        .toOption
+        .get
+        .command
+      val preWoProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgr ! SyncAreaGenerationCommand(wo2Gen2Cmd, preWoProbe.ref)
+      preWoProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(areaId, RotationScope.WorkOrderScope(wo2), 2L, AuthoritativeGenerations(workOrders = Map(wo2 -> 2L))))
+
       val host1Probe = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
       val host2Probe = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
       val regProbe   = testKit.createTestProbe[EquipmentManagerView]()
       mgr ! RegisterActiveHostCommand(eq1, host1Probe.ref, regProbe.ref)
       regProbe.receiveMessage()
+      host1Probe.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]].cmd shouldBe wo2Gen2Cmd
       mgr ! RegisterActiveHostCommand(eq2, host2Probe.ref, regProbe.ref)
       regProbe.receiveMessage()
+      host2Probe.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]].cmd shouldBe wo2Gen2Cmd
 
-      val cp0 = ControlPlaneLedger()
       val gen2Cmd = cp0
         .initiateRotation(RotationScope.AreaScope(areaId), Set(areaId), signer, baseTime, proofExpiresAt = Some(baseTime.plusSeconds(30)))
         .toOption
@@ -550,22 +591,15 @@ class EquipmentManagerSpec
       snapshotOf(mgr).genSyncPhase shouldBe AreaGenSyncPhase.FanoutInProgress
       snapshotOf(mgr).pendingFanoutHosts shouldBe Set(eq1, eq2)
 
-      // Host1 acks (partial); stale ack ignored; idempotent sync on DIFFERENT scope (SystemScope gen 1) returns immediate ack without disturbing AreaScope fanout
+      // Host1 acks (partial); stale ack ignored; idempotent sync on DIFFERENT scope (WorkOrderScope(wo2) gen 2 == active gen 2) returns immediate ack without disturbing AreaScope fanout
       val ackViewProbe = testKit.createTestProbe[EquipmentManagerView]()
       mgr ! RecordHostGenerationAckCommand(eq1, gen2Cmd.scope, 999L, Some(ackViewProbe.ref))
       ackViewProbe.receiveMessage().pendingFanoutHosts shouldBe Set(eq1, eq2)
 
-      val sysGen1Cmd = UpdateAuthoritativeGeneration(
-        RotationScope.SystemScope,
-        1L,
-        signer.sign(CanonicalProofPayload.forGenerationUpdate(signer.issuerId, RotationScope.SystemScope, 1L, baseTime, None)).toOption.get,
-        baseTime,
-        None
-      )
-      val sysSyncProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
-      mgr ! SyncAreaGenerationCommand(sysGen1Cmd, sysSyncProbe.ref)
-      sysSyncProbe.receiveMessage() shouldBe
-        Right(AreaGenerationUpdateAck(areaId, RotationScope.SystemScope, 1L, AuthoritativeGenerations(areas = Map(areaId -> 2L))))
+      val wo2SyncProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgr ! SyncAreaGenerationCommand(wo2Gen2Cmd, wo2SyncProbe.ref)
+      wo2SyncProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(areaId, RotationScope.WorkOrderScope(wo2), 2L, AuthoritativeGenerations(workOrders = Map(wo2 -> 2L), areas = Map(areaId -> 2L))))
 
       m1.replyTo ! Right(GenerationUpdateAck(eq1, gen2Cmd.scope, 2L))
       syncProbe.expectNoMessage(80.millis)
@@ -584,16 +618,17 @@ class EquipmentManagerSpec
 
       // Host2 acks -> completes fanout and notifies waiting ControlPlane!
       refreshedM2.replyTo ! Right(GenerationUpdateAck(eq2, gen2Cmd.scope, 2L))
+      val expectedAuth2 = AuthoritativeGenerations(workOrders = Map(wo2 -> 2L), areas = Map(areaId -> 2L))
       syncProbe.receiveMessage() shouldBe
-        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, AuthoritativeGenerations(areas = Map(areaId -> 2L))))
+        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, expectedAuth2))
       syncProbe2.receiveMessage() shouldBe
-        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, AuthoritativeGenerations(areas = Map(areaId -> 2L))))
+        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, expectedAuth2))
       snapshotOf(mgr).genSyncPhase shouldBe AreaGenSyncPhase.Idle
 
       // Idempotent duplicate gen 2 when Idle
       mgr ! SyncAreaGenerationCommand(resignedGen2, syncProbe.ref)
       syncProbe.receiveMessage() shouldBe
-        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, AuthoritativeGenerations(areas = Map(areaId -> 2L))))
+        Right(AreaGenerationUpdateAck(areaId, gen2Cmd.scope, 2L, expectedAuth2))
 
       // Regressive gen 1 rejected
       val gen1Cmd = UpdateAuthoritativeGeneration(RotationScope.AreaScope(areaId), 1L, signer.sign(CanonicalProofPayload.forGenerationUpdate(signer.issuerId, RotationScope.AreaScope(areaId), 1L, nowRef.get(), None)).toOption.get, nowRef.get(), None)
@@ -695,7 +730,7 @@ class EquipmentManagerSpec
       mgr ! UnregisterActiveHostCommand(eq2, regProbe.ref)
       regProbe.receiveMessage()
       syncProbe.receiveMessage() shouldBe
-        Right(AreaGenerationUpdateAck(areaId, gen3Cmd.scope, 3L, AuthoritativeGenerations(areas = Map(areaId -> 3L))))
+        Right(AreaGenerationUpdateAck(areaId, gen3Cmd.scope, 3L, AuthoritativeGenerations(workOrders = Map(wo2 -> 2L), areas = Map(areaId -> 3L))))
       snapshotOf(mgr).genSyncPhase shouldBe AreaGenSyncPhase.Idle
 
       // Fanout retry tick + ask timeout recovery: first request times out (ignored), retry tick re-drives and completes
@@ -880,6 +915,152 @@ class EquipmentManagerSpec
         v.genSyncPhase shouldBe AreaGenSyncPhase.Idle
         v.pendingFanoutHosts shouldBe Set.empty
       }
+      testKit.stop(mgrR2)
+
+      // ExcludedAwaitingSync restart with persisted pendingFanoutHosts & empty initialActiveHosts MUST flip admissionMode -> Open (EM_REC_NO_HOSTS_DONE)
+      val areaExclRec = uniqueArea("area-rec-excl-open")
+      val mgrEx1 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](
+          areaId = areaExclRec,
+          settings = slowRetrySettings,
+          proofVerifier = verifier,
+          initialExcludedAwaitingSync = true,
+          clock = () => baseTime
+        )
+      )
+      val exHostBefore = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrEx1 ! RegisterActiveHostCommand(eq1, exHostBefore.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val genExcl = ControlPlaneLedger()
+        .initiateRotation(RotationScope.AreaScope(areaExclRec), Set(areaExclRec), signer, baseTime, proofExpiresAt = Some(baseTime.plusSeconds(30)))
+        .toOption
+        .get
+        .command
+      mgrEx1 ! SyncAreaGenerationCommand(genExcl, syncProbe.ref)
+      exHostBefore.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      testKit.stop(mgrEx1)
+
+      val mgrEx2 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](
+          areaId = areaExclRec,
+          settings = slowRetrySettings,
+          proofVerifier = verifier,
+          initialExcludedAwaitingSync = true,
+          clock = () => baseTime,
+          initialActiveHosts = Map.empty
+        )
+      )
+      val exRecView = snapshotOf(mgrEx2)
+      exRecView.admissionMode shouldBe AreaAdmissionMode.Open
+      exRecView.genSyncPhase shouldBe AreaGenSyncPhase.Idle
+      exRecView.pendingFanoutHosts shouldBe Set.empty
+      register(mgrEx2, makeReg(areaExclRec, "pb-after-open", items = 10L, bytes = 200L)).toOption.get.queuedCount shouldBe 1
+      testKit.stop(mgrEx2)
+
+      // Completed rotation whose cached proof later expires MUST NOT resurrect ghost fanout on restart with initialActiveHosts,
+      // and RegisterActiveHostCommand MUST NOT blindly forward expired cached GEN|v1 proofs.
+      val areaGhost  = uniqueArea("area-ghost-fanout")
+      val ghostClock = new AtomicReference[Instant](baseTime)
+      val fastGhostSettings = EquipmentManagerSettings
+        .create(
+          capacity = Capacity.create(100L, 10000L, 60L, 2).toOption.get,
+          groupingPolicy = GroupingPolicy.WithinWorkOrder(),
+          maxInAreaRedispatches = 1,
+          hostGenAckTimeout = 40.millis,
+          hostGenRetryInterval = 50.millis,
+          snapshotEvery = 10,
+          keepNSnapshots = 2
+        )
+        .toOption
+        .get
+      val mgrG1 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](areaGhost, fastGhostSettings, verifier, clock = () => ghostClock.get())
+      )
+      val gHost1 = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrG1 ! RegisterActiveHostCommand(eq1, gHost1.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val expGen2 = ControlPlaneLedger()
+        .initiateRotation(RotationScope.AreaScope(areaGhost), Set(areaGhost), signer, baseTime, proofExpiresAt = Some(baseTime.plusSeconds(30)))
+        .toOption
+        .get
+        .command
+      val gSyncProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgrG1 ! SyncAreaGenerationCommand(expGen2, gSyncProbe.ref)
+      val gDelivered = gHost1.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      gDelivered.replyTo ! Right(GenerationUpdateAck(eq1, expGen2.scope, 2L))
+      gSyncProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(areaGhost, expGen2.scope, 2L, AuthoritativeGenerations(areas = Map(areaGhost -> 2L))))
+      testKit.stop(mgrG1)
+
+      // Advance clock to exact expiry boundary (proofExpiresAt == clock -> expired) and restart with active eq1
+      ghostClock.set(baseTime.plusSeconds(30))
+      val gHostAfter = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      val mgrG2 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](
+          areaId = areaGhost,
+          settings = fastGhostSettings,
+          proofVerifier = verifier,
+          clock = () => ghostClock.get(),
+          initialActiveHosts = Map(eq1 -> gHostAfter.ref)
+        )
+      )
+      val ghostRecView = snapshotOf(mgrG2)
+      ghostRecView.genSyncPhase shouldBe AreaGenSyncPhase.Idle
+      ghostRecView.pendingFanoutHosts shouldBe Set.empty
+      gHostAfter.expectNoMessage(150.millis)
+
+      // Late waking host registration MUST skip expired historical cached proof (zero guaranteed TOKEN_EXPIRED sends)
+      val wakingExpiredHost = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrG2 ! RegisterActiveHostCommand(eq2, wakingExpiredHost.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      wakingExpiredHost.expectNoMessage(100.millis)
+      testKit.stop(mgrG2)
+
+      // Mid-fanout TOKEN_EXPIRED rejection stops pointless retry spin, preserves pending fanout,
+      // and completes cleanly once ControlPlane delivers a freshly re-signed SyncAreaGenerationCommand.
+      val areaTokExp  = uniqueArea("area-tok-exp-fanout")
+      val expClock    = new AtomicReference[Instant](baseTime)
+      val mgrExp = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](areaTokExp, fastGhostSettings, verifier, clock = () => expClock.get())
+      )
+      val expHost = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrExp ! RegisterActiveHostCommand(eq1, expHost.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val cpExp = ControlPlaneLedger()
+      val initialExpGen = cpExp
+        .initiateRotation(RotationScope.AreaScope(areaTokExp), Set(areaTokExp), signer, baseTime, proofExpiresAt = Some(baseTime.plusSeconds(30)))
+        .toOption
+        .get
+        .command
+      val expSyncProbe1 = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgrExp ! SyncAreaGenerationCommand(initialExpGen, expSyncProbe1.ref)
+      val firstDispatch = expHost.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      firstDispatch.replyTo ! Left(CoreRejectCodes.harmless(CoreRejectCodes.TokenExpired))
+
+      // Retry timer MUST be cancelled immediately (zero further retries across >3x hostGenRetryInterval),
+      // while pendingFanoutHosts & FanoutInProgress remain intact waiting for ControlPlane 30s re-sign!
+      expHost.expectNoMessage(200.millis)
+      val pausedView = snapshotOf(mgrExp)
+      pausedView.genSyncPhase shouldBe AreaGenSyncPhase.FanoutInProgress
+      pausedView.pendingFanoutHosts shouldBe Set(eq1)
+
+      expClock.set(baseTime.plusSeconds(35))
+      val freshGen = cpExp
+        .initiateRotation(RotationScope.AreaScope(areaTokExp), Set(areaTokExp), signer, expClock.get(), proofExpiresAt = Some(expClock.get().plusSeconds(30)))
+        .toOption
+        .get
+        .command
+      val expSyncProbe2 = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgrExp ! SyncAreaGenerationCommand(freshGen, expSyncProbe2.ref)
+      val refreshedDispatch = expHost.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      refreshedDispatch.cmd.proofExpiresAt shouldBe Some(expClock.get().plusSeconds(30))
+      refreshedDispatch.replyTo ! Right(GenerationUpdateAck(eq1, freshGen.scope, 2L))
+
+      val expectedAck = Right(AreaGenerationUpdateAck(areaTokExp, freshGen.scope, 2L, AuthoritativeGenerations(areas = Map(areaTokExp -> 2L))))
+      expSyncProbe1.receiveMessage() shouldBe expectedAck
+      expSyncProbe2.receiveMessage() shouldBe expectedAck
+      snapshotOf(mgrExp).genSyncPhase shouldBe AreaGenSyncPhase.Idle
+      testKit.stop(mgrExp)
     }
 
     "wire real EquipmentHost VerificationResolved(ConfirmedNotStarted) end-to-end into EquipmentManager AreaCapacityReleased (P0 #25/#51)" in {

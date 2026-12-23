@@ -67,6 +67,10 @@ object EquipmentManager {
   /** Wires an `EquipmentHost`'s `onCapacityReleased` callback directly to `EquipmentManager.ReleaseCapacityCommand`
     * so physical `MaterialDeparted(false)`, `PostConditioningCompleted`, and `VerificationResolved(ConfirmedNotStarted)`
     * all release area capacity end-to-end (P0 #25/#51).
+    *
+    * Note: releasing capacity through the host's generic `onCapacityReleased` callback always records
+    * `reconciledUnstarted = false`. When the `reconciledUnstarted = true` audit distinction is required,
+    * the orchestration layer must issue `ReleaseCapacityCommand(reconcileUnstarted = true)` explicitly.
     */
   def hostCapacityReleaseCallback[In <: BatchInputShape[_], RawFeedback](
       managerRef: ActorRef[EquipmentManagerCommand[In, RawFeedback]],
@@ -115,14 +119,27 @@ object EquipmentManager {
         if (stillLive.isEmpty) {
           livePendingFanoutHosts = Set.empty
           liveActiveFanout = None
+          admissionMode = AreaAdmissionMode.Open
         } else {
-          livePendingFanoutHosts = stillLive
-          liveActiveFanout = state.activeFanoutScope.flatMap(liveCachedProofs.get)
-          dispatchFanoutToPending()
-          scheduleFanoutRetry()
+          resumeRecoveredFanout(state, stillLive)
         }
       }
     }
+
+    private def resumeRecoveredFanout(state: EquipmentManagerState, stillLive: Set[EquipmentId]): Unit =
+      state.activeFanoutScope.flatMap(liveCachedProofs.get).filter(isProofUnexpired) match {
+        case Some(activeCmd) =>
+          livePendingFanoutHosts = stillLive
+          liveActiveFanout = Some(activeCmd)
+          dispatchFanoutToPending()
+          scheduleFanoutRetry()
+        case None =>
+          livePendingFanoutHosts = Set.empty
+          liveActiveFanout = None
+      }
+
+    private def isProofUnexpired(cmd: UpdateAuthoritativeGeneration): Boolean =
+      cmd.proofExpiresAt.forall(clock().isBefore)
 
     def handleCommand(state: EquipmentManagerState, cmd: Cmd): MgrEf = cmd match {
       case c: RegisterBatchCommand[In, RawFeedback]           => handleRegister(state, c)
@@ -329,7 +346,11 @@ object EquipmentManager {
         descs: Vector[PulledBatchDescriptor]
     ): Either[RejectCode, Unit] = {
       val byPb = cohort.map(e => e.processBatchId -> e).toMap
-      if (descs.size != cohort.size || descs.exists(d => isDescriptorMutated(byPb, d))) {
+      if (
+        descs.size != cohort.size ||
+        descs.map(_.processBatchId).distinct.size != cohort.size ||
+        descs.exists(d => isDescriptorMutated(byPb, d))
+      ) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
       } else {
         Right(())
@@ -347,14 +368,14 @@ object EquipmentManager {
 
     private def handlePrepareFailed(state: EquipmentManagerState, cmd: AccountPrepareFailedCommand[In, RawFeedback]): MgrEf =
       state.inFlight.get(cmd.equipmentAreaBatchId) match {
-        case None =>
-          Effect.reply(cmd.replyTo)(
-            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaBatchNotInFlight}:${cmd.equipmentAreaBatchId.value}"))
-          )
-        case Some(alloc) =>
+        case Some(alloc) if !alloc.heldForVerification =>
           val action = classifyPrepareFailure(alloc, cmd.code)
           val ev     = AreaPrepareFailedAccounted(cmd.equipmentAreaBatchId, cmd.code, action, clock().toEpochMilli)
           Effect.persist(ev).thenReply(cmd.replyTo)(_ => Right(action))
+        case _ =>
+          Effect.reply(cmd.replyTo)(
+            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaBatchNotInFlight}:${cmd.equipmentAreaBatchId.value}"))
+          )
       }
 
     private def classifyPrepareFailure(alloc: ManagerInFlightEntry, code: RejectCode): PrepareFailureAction =
@@ -471,6 +492,9 @@ object EquipmentManager {
     ): MgrEf = adapted.reply match {
       case Right(ack) =>
         handleHostGenAck(state, RecordHostGenerationAckCommand(ack.hostId, ack.scope, ack.newGeneration))
+      case Left(err) if err.businessCode == CoreRejectCodes.TokenExpired =>
+        timers.cancel(FanoutRetryTimerKey)
+        Effect.none
       case Left(_) =>
         Effect.none
     }
@@ -575,15 +599,17 @@ object EquipmentManager {
         cmd: RegisterActiveHostCommand[In, RawFeedback]
     ): MgrEf = {
       activeHosts = activeHosts.updated(cmd.equipmentId, cmd.hostRef)
-      // Wakeup catch-up: forward cached raw GEN|v1 proofs to the waking host (zero trust dilution!).
+      // Wakeup catch-up: forward unexpired cached raw GEN|v1 proofs to the waking host (zero trust dilution!).
       // If the host is currently pending in an active fanout, use ask so its GenerationUpdateAck closes the barrier.
+      // Wave 2b2 wiring point: when a waking host in cluster mode finds local cached GEN|v1 proofs expired,
+      // the cluster coordinator must request fresh re-signed GEN|v1 proofs from ControlPlaneActor.
       val ignoreReply = ctx.system.ignoreRef[Either[RejectCode, GenerationUpdateAck]]
       val activePending =
         if (livePendingFanoutHosts.contains(cmd.equipmentId)) liveActiveFanout else None
       liveCachedProofs.values.toVector.sortBy(_.newGeneration).foreach { genCmd =>
         if (activePending.contains(genCmd)) {
           sendGenUpdateToHostWithAck(cmd.equipmentId, cmd.hostRef, genCmd)
-        } else {
+        } else if (isProofUnexpired(genCmd)) {
           cmd.hostRef ! EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, ignoreReply)
         }
       }

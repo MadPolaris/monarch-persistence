@@ -286,7 +286,8 @@ object ControlPlaneSerializer {
       case RotationPhase.RotationInitiated => PhaseInitiated
       case RotationPhase.RotationStuck     => PhaseStuck
       case RotationPhase.RotationEscalated => PhaseEscalated
-      case RotationPhase.RotationCommitted => PhaseInitiated
+      case RotationPhase.RotationCommitted =>
+        throw new IllegalArgumentException("RotationCommitted cannot be serialized as an active barrier phase")
     }
     CpActiveBarrierStatePO(
       scope = Some(scopeToProto(m.barrier.scope)),

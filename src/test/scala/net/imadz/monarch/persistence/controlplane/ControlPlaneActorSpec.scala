@@ -529,33 +529,88 @@ class ControlPlaneActorSpec
       periodicCmd._2.newGeneration shouldBe 2L
 
       // 6) Scheduled Stuck & Escalate timers wait for full threshold delay before firing (never fire at 0ms prematurely)
-      val delayCpId   = uniqueCpId("cp-timer-delay")
-      val delayNowRef = new AtomicReference[Instant](baseTime)
+      val delayCpId    = uniqueCpId("cp-timer-delay")
+      val delayClockIx = new java.util.concurrent.atomic.AtomicInteger(0)
+      val delayNowRef  = new AtomicReference[Instant](baseTime.plusMillis(250L))
+      val delayCallbacks = ControlPlaneCallbacks(
+        onBarrierStuck = (_, _) => delayNowRef.set(baseTime.plusMillis(450L))
+      )
       val delayCp = testKit.spawn(
         ControlPlaneActor(
           controlPlaneId = delayCpId,
           signer = signer,
-          settings = makeSettings(stuck = 120.millis, escalate = 300.millis, resign = 10.minutes),
-          clock = () => delayNowRef.get()
+          settings = makeSettings(stuck = 200.millis, escalate = 400.millis, resign = 10.minutes),
+          callbacks = delayCallbacks,
+          clock = () => if (delayClockIx.incrementAndGet() <= 2) baseTime else delayNowRef.get()
         )
       )
       delayCp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, adminCtx, rotProbe.ref)
       rotProbe.receiveMessage().toOption.get
-      Thread.sleep(30L)
+      // First 2 clock reads (initiate + armTimersFor) saw baseTime; subsequent reads see +250ms,
+      // so a buggy 0ms timer would immediately enter RotationStuck, whereas the real 200ms timer stays RotationInitiated!
+      Thread.sleep(40L)
       snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationInitiated
-      delayNowRef.set(baseTime.plusMillis(150L))
       eventually {
         snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
       }
-      Thread.sleep(30L)
+      // onBarrierStuck advanced virtual clock to +450ms while armEscalateAndResignTimers armed a 150ms timer from +250ms;
+      // a buggy 0ms timer would immediately enter RotationEscalated, whereas the real 150ms timer stays RotationStuck!
+      Thread.sleep(40L)
       snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
-      delayNowRef.set(baseTime.plusMillis(350L))
       eventually {
         snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationEscalated
       }
       testKit.stop(delayCp)
 
-      // 7) Defensive ControlPlaneState replay guards when barrierMeta is None
+      // 7) Premature StuckTimerTick / EscalateTimerTick (e.g. NTP backward clock skew or early scheduler wake-up)
+      //    MUST re-arm single timer instead of silently dropping it, then auto-advance Initiated -> Stuck -> Escalated once clock crosses threshold!
+      val skewCpId   = uniqueCpId("cp-clock-skew")
+      val skewNowRef = new AtomicReference[Instant](baseTime)
+      val skewCp = testKit.spawn(
+        ControlPlaneActor(
+          controlPlaneId = skewCpId,
+          signer = signer,
+          settings = makeSettings(stuck = 10.seconds, escalate = 20.seconds, resign = 10.minutes),
+          clock = () => skewNowRef.get()
+        )
+      )
+      // Stray ticks when no barrier is active are safe no-ops
+      skewCp ! StuckTimerTick
+      skewCp ! EscalateTimerTick
+      snapshotOf(skewCp).activeBarrier shouldBe None
+
+      skewCp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+
+      // Simulate NTP rollback before initiatedAt -> stays RotationInitiated
+      skewNowRef.set(baseTime.minusMillis(50L))
+      skewCp ! StuckTimerTick
+      snapshotOf(skewCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationInitiated
+
+      // Early tick 40ms before 10s stuck threshold -> stays RotationInitiated and re-arms single timer for 40ms
+      skewNowRef.set(baseTime.plusMillis(9960L))
+      skewCp ! StuckTimerTick
+      snapshotOf(skewCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationInitiated
+
+      // Advance clock to exact stuck threshold (10s) -> re-armed 40ms timer auto-advances Initiated -> Stuck!
+      skewNowRef.set(baseTime.plusSeconds(10))
+      eventually {
+        snapshotOf(skewCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
+      }
+
+      // Early EscalateTimerTick 40ms before 20s escalate threshold -> stays RotationStuck and re-arms single timer for 40ms
+      skewNowRef.set(baseTime.plusMillis(19960L))
+      skewCp ! EscalateTimerTick
+      snapshotOf(skewCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
+
+      // Advance clock to exact escalate threshold (20s) -> re-armed 40ms timer auto-advances Stuck -> Escalated!
+      skewNowRef.set(baseTime.plusSeconds(20))
+      eventually {
+        snapshotOf(skewCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationEscalated
+      }
+      testKit.stop(skewCp)
+
+      // 8) Defensive ControlPlaneState replay guards when barrierMeta is None
       val emptyCp = ControlPlaneState.empty("cp-empty", 4)
       emptyCp.applyEvent(ControlPlaneEvent.AreaRotationAckRecorded(areaA, 2L, 1L)) shouldBe emptyCp
       emptyCp.applyEvent(ControlPlaneEvent.RotationStuckMarked(RotationScope.SystemScope, 2L, Set(areaA), 2L)) shouldBe emptyCp

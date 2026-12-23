@@ -101,6 +101,8 @@ message AreaPrepareFailedAccountedPO {
   int64 released_items = 5;
   int64 released_bytes = 6;
   int64 at_millis = 7;
+  uint32 remaining_attempts = 8;
+  repeated string process_batch_ids = 9;
 }
 
 message AreaCapacityReleasedPO {

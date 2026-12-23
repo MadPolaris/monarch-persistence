@@ -222,10 +222,13 @@ object EquipmentManagerSerializer {
   }
 
   private def prepareFailedToProto(e: EquipmentManagerEvent.AreaPrepareFailedAccounted): AreaPrepareFailedAccountedPO = {
-    val (kind, attempt, relItems, relBytes) = e.action match {
-      case PrepareFailureAction.RedispatchInArea(a, _)                => (ActionRedispatch, a, 0L, 0L)
-      case PrepareFailureAction.ReleaseAndReturnSameStep(i, b, _)     => (ActionRelease, 0, i, b)
-      case PrepareFailureAction.HoldForVerification(_, heldI, heldB)  => (ActionHold, 0, heldI, heldB)
+    val (kind, attempt, remaining, relItems, relBytes, pbIds) = e.action match {
+      case PrepareFailureAction.RedispatchInArea(a, rem) =>
+        (ActionRedispatch, a, rem, 0L, 0L, Vector.empty[String])
+      case PrepareFailureAction.ReleaseAndReturnSameStep(i, b, pbs) =>
+        (ActionRelease, 0, 0, i, b, pbs.map(_.value))
+      case PrepareFailureAction.HoldForVerification(_, heldI, heldB) =>
+        (ActionHold, 0, 0, heldI, heldB, Vector.empty[String])
     }
     AreaPrepareFailedAccountedPO(
       equipmentAreaBatchId = e.equipmentAreaBatchId.value,
@@ -234,7 +237,9 @@ object EquipmentManagerSerializer {
       redispatchAttempt = attempt,
       releasedItems = relItems,
       releasedBytes = relBytes,
-      atMillis = e.atMillis
+      atMillis = e.atMillis,
+      remainingAttempts = remaining,
+      processBatchIds = pbIds
     )
   }
 
@@ -242,9 +247,13 @@ object EquipmentManagerSerializer {
     val eabId = EquipmentAreaBatchId(p.equipmentAreaBatchId)
     val action: PrepareFailureAction = p.actionKind match {
       case ActionRedispatch =>
-        PrepareFailureAction.RedispatchInArea(p.redispatchAttempt, remainingAttempts = 0)
+        PrepareFailureAction.RedispatchInArea(p.redispatchAttempt, p.remainingAttempts)
       case ActionRelease =>
-        PrepareFailureAction.ReleaseAndReturnSameStep(p.releasedItems, p.releasedBytes, Vector.empty)
+        PrepareFailureAction.ReleaseAndReturnSameStep(
+          p.releasedItems,
+          p.releasedBytes,
+          p.processBatchIds.map(ProcessBatchId.apply).toVector
+        )
       case ActionHold =>
         PrepareFailureAction.HoldForVerification(eabId, p.releasedItems, p.releasedBytes)
       case other =>

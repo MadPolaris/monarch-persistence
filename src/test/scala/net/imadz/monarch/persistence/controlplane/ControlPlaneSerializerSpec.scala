@@ -354,6 +354,13 @@ class ControlPlaneSerializerSpec
         "Unsupported control plane type: java.lang.String"
       intercept[IllegalArgumentException](ser.toBinary("bad-cp")).getMessage shouldBe
         "Unsupported control plane type: java.lang.String"
+
+      val committedBarrier = RotationBarrier(RotationScope.SystemScope, 2L, Set(areaA), Set(areaA), RotationPhase.RotationCommitted)
+      val committedBarrierState = ControlPlaneState.empty("cp-committed-barrier", 16).copy(
+        barrierMeta = Some(ActiveBarrierMetadata(committedBarrier, 1000L, None, None, "admin", "bad-phase"))
+      )
+      intercept[IllegalArgumentException](ser.toBinary(committedBarrierState)).getMessage shouldBe
+        "RotationCommitted cannot be serialized as an active barrier phase"
     }
   }
 }
