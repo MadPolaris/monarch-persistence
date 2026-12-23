@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const V4_EXACT_DIRS = [
+  "src/main/scala/net/imadz/monarch/persistence/equipment",
   "src/main/scala/net/imadz/monarch/persistence/controlplane",
   "src/main/scala/net/imadz/monarch/persistence/workorder",
   "src/main/scala/net/imadz/monarch/persistence/lot",
@@ -23,16 +24,6 @@ const V4_EXACT_DIRS = [
 
 function discoverV4Targets(cwd) {
   const results = [];
-  const eqDir = path.resolve(cwd, "src/main/scala/net/imadz/monarch/persistence/equipment");
-  if (fs.existsSync(eqDir)) {
-    const entries = fs.readdirSync(eqDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".scala") && entry.name.startsWith("EquipmentHost")) {
-        results.push(path.resolve(eqDir, entry.name));
-      }
-    }
-  }
   for (const relDir of V4_EXACT_DIRS) {
     const absDir = path.resolve(cwd, relDir);
     if (!fs.existsSync(absDir)) continue;

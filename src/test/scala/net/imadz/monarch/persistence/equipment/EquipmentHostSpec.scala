@@ -212,10 +212,13 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
         Left(RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.InvalidHostSettings}:snapshotEvery"))
       EquipmentHostSettings.create(codecSettings, 1.second, 1.second, 1.second, 0, Some(2.seconds), 10, 0) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.InvalidHostSettings}:keepNSnapshots"))
+      EquipmentHostSettings.create(codecSettings, 1.second, 1.second, 1.second, 0, Some(2.seconds), 10, 2, 0) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.InvalidHostSettings}:maxOccupancyHistorySize"))
 
-      val ok = EquipmentHostSettings.create(codecSettings, 2.seconds, 1.second, 50.millis, 0, Some(3.seconds), 10, 2)
+      val ok = EquipmentHostSettings.create(codecSettings, 2.seconds, 1.second, 50.millis, 0, Some(3.seconds), 10, 2, 64)
       ok.toOption.get.passivateMaxRetries shouldBe 0
       ok.toOption.get.transitionTimeout shouldBe Some(3.seconds)
+      ok.toOption.get.maxOccupancyHistorySize shouldBe 64
     }
   }
 

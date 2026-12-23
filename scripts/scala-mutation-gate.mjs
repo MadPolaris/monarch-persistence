@@ -14,21 +14,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 
-const V4_SUBPACKAGES = ["controlplane", "workorder", "lot", "slice"];
+const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
 
 function discoverProductionTargets(cwd) {
   const results = [];
-  const eqRoot = "src/main/scala/net/imadz/monarch/persistence/equipment";
-  const absEq = path.resolve(cwd, eqRoot);
-  if (fs.existsSync(absEq)) {
-    const entries = fs.readdirSync(absEq, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".scala") && entry.name.startsWith("EquipmentHost")) {
-        results.push(path.posix.join(eqRoot, entry.name));
-      }
-    }
-  }
   for (const sub of V4_SUBPACKAGES) {
     const relRoot = `src/main/scala/net/imadz/monarch/persistence/${sub}`;
     const absRoot = path.resolve(cwd, relRoot);
@@ -46,8 +35,7 @@ function discoverProductionTargets(cwd) {
 
 function discoverV4Suites(cwd) {
   const suites = [];
-  const subpkgs = ["equipment", ...V4_SUBPACKAGES];
-  for (const sub of subpkgs) {
+  for (const sub of V4_SUBPACKAGES) {
     const testDir = path.resolve(cwd, `src/test/scala/net/imadz/monarch/persistence/${sub}`);
     if (!fs.existsSync(testDir)) continue;
     const entries = fs.readdirSync(testDir, { withFileTypes: true });
@@ -69,6 +57,21 @@ const PRIMARY_SUITE_BY_BASENAME = {
     "net.imadz.monarch.persistence.equipment.EquipmentHostSerializerSpec",
     "net.imadz.monarch.persistence.equipment.EquipmentHostSpec",
   ],
+  "EquipmentManager.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
+  "EquipmentManagerProtocol.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
+  "EquipmentManagerState.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
+  "EquipmentManagerSerializer.scala": [
+    "net.imadz.monarch.persistence.equipment.EquipmentManagerSerializerSpec",
+    "net.imadz.monarch.persistence.equipment.EquipmentManagerSpec",
+  ],
+  "ControlPlaneActor.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
+  "ControlPlaneProtocol.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
+  "ControlPlaneState.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
+  "ControlPlaneSerializer.scala": [
+    "net.imadz.monarch.persistence.controlplane.ControlPlaneSerializerSpec",
+    "net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec",
+  ],
+  "InMemorySliceStore.scala": ["net.imadz.monarch.persistence.slice.InMemorySliceStoreSpec"],
 };
 
 function resolveGitBinary() {

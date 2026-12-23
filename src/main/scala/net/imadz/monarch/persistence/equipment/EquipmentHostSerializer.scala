@@ -147,27 +147,31 @@ private[equipment] object EquipmentHostProtoConverters {
       areaGens = state.authoritative.areas.map { case (k, v) => k.value -> v },
       activeTask = state.activeTask.map(activeTaskToProto),
       provenanceAnchor = state.provenanceAnchor.map(anchorToProto),
-      appliedDepartures = state.occupancy.appliedDepartures.toVector
-        .sortBy { case (id, ep) => (id.value, ep) }
+      appliedDepartures = state.occupancy.appliedDepartures.order
         .map { case (id, ep) => HostMomentKeyPO(id.value, ep) },
-      appliedConditionings = state.occupancy.appliedConditionings.toVector
-        .sortBy { case (id, ep) => (id.value, ep) }
+      appliedConditionings = state.occupancy.appliedConditionings.order
         .map { case (id, ep) => HostMomentKeyPO(id.value, ep) },
       pendingOutbox = state.orderedOutboxEntries.map(outboxToProto),
-      keepAliveAlert = state.keepAliveAlert
+      keepAliveAlert = state.keepAliveAlert,
+      occupancyHistoryMaxSize = state.occupancy.appliedDepartures.maxSize
     )
 
   def stateFromProto(po: EquipmentHostStatePO): EquipmentHostState = {
     requireSchema(po.schemaVersion)
-    val occupancy = OccupancyLifecycle(
-      phase = lookup(CodeToPhase, po.occupancyPhase, "occupancy_phase"),
-      activeAreaBatchId = po.activeAreaBatchId.map(EquipmentAreaBatchId.apply),
-      taskRunEpoch = po.taskRunEpoch,
-      epochValid = po.epochValid,
-      appliedDepartures = po.appliedDepartures.map(k => (EquipmentAreaBatchId(k.equipmentAreaBatchId), k.taskRunEpoch)).toSet,
-      appliedConditionings =
-        po.appliedConditionings.map(k => (EquipmentAreaBatchId(k.equipmentAreaBatchId), k.taskRunEpoch)).toSet
-    )
+    val maxHistory =
+      if (po.occupancyHistoryMaxSize > 0) po.occupancyHistoryMaxSize else BoundedIdempotencyWindow.DefaultMaxSize
+    val occupancy = OccupancyLifecycle
+      .fromPersisted(
+        phase = lookup(CodeToPhase, po.occupancyPhase, "occupancy_phase"),
+        activeAreaBatchId = po.activeAreaBatchId.map(EquipmentAreaBatchId.apply),
+        taskRunEpoch = po.taskRunEpoch,
+        epochValid = po.epochValid,
+        departures = po.appliedDepartures.map(k => (EquipmentAreaBatchId(k.equipmentAreaBatchId), k.taskRunEpoch)).toVector,
+        conditionings =
+          po.appliedConditionings.map(k => (EquipmentAreaBatchId(k.equipmentAreaBatchId), k.taskRunEpoch)).toVector,
+        maxHistorySize = maxHistory
+      )
+      .fold(c => throw new IllegalArgumentException(c.businessCode), identity)
     val auth = AuthoritativeGenerations(
       system = po.systemGen,
       workOrders = po.workOrderGens.map { case (k, v) => WorkOrderId(k) -> v },

@@ -350,4 +350,5 @@ message EquipmentHostStatePO {
   repeated HostMomentKeyPO applied_conditionings = 17;
   repeated HostOutboxEntryPO pending_outbox = 18;
   bool keep_alive_alert = 19;
+  uint32 occupancy_history_max_size = 20;
 }

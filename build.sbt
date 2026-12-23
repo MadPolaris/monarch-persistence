@@ -66,7 +66,7 @@ Compile / scalacOptions ++= Seq(
   "-feature",
   "-unchecked",
   "-Xlint",
-  "-Wconf:src=.*/persistence/(RunSubmission|batch/BatchCoordinator|delivery/DeliveryClient|delivery/DeliveryValidation|equipment/EquipmentManager|PersistenceCompatibilitySpec|PersistenceLifecycleSpec|RemoteCommandCompatibilitySpec)\\.scala&cat=unused:s",
+  "-Wconf:src=.*/persistence/(RunSubmission|batch/BatchCoordinator|delivery/DeliveryClient|delivery/DeliveryValidation|PersistenceCompatibilitySpec|PersistenceLifecycleSpec|RemoteCommandCompatibilitySpec)\\.scala&cat=unused:s",
   "-Wconf:src=.*/persistence/resource/ResourceCoordinator\\.scala&msg=already introduced in an enclosing scope:s",
   "-Wconf:src=.*/persistence/(DeliveryRecoverySpec|OperationRecoverySpec)\\.scala&msg=outer reference in this type test:s",
   "-Werror"
@@ -78,7 +78,7 @@ Compile / PB.targets := Seq(scalapb.gen() -> (Compile / sourceManaged).value / "
 
 libraryDependencies ++= Seq(
   "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.14" % "protobuf",
-  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+7-e9ab6946-SNAPSHOT"),
+  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+9-b081ee59-SNAPSHOT"),
   "com.typesafe.akka" %% "akka-actor-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-persistence-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-serialization-jackson" % akkaVersion,

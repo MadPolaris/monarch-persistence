@@ -1,0 +1,206 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.controlplane.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 ControlPlaneActor (P1/P4/P5 + U-3 + Wave 1.6).
+// Private keys and raw token strings MUST NEVER appear in any message below.
+// Serializer ID: 77102172, manifests: "CPE1" (events), "CPS1" (snapshots).
+
+message CpRotationScopePO {
+  // 1 = SystemScope, 2 = WorkOrderScope, 3 = LotScope, 4 = AreaScope
+  uint32 kind = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  string area_id = 4;
+}
+
+message CpTokenScopePO {
+  // 1 = LotTokenScope, 2 = AreaOpsTokenScope
+  uint32 kind = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  optional string area_id = 4;
+  string purpose = 5;
+  repeated string allowed_actions = 6;
+  int64 max_ttl_millis = 7;
+}
+
+message CpTokenGenerationsPO {
+  int64 system = 1;
+  int64 work_order = 2;
+  int64 lot = 3;
+  int64 area = 4;
+}
+
+message CpFenceConfirmationPO {
+  // 1 = PhysicalIsolation, 2 = OldTokensExpired, 3 = ConfirmedNoInFlightAcceptedRisk
+  uint32 kind = 1;
+  string evidence_ref = 2;
+}
+
+message CpJudgeAttributionPO {
+  string judge_id = 1;
+  string rule_version = 2;
+  string reason_code = 3;
+}
+
+message CpBreakpointRulePO {
+  string rule_id = 1;
+  string work_order_id = 2;
+  repeated string lot_ids = 3;
+  repeated string target_nodes = 4;
+  CpJudgeAttributionPO attribution = 5;
+  int64 created_at_millis = 6;
+}
+
+message CpTokenAuditRecordPO {
+  string token_fingerprint_sha256 = 1;
+  string issuer_id = 2;
+  string key_id = 3;
+  CpTokenScopePO scope = 4;
+  CpTokenGenerationsPO generations = 5;
+  int64 expires_at_millis = 6;
+  int64 issued_at_millis = 7;
+  string operator_id = 8;
+  string reason = 9;
+}
+
+message CpRotationInitiatedPO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string expected_areas = 3;
+  int64 max_issued_expires_at_millis = 4;
+  string operator_id = 5;
+  string reason = 6;
+  int64 initiated_at_millis = 7;
+}
+
+message CpAreaRotationAckRecordedPO {
+  string area_id = 1;
+  int64 ack_generation = 2;
+  int64 at_millis = 3;
+}
+
+message CpRotationStuckMarkedPO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string pending_areas = 3;
+  int64 stuck_at_millis = 4;
+}
+
+message CpRotationEscalatedPO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string pending_areas = 3;
+  int64 escalated_at_millis = 4;
+}
+
+message CpRotationCommittedPO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string acked_areas = 3;
+  int64 committed_at_millis = 4;
+}
+
+message CpRotationSupersededPO {
+  CpRotationScopePO previous_scope = 1;
+  int64 previous_target_generation = 2;
+  CpRotationScopePO new_scope = 3;
+  int64 new_target_generation = 4;
+  repeated string expected_areas = 5;
+  string operator_id = 6;
+  string reason = 7;
+  int64 superseded_at_millis = 8;
+}
+
+message CpRotationBarrierUnlockedManuallyPO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string excluded_areas = 3;
+  CpFenceConfirmationPO fence = 4;
+  string operator_id = 5;
+  string reason = 6;
+  int64 unlocked_at_millis = 7;
+}
+
+message CpExcludedAreaRejoinedPO {
+  string area_id = 1;
+  int64 synced_system_gen = 2;
+  int64 synced_area_gen = 3;
+  int64 rejoined_at_millis = 4;
+}
+
+message CpTokenIssuedAuditPO {
+  CpTokenAuditRecordPO audit = 1;
+}
+
+message CpBreakpointPolicyUpsertedPO {
+  CpBreakpointRulePO rule = 1;
+  string operator_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message CpBreakpointPolicyRemovedPO {
+  string rule_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message ControlPlaneEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    CpRotationInitiatedPO rotation_initiated = 2;
+    CpAreaRotationAckRecordedPO area_rotation_ack_recorded = 3;
+    CpRotationStuckMarkedPO rotation_stuck_marked = 4;
+    CpRotationEscalatedPO rotation_escalated = 5;
+    CpRotationCommittedPO rotation_committed = 6;
+    CpRotationSupersededPO rotation_superseded = 7;
+    CpRotationBarrierUnlockedManuallyPO rotation_barrier_unlocked_manually = 8;
+    CpExcludedAreaRejoinedPO excluded_area_rejoined = 9;
+    CpTokenIssuedAuditPO token_issued_audit = 10;
+    CpBreakpointPolicyUpsertedPO breakpoint_policy_upserted = 11;
+    CpBreakpointPolicyRemovedPO breakpoint_policy_removed = 12;
+  }
+}
+
+message CpActiveBarrierStatePO {
+  CpRotationScopePO scope = 1;
+  int64 target_generation = 2;
+  repeated string expected_areas = 3;
+  repeated string acked_areas = 4;
+  // 1 = Initiated, 2 = Stuck, 3 = Escalated
+  uint32 phase = 5;
+  int64 initiated_at_millis = 6;
+  optional int64 stuck_at_millis = 7;
+  optional int64 escalated_at_millis = 8;
+  string operator_id = 9;
+  string reason = 10;
+}
+
+message CpLotExpiryEntryPO {
+  string work_order_id = 1;
+  string lot_id = 2;
+  int64 max_expires_at_millis = 3;
+}
+
+message ControlPlaneStatePO {
+  uint32 schema_version = 1;
+  string control_plane_id = 2;
+  int64 system_gen = 3;
+  map<string, int64> work_order_gens = 4;
+  map<string, int64> lot_gens = 5;
+  map<string, int64> area_gens = 6;
+  optional CpActiveBarrierStatePO active_barrier = 7;
+  repeated string excluded_areas = 8;
+  int64 system_max_expiry_millis = 9;
+  map<string, int64> work_order_max_expiry_millis = 10;
+  repeated CpLotExpiryEntryPO lot_max_expiry_entries = 11;
+  map<string, int64> area_max_expiry_millis = 12;
+  int64 unscoped_lot_max_expiry_millis = 13;
+  repeated CpBreakpointRulePO breakpoint_rules = 14;
+  repeated CpTokenAuditRecordPO recent_token_audits = 15;
+  uint32 max_token_audit_retained = 16;
+}

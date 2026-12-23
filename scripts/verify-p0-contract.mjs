@@ -23,6 +23,17 @@ const HOST_STATE_PATH = path.resolve(
   PERSISTENCE_ROOT,
   "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostState.scala"
 );
+const MANAGER_STATE_PATH = path.resolve(
+  PERSISTENCE_ROOT,
+  "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerState.scala"
+);
+const CONTROL_PLANE_STATE_PATH = path.resolve(
+  PERSISTENCE_ROOT,
+  "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneState.scala"
+);
+
+// Events explicitly scheduled for Wave 2b1 in P0 §2 (must not be fabricated in Wave 2a2 code).
+const DEFERRED_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
 
 const AGGREGATE_PREFIX = {
   WorkOrder: "wo",
@@ -118,8 +129,8 @@ function extractLanes(cell) {
   return tokens;
 }
 
-function extractHostScalaEvents(scalaText) {
-  const objIdx = scalaText.indexOf("object EquipmentHostEvent");
+function extractObjectScalaEvents(scalaText, objectName, traitRegex) {
+  const objIdx = scalaText.indexOf(`object ${objectName}`);
   if (objIdx < 0) return [];
   const braceStart = scalaText.indexOf("{", objIdx);
   if (braceStart < 0) return [];
@@ -137,7 +148,7 @@ function extractHostScalaEvents(scalaText) {
   }
   const body = scalaText.slice(braceStart, objEnd);
   const events = [];
-  const re = /final\s+case\s+class\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*extends\s+Host[A-Za-z0-9_]*Event\b/g;
+  const re = new RegExp(`final\\s+case\\s+class\\s+([A-Za-z0-9_]+)\\s*\\([^)]*\\)\\s*extends\\s+${traitRegex}\\b`, "g");
   let m;
   while ((m = re.exec(body)) !== null) {
     events.push(m[1]);
@@ -148,6 +159,34 @@ function extractHostScalaEvents(scalaText) {
 function canonicalHostEventName(scalaName) {
   const stripped = scalaName.startsWith("Host") ? scalaName.slice(4) : scalaName;
   return `host.${stripped}.v1`;
+}
+
+function verifyCodeAggregateAlignment(label, scalaPath, objectName, traitRegex, prefix, toCanonical, registrySet, deferredSet = new Set()) {
+  if (!fs.existsSync(scalaPath)) {
+    fail("MISSING_FILE", `${label} not found at ${scalaPath}`);
+    return 0;
+  }
+  const text = fs.readFileSync(scalaPath, "utf8");
+  const scalaEvents = extractObjectScalaEvents(text, objectName, traitRegex);
+  if (scalaEvents.length === 0) {
+    fail("CODE_SCAN_EMPTY", `No ${objectName} case classes found in ${path.basename(scalaPath)}.`);
+    return 0;
+  }
+  const codeSet = new Set(scalaEvents.map(toCanonical));
+  for (const ev of codeSet) {
+    if (!registrySet.has(ev)) {
+      fail("P0_MISSING_CODE_EVENT", `Scala ${objectName} maps to '${ev}', which is NOT registered in P0 §2.`);
+    }
+    if (deferredSet.has(ev)) {
+      fail("P0_PREMATURE_DEFERRED_EVENT", `Scala ${objectName} defines '${ev}', which is explicitly deferred to Wave 2b1.`);
+    }
+  }
+  for (const ev of registrySet) {
+    if (!deferredSet.has(ev) && !codeSet.has(ev)) {
+      fail("P0_ORPHAN_CODE_EVENT", `P0 §2 registers '${ev}', which has no matching ${objectName} in ${path.basename(scalaPath)}.`);
+    }
+  }
+  return scalaEvents.length;
 }
 
 function main() {
@@ -166,6 +205,8 @@ function main() {
   // Rule 1: One versioned event per row, strictly unique
   const seenEvents = new Map();
   const hostRegistryEvents = new Set();
+  const areaRegistryEvents = new Set();
+  const cpRegistryEvents = new Set();
 
   for (const row of rows) {
     const names = extractEventNames(row.eventCell);
@@ -183,9 +224,9 @@ function main() {
       } else {
         seenEvents.set(ev, row.seq);
       }
-      if (ev.startsWith("host.")) {
-        hostRegistryEvents.add(ev);
-      }
+      if (ev.startsWith("host.")) hostRegistryEvents.add(ev);
+      if (ev.startsWith("area.")) areaRegistryEvents.add(ev);
+      if (ev.startsWith("cp.")) cpRegistryEvents.add(ev);
     }
 
     // Rule 4a: Canonical timeline lane vocabulary in §2
@@ -203,28 +244,35 @@ function main() {
     }
   }
 
-  // Rule 2: 1:1 coverage between EquipmentHostState.scala events and P0 §2 host.*.v1
-  const scalaEvents = extractHostScalaEvents(hostStateText);
-  if (scalaEvents.length === 0) {
-    fail("CODE_SCAN_EMPTY", "No EquipmentHostEvent case classes found in EquipmentHostState.scala.");
-  }
-  const expectedHostEvents = new Set(scalaEvents.map(canonicalHostEventName));
-  for (const ev of expectedHostEvents) {
-    if (!hostRegistryEvents.has(ev)) {
-      fail(
-        "P0_MISSING_CODE_EVENT",
-        `Scala EquipmentHostEvent maps to '${ev}', which is NOT registered in P0 §2 (read-side fail-closed will HALT).`
-      );
-    }
-  }
-  for (const ev of hostRegistryEvents) {
-    if (!expectedHostEvents.has(ev)) {
-      fail(
-        "P0_ORPHAN_HOST_EVENT",
-        `P0 §2 registers '${ev}', which has no matching EquipmentHostEvent in EquipmentHostState.scala.`
-      );
-    }
-  }
+  // Rule 2: 1:1 coverage between Scala persistent events and P0 §2 (Host=25, Manager=7, ControlPlane=11 + 1 deferred 2b1)
+  const hostCodeCount = verifyCodeAggregateAlignment(
+    "EquipmentHostState.scala",
+    HOST_STATE_PATH,
+    "EquipmentHostEvent",
+    "Host[A-Za-z0-9_]*Event",
+    "host",
+    canonicalHostEventName,
+    hostRegistryEvents
+  );
+  const managerCodeCount = verifyCodeAggregateAlignment(
+    "EquipmentManagerState.scala",
+    MANAGER_STATE_PATH,
+    "EquipmentManagerEvent",
+    "EquipmentManagerEvent",
+    "area",
+    (n) => `area.${n}.v1`,
+    areaRegistryEvents
+  );
+  const cpCodeCount = verifyCodeAggregateAlignment(
+    "ControlPlaneState.scala",
+    CONTROL_PLANE_STATE_PATH,
+    "ControlPlaneEvent",
+    "ControlPlaneEvent",
+    "cp",
+    (n) => `cp.${n}.v1`,
+    cpRegistryEvents,
+    DEFERRED_2B1_CP_EVENTS
+  );
 
   // Rule 2b: 3-way alignment with Tier-1 EARS symbol table (monarch_types.json)
   let typesAlignedCount = 0;
@@ -310,13 +358,13 @@ function main() {
     }
   }
 
-  reportAndExit(rows.length, seenEvents.size, scalaEvents.length, typesAlignedCount);
+  reportAndExit(rows.length, seenEvents.size, hostCodeCount, managerCodeCount, cpCodeCount, typesAlignedCount);
 }
 
-function reportAndExit(rowCount = 0, eventCount = 0, hostCodeEventCount = 0, typesAlignedCount = 0) {
+function reportAndExit(rowCount = 0, eventCount = 0, hostCodeEventCount = 0, managerCodeEventCount = 0, cpCodeEventCount = 0, typesAlignedCount = 0) {
   if (failures.length === 0) {
     console.log(
-      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, ${hostCodeEventCount}/${hostCodeEventCount} EquipmentHostEvent & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
+      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, Host(${hostCodeEventCount}/25) + Manager(${managerCodeEventCount}/7) + ControlPlane(${cpCodeEventCount}/11 + 1 deferred 2b1) & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
     );
     process.exit(0);
   }

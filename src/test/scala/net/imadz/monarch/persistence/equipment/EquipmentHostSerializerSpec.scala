@@ -254,14 +254,18 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         equipmentId = eqId,
         areaId = areaId,
         executionState = EquipmentState.Running,
-        occupancy = OccupancyLifecycle(
-          phase = OccupancyPhase.Occupied,
-          activeAreaBatchId = Some(eabId),
-          taskRunEpoch = 3L,
-          epochValid = true,
-          appliedDepartures = Set((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L)),
-          appliedConditionings = Set((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L))
-        ),
+        occupancy = OccupancyLifecycle
+          .fromPersisted(
+            phase = OccupancyPhase.Occupied,
+            activeAreaBatchId = Some(eabId),
+            taskRunEpoch = 3L,
+            epochValid = true,
+            departures = Vector((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L)),
+            conditionings = Vector((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L)),
+            maxHistorySize = 16
+          )
+          .toOption
+          .get,
         transitionEpoch = 9L,
         authoritative = AuthoritativeGenerations(
           system = 2L,

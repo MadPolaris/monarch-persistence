@@ -39,7 +39,8 @@ sealed abstract case class EquipmentHostSettings private (
     passivateMaxRetries: Int,
     transitionTimeout: Option[FiniteDuration],
     snapshotEvery: Int,
-    keepNSnapshots: Int
+    keepNSnapshots: Int,
+    maxOccupancyHistorySize: Int
 )
 
 object EquipmentHostSettings {
@@ -52,7 +53,8 @@ object EquipmentHostSettings {
       passivateMaxRetries: Int,
       transitionTimeout: Option[FiniteDuration],
       snapshotEvery: Int,
-      keepNSnapshots: Int
+      keepNSnapshots: Int,
+      maxOccupancyHistorySize: Int = BoundedIdempotencyWindow.DefaultMaxSize
   ): Either[RejectCode, EquipmentHostSettings] =
     for {
       _ <- requirePositiveDuration("heartbeatTimeout", heartbeatTimeout)
@@ -62,6 +64,7 @@ object EquipmentHostSettings {
       _ <- requireOptionalPositiveDuration("transitionTimeout", transitionTimeout)
       _ <- requirePositiveInt("snapshotEvery", snapshotEvery)
       _ <- requirePositiveInt("keepNSnapshots", keepNSnapshots)
+      _ <- requirePositiveInt("maxOccupancyHistorySize", maxOccupancyHistorySize)
     } yield new EquipmentHostSettings(
       payloadCodecSettings = payloadCodecSettings,
       heartbeatTimeout = heartbeatTimeout,
@@ -70,7 +73,8 @@ object EquipmentHostSettings {
       passivateMaxRetries = passivateMaxRetries,
       transitionTimeout = transitionTimeout,
       snapshotEvery = snapshotEvery,
-      keepNSnapshots = keepNSnapshots
+      keepNSnapshots = keepNSnapshots,
+      maxOccupancyHistorySize = maxOccupancyHistorySize
     ) {}
 
   private def requirePositiveDuration(name: String, d: FiniteDuration): Either[RejectCode, Unit] =

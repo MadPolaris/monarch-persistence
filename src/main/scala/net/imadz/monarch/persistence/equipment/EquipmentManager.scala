@@ -1,422 +1,605 @@
 package net.imadz.monarch.persistence.equipment
 
+import akka.actor.typed.scaladsl.AskPattern._
 import akka.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
-import akka.actor.typed.{ActorRef, Behavior, PostStop, Terminated}
+import akka.actor.typed.{ActorRef, Behavior, Scheduler}
+import akka.persistence.typed.scaladsl.{Effect, EventSourcedBehavior, RetentionCriteria}
 import akka.persistence.typed.{PersistenceId, RecoveryCompleted}
-import akka.persistence.typed.scaladsl.{Effect, EventSourcedBehavior}
-import net.imadz.monarch.persistence.equipment.EquipmentProtocol._
+import akka.util.Timeout
+import net.imadz.monarch.domain._
 
-import scala.concurrent.duration._
+import java.time.Instant
+import scala.util.{Failure, Success}
 
-/** Equipment area supervisor, event-sourced (issue #6 merge baseline).
-  *
-  * Single-writer ledger: first-come-first-served grants (no preemption),
-  * sum of locked quota plus in-flight occupancy never exceeds capacity,
-  * in items and in bytes. Every accounting transition is persisted as an
-  * [[EquipmentEvent]] before the reply/callback that exposes it, so a
-  * crash never acknowledges a grant the journal does not hold, and
-  * recovery replays the book exactly.
-  *
-  * Crash semantics (declared, not implicit):
-  *  - delegate and client actorRefs are runtime wiring, never persisted.
-  *    Old delegate refs are void after recovery; a still-locked
-  *    reservation keeps quota + absolute lock deadline and gets a fresh
-  *    delegate when the client rebinds (RegisterClient resend with the
-  *    same registrationId, or ReserveCapacity resend with the same
-  *    requestId). Deadlines that passed while down expire on recovery
-  *    by absolute time; the lock window never restarts.
-  *  - supply callbacks go only to rebound clients. Re-registering is
-  *    idempotent: same clientId, totalWork never double-declared.
-  *  - accepted in-flight work whose delegate died keeps its occupancy;
-  *    the outcome is unknown, so nothing is silently released or
-  *    fabricated complete. The coordinator reconciles explicitly via
-  *    ReconcileCompleted. Feedback result delivery is guaranteed only
-  *    within a delegate's lifetime; the ledger guarantees accounting.
-  *  - round-robin pull order resets to registration order on recovery.
+/** Event-sourced v0.4 `EquipmentManager[In, RawFeedback]` enforcing:
+  *   - Gate-1 `PreAdmissionValidator[In]` strictly BEFORE atomic capacity deduction & enqueue
+  *   - Reverse-pull under `GroupingPolicy` (`WithinWorkOrder` & `AcrossWorkOrdersByGroupKey` without mutating `lotId`)
+  *   - Reading B delegate isolation: clients NEVER receive or hold raw host/delegate `ActorRef`s
+  *   - Gate-2 3-way `prepare` failure capacity accounting (`Retryable` / `Harmless` / `DangerousKeepAlive`)
+  *   - Physical capacity release on `MaterialDeparted(false)` / `PostConditioningCompleted` AND `ConfirmedNotStarted` reconcile
+  *   - P5 area generation ledger (`GEN|v1` cached raw proof + active-host snapshot fanout + U-3 re-sign refresh)
+  *   - Stage-1 Manager `TOK|v1` pre-check (verify-only, NEVER mutates `authGen`)
+  *   - Zero single-step / pause-gate awareness (strict F-13 isolation)
   */
 object EquipmentManager {
 
-  def fromConfig[T, R](persistenceId: PersistenceId, areaId: String,
-      config: com.typesafe.config.Config, process: Seq[T] => Seq[R]): Behavior[ManagerCommand[T, R]] = {
-    val _ = EquipmentDelegateSettings.fromConfig(config)
-    EquipmentSerialization.validate(config)
-    apply(persistenceId, areaId, EquipmentSettings.fromConfig(config), process)
-  }
+  private case object FanoutRetryTimerKey
 
-  def apply[T, R](persistenceId: PersistenceId, areaId: String, settings: EquipmentSettings,
-      process: Seq[T] => Seq[R]): Behavior[ManagerCommand[T, R]] =
-    Behaviors.setup { context =>
+  def apply[In <: BatchInputShape[_], RawFeedback](
+      areaId: AreaId,
+      settings: EquipmentManagerSettings,
+      proofVerifier: TokenProofVerifier,
+      preAdmissionValidator: Option[PreAdmissionValidator[In]] = None,
+      initialExcludedAwaitingSync: Boolean = false,
+      clock: () => Instant = () => Instant.now()
+  ): Behavior[EquipmentManagerCommand[In, RawFeedback]] =
+    Behaviors.setup { ctx =>
       Behaviors.withTimers { timers =>
-        timers.startTimerWithFixedDelay("idle-sweep", IdleSweep[T, R](),
-          math.min(settings.idleDeregisterAfter.toMillis, 60000L).millis)
-        new Manager(context, timers, areaId, settings, process).behavior(persistenceId)
+        val runtime = new ManagerRuntime[In, RawFeedback](
+          areaId = areaId,
+          settings = settings,
+          proofVerifier = proofVerifier,
+          preAdmissionValidator = preAdmissionValidator,
+          initialExcludedAwaitingSync = initialExcludedAwaitingSync,
+          clock = clock,
+          ctx = ctx,
+          timers = timers
+        )
+        EventSourcedBehavior[EquipmentManagerCommand[In, RawFeedback], EquipmentManagerEvent, EquipmentManagerState](
+          persistenceId = PersistenceId.ofUniqueId(persistenceIdFor(areaId)),
+          emptyState = EquipmentManagerState.empty(areaId),
+          commandHandler = runtime.handleCommand,
+          eventHandler = (state, event) => state.applyEvent(event)
+        ).receiveSignal {
+          case (state, RecoveryCompleted) => runtime.onRecoveryCompleted(state)
+        }.withRetention(
+          RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
+        )
       }
     }
 
-  private final class Manager[T, R](context: ActorContext[ManagerCommand[T, R]],
-      timers: TimerScheduler[ManagerCommand[T, R]], areaId: String,
-      settings: EquipmentSettings, process: Seq[T] => Seq[R]) {
-    import EquipmentEvent._
+  def persistenceIdFor(areaId: AreaId): String =
+    s"monarch-equipment-manager|${areaId.value}"
 
-    // Runtime wiring only; rebuilt after recovery, never persisted.
-    private var clientRefs = Map.empty[String, ActorRef[ClientCommand[T, R]]]
-    private var delegates = Map.empty[String, ActorRef[DelegateCommand[T, R]]]
-    private var supplyCursor = Vector.empty[String]
-    private var incarnation = 0L
+  /** Wires an `EquipmentHost`'s `onCapacityReleased` callback directly to `EquipmentManager.ReleaseCapacityCommand`
+    * so physical `MaterialDeparted(false)`, `PostConditioningCompleted`, and `VerificationResolved(ConfirmedNotStarted)`
+    * all release area capacity end-to-end (P0 #25/#51).
+    */
+  def hostCapacityReleaseCallback[In <: BatchInputShape[_], RawFeedback](
+      managerRef: ActorRef[EquipmentManagerCommand[In, RawFeedback]],
+      replyIgnore: ActorRef[Either[RejectCode, EquipmentManagerView]]
+  ): (EquipmentId, EquipmentAreaBatchId, Long) => Unit =
+    (_, areaBatchId, _) =>
+      managerRef ! EquipmentManagerCommand.ReleaseCapacityCommand(
+        equipmentAreaBatchId = areaBatchId,
+        reconcileUnstarted = false,
+        replyTo = replyIgnore
+      )
 
-    private def now: Long = System.currentTimeMillis()
+  private final class ManagerRuntime[In <: BatchInputShape[_], RawFeedback](
+      areaId: AreaId,
+      settings: EquipmentManagerSettings,
+      proofVerifier: TokenProofVerifier,
+      preAdmissionValidator: Option[PreAdmissionValidator[In]],
+      initialExcludedAwaitingSync: Boolean,
+      clock: () => Instant,
+      ctx: ActorContext[EquipmentManagerCommand[In, RawFeedback]],
+      timers: TimerScheduler[EquipmentManagerCommand[In, RawFeedback]]
+  ) {
+    import EquipmentManagerCommand._
+    import EquipmentManagerEvent._
 
-    /** Pure grant planning against a (possibly simulated) ledger state.
-      * Zero grant plans no reservation and creates no delegate.
+    type Cmd    = EquipmentManagerCommand[In, RawFeedback]
+    type HostRef = ActorRef[EquipmentHostCommand[In, RawFeedback]]
+    type MgrEf  = Effect[EquipmentManagerEvent, EquipmentManagerState]
+
+    private implicit val scheduler: Scheduler = ctx.system.scheduler
+
+    private var admissionMode: AreaAdmissionMode =
+      if (initialExcludedAwaitingSync) AreaAdmissionMode.ExcludedAwaitingSync else AreaAdmissionMode.Open
+    private var activeHosts: Map[EquipmentId, HostRef]                      = Map.empty
+    private var livePendingFanoutHosts: Set[EquipmentId]                    = Set.empty
+    private var liveActiveFanout: Option[UpdateAuthoritativeGeneration]     = None
+    private var liveCachedProofs: Map[RotationScope, UpdateAuthoritativeGeneration] = Map.empty
+    private var fanoutWaiters: Vector[ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]] = Vector.empty
+    private var fanoutHookActive: Boolean                                   = false
+
+    def onRecoveryCompleted(state: EquipmentManagerState): Unit = {
+      liveCachedProofs = state.cachedGenProofs
+      val persistedPending = state.pendingFanoutHosts
+      if (persistedPending.nonEmpty) {
+        val stillLive = persistedPending.intersect(activeHosts.keySet)
+        if (stillLive.isEmpty) {
+          livePendingFanoutHosts = Set.empty
+          liveActiveFanout = None
+          fanoutHookActive = false
+          if (!initialExcludedAwaitingSync) admissionMode = AreaAdmissionMode.Open
+        } else {
+          livePendingFanoutHosts = stillLive
+          liveActiveFanout = state.activeFanoutScope.flatMap(liveCachedProofs.get)
+          fanoutHookActive = true
+          dispatchFanoutToPending()
+          scheduleFanoutRetry()
+        }
+      }
+    }
+
+    def handleCommand(state: EquipmentManagerState, cmd: Cmd): MgrEf = cmd match {
+      case c: RegisterBatchCommand[In, RawFeedback]            => handleRegister(state, c)
+      case c: UnregisterBatchCommand[In, RawFeedback]          => handleUnregister(state, c)
+      case c: PullBatchCommand[In, RawFeedback]                => handlePull(state, c)
+      case c: AccountPrepareFailedCommand[In, RawFeedback]     => handlePrepareFailed(state, c)
+      case c: ReleaseCapacityCommand[In, RawFeedback]          => handleReleaseCapacity(state, c)
+      case c: SyncAreaGenerationCommand[In, RawFeedback]       => handleSyncGeneration(state, c)
+      case c: RecordHostGenerationAckCommand[In, RawFeedback]  => handleHostGenAck(state, c)
+      case c: PreCheckAndForwardCommand[In, RawFeedback]       => handlePreCheckAndForward(state, c)
+      case c: RegisterActiveHostCommand[In, RawFeedback]       => handleRegisterActiveHost(state, c)
+      case c: UnregisterActiveHostCommand[In, RawFeedback]     => handleUnregisterActiveHost(state, c)
+      case c: MarkExcludedAwaitingSyncCommand[In, RawFeedback] => handleMarkExcluded(state, c)
+      case c: GetManagerSnapshot[In, RawFeedback]              => Effect.reply(c.replyTo)(viewOf(state))
+      case _: HostFanoutRetryTick[In, RawFeedback]             => handleFanoutRetryTick()
+      case c: HostGenReplyAdapted[In, RawFeedback]             => handleHostGenReplyAdapted(state, c)
+    }
+
+    private def handleRegister(state: EquipmentManagerState, cmd: RegisterBatchCommand[In, RawFeedback]): MgrEf =
+      validateRegistration(state, cmd.registration, cmd.targetEquipmentId) match {
+        case Left(err) =>
+          Effect.reply(cmd.replyTo)(Left(err))
+        case Right(entry) =>
+          Effect
+            .persist(AreaBatchRegistered(entry))
+            .thenReply(cmd.replyTo)(updated => Right(viewOf(updated)))
+      }
+
+    private def validateRegistration(
+        state: EquipmentManagerState,
+        reg: AreaBatchRegistration[In],
+        targetEquipmentId: EquipmentId
+    ): Either[RejectCode, ManagerQueuedEntry] =
+      for {
+        _ <- requireAreaOpen()
+        _ <- runGate1(reg, targetEquipmentId)
+        _ <- checkRegIdentityAndQty(state, reg)
+        _ <- checkRegCapacity(state, reg)
+      } yield {
+        val pb = reg.processBatch
+        ManagerQueuedEntry(
+          processBatchId = pb.processBatchId,
+          workOrderId = pb.workOrderId,
+          lotId = pb.lotId,
+          originalLotId = pb.originalLotId,
+          itemCount = reg.itemCount,
+          amountMinor = pb.input.manifest.totalAmountMinor,
+          byteSize = reg.byteSize,
+          groupKey = reg.groupKey,
+          registeredAtMillis = clock().toEpochMilli
+        )
+      }
+
+    private def requireAreaOpen(): Either[RejectCode, Unit] =
+      if (admissionMode == AreaAdmissionMode.Open) Right(())
+      else Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaExcludedAwaitingSync))
+
+    private def runGate1(reg: AreaBatchRegistration[In], equipmentId: EquipmentId): Either[RejectCode, Unit] =
+      preAdmissionValidator.fold[Either[RejectCode, Unit]](Right(()))(_.validate(reg.processBatch.input, areaId, equipmentId))
+
+    private def checkRegIdentityAndQty(state: EquipmentManagerState, reg: AreaBatchRegistration[In]): Either[RejectCode, Unit] =
+      if (reg.processBatch.targetAreaId != areaId) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.TokenScopeAreaMismatch))
+      } else if (state.isAlreadyRegistered(reg.processBatch.processBatchId)) {
+        Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaRegistrationAlreadyExists}:${reg.processBatch.processBatchId.value}"))
+      } else if (reg.itemCount <= 0L) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch))
+      } else if (reg.byteSize <= 0L) {
+        Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.InvalidCapacity}:byteSize=${reg.byteSize}"))
+      } else {
+        Right(())
+      }
+
+    private def checkRegCapacity(state: EquipmentManagerState, reg: AreaBatchRegistration[In]): Either[RejectCode, Unit] = {
+      val cap = settings.capacity
+      if (reg.itemCount > cap.maxBatchItems) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaBatchItemLimitExceeded))
+      } else if (state.usedItems + reg.itemCount > cap.maxItems) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaCapacityExceeded))
+      } else if (state.usedBytes + reg.byteSize > cap.maxBytes) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaByteCapacityExceeded))
+      } else {
+        Right(())
+      }
+    }
+
+    private def handleUnregister(state: EquipmentManagerState, cmd: UnregisterBatchCommand[In, RawFeedback]): MgrEf =
+      state.queued.find(_.processBatchId == cmd.processBatchId) match {
+        case None =>
+          Effect.reply(cmd.replyTo)(
+            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaRegistrationNotFound}:${cmd.processBatchId.value}"))
+          )
+        case Some(entry) =>
+          val ev = AreaBatchUnregistered(entry.processBatchId, entry.itemCount, entry.byteSize, clock().toEpochMilli)
+          Effect.persist(ev).thenReply(cmd.replyTo)(updated => Right(viewOf(updated)))
+      }
+
+    private def handlePull(state: EquipmentManagerState, cmd: PullBatchCommand[In, RawFeedback]): MgrEf =
+      planPull(state, cmd) match {
+        case Left(err) =>
+          Effect.reply(cmd.replyTo)(Left(err))
+        case Right((ev, result)) =>
+          Effect.persist(ev).thenReply(cmd.replyTo)(_ => Right(result))
+      }
+
+    private def planPull(
+        state: EquipmentManagerState,
+        cmd: PullBatchCommand[In, RawFeedback]
+    ): Either[RejectCode, (EquipmentManagerEvent, AreaPullResult)] =
+      for {
+        _      <- requireAreaOpen()
+        _      <- checkConcurrencyAndQueue(state)
+        eabId   = state.nextAreaBatchId
+        cohort  = if (cmd.grouped) selectCompatibleCohort(state.queued) else Vector(state.queued.head)
+        descs  <- buildCohortDescriptors(eabId, cohort, cmd.customBuilder)
+        _      <- verifyCrossWorkOrderLotIntegrity(cohort, descs)
+      } yield {
+        val nowMs = clock().toEpochMilli
+        if (cmd.grouped && cohort.size > 1) {
+          val ev = AreaGroupingLoaded(
+            equipmentAreaBatchId = eabId,
+            processBatchIds = cohort.map(_.processBatchId),
+            workOrderIds = cohort.map(_.workOrderId).distinct,
+            lotIds = cohort.map(_.lotId),
+            groupKey = cohort.head.groupKey,
+            totalItems = cohort.map(_.itemCount).sum,
+            totalBytes = cohort.map(_.byteSize).sum,
+            assignedEquipmentId = Some(cmd.requestingEquipmentId),
+            atMillis = nowMs
+          )
+          (ev, AreaPullResult(eabId, grouped = true, batches = descs))
+        } else {
+          val head = cohort.head
+          val ev = AreaBatchPulled(
+            equipmentAreaBatchId = eabId,
+            processBatchId = head.processBatchId,
+            workOrderId = head.workOrderId,
+            lotId = head.lotId,
+            itemCount = head.itemCount,
+            byteSize = head.byteSize,
+            assignedEquipmentId = Some(cmd.requestingEquipmentId),
+            atMillis = nowMs
+          )
+          (ev, AreaPullResult(eabId, grouped = false, batches = descs))
+        }
+      }
+
+    private def checkConcurrencyAndQueue(state: EquipmentManagerState): Either[RejectCode, Unit] =
+      if (state.inFlight.size >= settings.capacity.maxConcurrentBatches) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaConcurrentBatchesExceeded))
+      } else if (state.queued.isEmpty) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaQueueEmpty))
+      } else {
+        Right(())
+      }
+
+    private def selectCompatibleCohort(queued: Vector[ManagerQueuedEntry]): Vector[ManagerQueuedEntry] = {
+      val anchor = queued.head
+      val (selected, _) = queued.tail.foldLeft((Vector(anchor), anchor.itemCount)) { case ((sel, accItems), candidate) =>
+        if (isPolicyCompatible(anchor, candidate) && accItems + candidate.itemCount <= settings.capacity.maxBatchItems) {
+          (sel :+ candidate, accItems + candidate.itemCount)
+        } else {
+          (sel, accItems)
+        }
+      }
+      selected
+    }
+
+    private def isPolicyCompatible(anchor: ManagerQueuedEntry, candidate: ManagerQueuedEntry): Boolean =
+      settings.groupingPolicy match {
+        case GroupingPolicy.WithinWorkOrder(_, _)          => candidate.workOrderId == anchor.workOrderId
+        case GroupingPolicy.AcrossWorkOrdersByGroupKey(_)  => candidate.groupKey == anchor.groupKey
+      }
+
+    private def buildCohortDescriptors(
+        eabId: EquipmentAreaBatchId,
+        cohort: Vector[ManagerQueuedEntry],
+        customBuilder: Option[Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]]]
+    ): Either[RejectCode, Vector[PulledBatchDescriptor]] =
+      customBuilder match {
+        case Some(fn) => fn(cohort)
+        case None =>
+          Right(cohort.zipWithIndex.map { case (entry, idx) =>
+            val descBatchId = if (cohort.size == 1) eabId else EquipmentAreaBatchId(s"${eabId.value}-${idx + 1}")
+            PulledBatchDescriptor(
+              equipmentAreaBatchId = descBatchId,
+              processBatchId = entry.processBatchId,
+              workOrderId = entry.workOrderId,
+              lotId = entry.lotId,
+              originalLotId = entry.originalLotId,
+              itemCount = entry.itemCount,
+              amountMinor = entry.amountMinor
+            )
+          })
+      }
+
+    private def verifyCrossWorkOrderLotIntegrity(
+        cohort: Vector[ManagerQueuedEntry],
+        descs: Vector[PulledBatchDescriptor]
+    ): Either[RejectCode, Unit] = {
+      val byPb           = cohort.map(e => e.processBatchId -> e).toMap
+      val distinctWos    = cohort.map(_.workOrderId).toSet
+      val lotMutated     = descs.exists(d => isDescriptorMutated(byPb, d))
+      val collapsedCross = distinctWos.size > 1 && descs.map(_.workOrderId).toSet.size < distinctWos.size
+      if (lotMutated || collapsedCross) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+      } else {
+        Right(())
+      }
+    }
+
+    private def isDescriptorMutated(
+        byPb: Map[ProcessBatchId, ManagerQueuedEntry],
+        desc: PulledBatchDescriptor
+    ): Boolean =
+      byPb.get(desc.processBatchId) match {
+        case None      => true
+        case Some(src) => desc.workOrderId != src.workOrderId || desc.lotId != src.lotId || desc.originalLotId != src.originalLotId
+      }
+
+    private def handlePrepareFailed(state: EquipmentManagerState, cmd: AccountPrepareFailedCommand[In, RawFeedback]): MgrEf =
+      state.inFlight.get(cmd.equipmentAreaBatchId) match {
+        case None =>
+          Effect.reply(cmd.replyTo)(
+            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaBatchNotInFlight}:${cmd.equipmentAreaBatchId.value}"))
+          )
+        case Some(alloc) =>
+          val action = classifyPrepareFailure(alloc, cmd.code)
+          val ev     = AreaPrepareFailedAccounted(cmd.equipmentAreaBatchId, cmd.code, action, clock().toEpochMilli)
+          Effect.persist(ev).thenReply(cmd.replyTo)(_ => Right(action))
+      }
+
+    private def classifyPrepareFailure(alloc: ManagerInFlightEntry, code: RejectCode): PrepareFailureAction =
+      code.disposition match {
+        case RejectDisposition.Retryable if alloc.redispatchAttempts < settings.maxInAreaRedispatches =>
+          val attempt = alloc.redispatchAttempts + 1
+          PrepareFailureAction.RedispatchInArea(attempt, settings.maxInAreaRedispatches - attempt)
+        case RejectDisposition.DangerousKeepAlive =>
+          PrepareFailureAction.HoldForVerification(alloc.equipmentAreaBatchId, alloc.itemCount, alloc.byteSize)
+        case _ =>
+          PrepareFailureAction.ReleaseAndReturnSameStep(alloc.itemCount, alloc.byteSize, alloc.processBatchIds)
+      }
+
+    private def handleReleaseCapacity(state: EquipmentManagerState, cmd: ReleaseCapacityCommand[In, RawFeedback]): MgrEf =
+      state.inFlight.get(cmd.equipmentAreaBatchId) match {
+        case None =>
+          Effect.reply(cmd.replyTo)(
+            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaBatchNotInFlight}:${cmd.equipmentAreaBatchId.value}"))
+          )
+        case Some(alloc) if cmd.reconcileUnstarted && !alloc.heldForVerification =>
+          Effect.reply(cmd.replyTo)(
+            Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaBatchNotHeld}:${cmd.equipmentAreaBatchId.value}"))
+          )
+        case Some(alloc) =>
+          val ev = AreaCapacityReleased(
+            equipmentAreaBatchId = alloc.equipmentAreaBatchId,
+            releasedItems = alloc.itemCount,
+            releasedBytes = alloc.byteSize,
+            reconciledUnstarted = cmd.reconcileUnstarted,
+            atMillis = clock().toEpochMilli
+          )
+          Effect.persist(ev).thenReply(cmd.replyTo)(updated => Right(viewOf(updated)))
+      }
+
+    private def handleSyncGeneration(state: EquipmentManagerState, cmd: SyncAreaGenerationCommand[In, RawFeedback]): MgrEf = {
+      val genCmd = cmd.command
+      FencingValidator.validateGenerationUpdate(
+        cmd = genCmd,
+        targetAreaId = areaId,
+        targetEquipmentId = EquipmentId(s"manager-${areaId.value}"),
+        authoritative = state.authoritative,
+        verifier = proofVerifier,
+        now = clock()
+      ) match {
+        case Left(err) =>
+          Effect.reply(cmd.replyTo)(Left(err))
+        case Right(GenerationUpdateDecision.IdempotentAck(_)) if admissionMode == AreaAdmissionMode.Open =>
+          handleIdempotentOpenGenSync(state, genCmd, cmd.replyTo)
+        case Right(_) =>
+          persistAndFanoutGenSync(genCmd, cmd.replyTo)
+      }
+    }
+
+    /** U-3 30s STUCK re-sign refresh: if fanout is still running for the same generation, refresh cached
+      * proof (fresh `proofExpiresAt`) and re-drive pending unacked hosts WITHOUT persisting a duplicate event.
       */
-    private def planGrant(state: EquipmentLedgerState, client: LedgerClient, wantItems: Int,
-        requestId: Option[String]): Option[QuotaReserved] = {
-      val availableItems = math.max(0, settings.capacityItems - state.occupiedItems)
-      val availableBytes = math.max(0L, settings.capacityBytes - state.occupiedBytes)
-      val byBytes = (availableBytes / settings.maxItemBytes).toInt
-      val quota = if (state.liveDelegates >= settings.delegateConcurrency) 0
-        else Seq(wantItems, state.remaining(client), availableItems, byBytes, settings.batchSize).min
-      if (quota <= 0) None
-      else Some(QuotaReserved(s"reservation-${state.sequence + 1}", client.clientId, requestId,
-        quota, quota.toLong * settings.maxItemBytes, now + settings.quotaLock.toMillis, now))
-    }
-
-    /** Round-robin pull: next rebound client with remaining work. */
-    private def planSupply(state: EquipmentLedgerState,
-        exclude: Option[String]): Option[QuotaReserved] = {
-      val eligible = supplyCursor.filter(id => !exclude.contains(id) && clientRefs.contains(id))
-        .filter(id => state.clients.get(id).exists(c => state.remaining(c) > 0))
-      eligible.view.flatMap(id => planGrant(state, state.clients(id),
-        state.clients(id).totalWork, None).map(g => (id, g))).headOption.map { case (id, grant) =>
-        supplyCursor = supplyCursor.filterNot(_ == id) :+ id
-        grant
+    private def handleIdempotentOpenGenSync(
+        state: EquipmentManagerState,
+        genCmd: UpdateAuthoritativeGeneration,
+        replyTo: ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]
+    ): MgrEf = {
+      liveCachedProofs = liveCachedProofs.updated(genCmd.scope, genCmd)
+      if (livePendingFanoutHosts.nonEmpty && liveActiveFanout.exists(a => a.scope == genCmd.scope && a.newGeneration == genCmd.newGeneration)) {
+        liveActiveFanout = Some(genCmd)
+        fanoutWaiters = fanoutWaiters :+ replyTo
+        fanoutHookActive = true
+        dispatchFanoutToPending()
+        scheduleFanoutRetry()
+        Effect.none
+      } else {
+        Effect.reply(replyTo)(Right(AreaGenerationUpdateAck(areaId, genCmd.scope, genCmd.newGeneration, state.authoritative)))
       }
     }
 
-    private def spawnDelegate(reservation: LedgerReservation,
-        clientRef: ActorRef[ClientCommand[T, R]]): ActorRef[DelegateCommand[T, R]] = {
-      incarnation += 1
-      val delegate = context.spawn(
-        EquipmentDelegate[T, R](reservation.clientId, reservation.reservationId, reservation.quota,
-          reservation.quotaBytes, reservation.lockDeadlineMillis, settings,
-          clientRef, context.self, process),
-        s"equipment-delegate-${reservation.reservationId}-$incarnation")
-      context.watch(delegate)
-      delegates += reservation.reservationId -> delegate
-      val remaining = reservation.lockDeadlineMillis - now
-      if (remaining > 0) timers.startSingleTimer(s"lock-${reservation.reservationId}",
-        LockExpired[T, R](reservation.reservationId), remaining.millis)
-      delegate
+    private def persistAndFanoutGenSync(
+        genCmd: UpdateAuthoritativeGeneration,
+        replyTo: ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]
+    ): MgrEf = {
+      val snapped = activeHosts.keySet.toVector.sortBy(_.value)
+      val ev      = AreaGenerationSynced(genCmd, snapped, clock().toEpochMilli)
+      Effect.persist(ev).thenRun { updated =>
+        liveCachedProofs = liveCachedProofs.updated(genCmd.scope, genCmd)
+        if (snapped.isEmpty) {
+          completeFanoutNow(updated, genCmd, Vector(replyTo))
+        } else {
+          livePendingFanoutHosts = snapped.toSet
+          liveActiveFanout = Some(genCmd)
+          fanoutWaiters = Vector(replyTo)
+          fanoutHookActive = true
+          dispatchFanoutToPending()
+          scheduleFanoutRetry()
+        }
+      }
     }
 
-    /** Fresh delegate for a surviving reservation whose old ref is void. */
-    private def ensureDelegate(reservation: LedgerReservation,
-        clientRef: ActorRef[ClientCommand[T, R]]): ActorRef[DelegateCommand[T, R]] =
-      delegates.getOrElse(reservation.reservationId, spawnDelegate(reservation, clientRef))
+    private def handleHostGenAck(
+        state: EquipmentManagerState,
+        cmd: RecordHostGenerationAckCommand[In, RawFeedback]
+    ): MgrEf = {
+      val matches = liveActiveFanout.exists(a => a.scope == cmd.scope && a.newGeneration == cmd.ackGeneration)
+      if (matches && livePendingFanoutHosts.contains(cmd.equipmentId)) {
+        livePendingFanoutHosts = livePendingFanoutHosts - cmd.equipmentId
+        if (livePendingFanoutHosts.isEmpty) {
+          liveActiveFanout.foreach(active => completeFanoutNow(state, active, fanoutWaiters))
+        }
+      }
+      cmd.replyTo.foreach(_ ! viewOf(state))
+      Effect.none
+    }
 
-    private def reservationOf(grant: QuotaReserved): LedgerReservation =
-      LedgerReservation(grant.reservationId, grant.clientId, grant.requestId, grant.quota,
-        grant.quotaBytes, grant.lockDeadlineMillis, ReservationPhase.Locked)
+    private def handleHostGenReplyAdapted(
+        state: EquipmentManagerState,
+        adapted: HostGenReplyAdapted[In, RawFeedback]
+    ): MgrEf = adapted.reply match {
+      case Right(ack) =>
+        handleHostGenAck(state, RecordHostGenerationAckCommand(ack.hostId, ack.scope, ack.newGeneration))
+      case Left(_) =>
+        Effect.none
+    }
 
-    /** Persist, then expose: spawn supply delegate + callback after commit. */
-    private def persistWithSupply(events: Seq[EquipmentEvent],
-        supply: Option[QuotaReserved],
-        extra: () => Unit = () => ()): Effect[EquipmentEvent, EquipmentLedgerState] =
-      Effect.persist(events).thenRun { (_: EquipmentLedgerState) =>
-        extra()
-        supply.foreach { grant =>
-          clientRefs.get(grant.clientId).foreach { ref =>
-            val delegate = spawnDelegate(reservationOf(grant), ref)
-            ref ! SupplyRequest[T, R](grant.clientId, grant.reservationId, grant.quota,
-              grant.lockDeadlineMillis, delegate)
+    private def handleFanoutRetryTick(): MgrEf = {
+      if (livePendingFanoutHosts.nonEmpty && fanoutHookActive) {
+        dispatchFanoutToPending()
+      } else {
+        timers.cancel(FanoutRetryTimerKey)
+      }
+      Effect.none
+    }
+
+    private def completeFanoutNow(
+        state: EquipmentManagerState,
+        genCmd: UpdateAuthoritativeGeneration,
+        waiters: Vector[ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]]
+    ): Unit = {
+      livePendingFanoutHosts = Set.empty
+      liveActiveFanout = None
+      fanoutHookActive = false
+      fanoutWaiters = Vector.empty
+      admissionMode = AreaAdmissionMode.Open
+      timers.cancel(FanoutRetryTimerKey)
+      val ack = AreaGenerationUpdateAck(areaId, genCmd.scope, genCmd.newGeneration, state.authoritative)
+      waiters.foreach(_ ! Right(ack))
+    }
+
+    private def dispatchFanoutToPending(): Unit =
+      liveActiveFanout.foreach { genCmd =>
+        implicit val askTimeout: Timeout = Timeout(settings.hostGenAckTimeout)
+        livePendingFanoutHosts.foreach { eqId =>
+          activeHosts.get(eqId).foreach { hostRef =>
+            ctx.pipeToSelf(
+              hostRef.ask[Either[RejectCode, GenerationUpdateAck]](replyTo =>
+                EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, replyTo)
+              )
+            ) {
+              case Success(res) => HostGenReplyAdapted(eqId, genCmd.scope, genCmd.newGeneration, res)
+              case Failure(_) =>
+                HostGenReplyAdapted(
+                  eqId,
+                  genCmd.scope,
+                  genCmd.newGeneration,
+                  Left(CoreRejectCodes.retryable("HOST_GEN_SYNC_TIMEOUT"))
+                )
+            }
           }
         }
       }
 
-    private def simulate(state: EquipmentLedgerState,
-        events: Seq[EquipmentEvent]): EquipmentLedgerState =
-      events.foldLeft(state)(EquipmentLedgerState.evolve)
+    private def scheduleFanoutRetry(): Unit =
+      timers.startTimerWithFixedDelay(
+        FanoutRetryTimerKey,
+        HostFanoutRetryTick[In, RawFeedback](),
+        settings.hostGenRetryInterval
+      )
 
-    def behavior(persistenceId: PersistenceId): Behavior[ManagerCommand[T, R]] =
-      EventSourcedBehavior[ManagerCommand[T, R], EquipmentEvent, EquipmentLedgerState](
-        persistenceId, EquipmentLedgerState(), handle, EquipmentLedgerState.evolve)
-        .receiveSignal {
-          case (state, RecoveryCompleted) =>
-            supplyCursor = state.supplyCursor
-            state.reservations.values.filter(_.phase == ReservationPhase.Locked).foreach { r =>
-              val remaining = r.lockDeadlineMillis - now
-              if (remaining <= 0) context.self ! LockExpired[T, R](r.reservationId)
-              else timers.startSingleTimer(s"lock-${r.reservationId}",
-                LockExpired[T, R](r.reservationId), remaining.millis)
-            }
-          case (_, Terminated(ref)) =>
-            delegates = delegates.filterNot { case (_, d) => d == ref }
+    private def handlePreCheckAndForward(
+        state: EquipmentManagerState,
+        cmd: PreCheckAndForwardCommand[In, RawFeedback]
+    ): MgrEf = {
+      val check = for {
+        _ <- if (cmd.kind.isAdvance) requireAreaOpen() else Right(())
+        _ <- FencingValidator.validateAtManagerPreCheck(
+               token = cmd.token,
+               kind = cmd.kind,
+               areaId = areaId,
+               areaKnownAuth = state.authoritative,
+               verifier = proofVerifier,
+               now = clock()
+             )
+        _ <- forwardIfRequested(cmd.equipmentId, cmd.hostCommand)
+      } yield ()
+      Effect.reply(cmd.replyTo)(check)
+    }
+
+    private def forwardIfRequested(
+        equipmentId: EquipmentId,
+        hostCommand: Option[EquipmentHostCommand[In, RawFeedback]]
+    ): Either[RejectCode, Unit] = hostCommand match {
+      case None => Right(())
+      case Some(hc) =>
+        activeHosts.get(equipmentId) match {
+          case None =>
+            Left(CoreRejectCodes.harmless(s"${EquipmentManagerRejectCodes.UnknownEquipmentHost}:${equipmentId.value}"))
+          case Some(ref) =>
+            ref ! hc
+            Right(())
         }
-        .snapshotWhen((_, _, sequenceNr) => sequenceNr % 100L == 0L)
+    }
 
-    private def handle(state: EquipmentLedgerState,
-        command: ManagerCommand[T, R]): Effect[EquipmentEvent, EquipmentLedgerState] =
-      command match {
-        case RegisterClient(_, registrationId, totalWork, clientRef, replyTo) =>
-          state.byRegistration(registrationId) match {
-            case Some(existing) => // idempotent resend / rebind after recovery
-              clientRefs += existing.clientId -> clientRef
-              if (!supplyCursor.contains(existing.clientId)) supplyCursor :+= existing.clientId
-              val locked = state.reservations.values
-                .filter(r => r.clientId == existing.clientId && r.phase == ReservationPhase.Locked)
-                .toSeq.sortBy(_.lockDeadlineMillis).headOption
-              locked match {
-                case Some(r) if r.lockDeadlineMillis > now =>
-                  replyTo ! Registered(existing.clientId, Some(r.reservationId), r.quota,
-                    r.lockDeadlineMillis, Some(ensureDelegate(r, clientRef)))
-                  Effect.none
-                case Some(r) => // deadline passed (e.g. while manager was down): expire, re-grant
-                  val expired = ReservationExpired(r.reservationId, existing.clientId, now)
-                  val after = simulate(state, Seq(expired))
-                  val grant = planGrant(after, after.clients(existing.clientId), totalWork, None)
-                  Effect.persist(expired +: grant.toSeq).thenRun { (_: EquipmentLedgerState) =>
-                    delegates.get(r.reservationId).foreach(context.stop)
-                    delegates -= r.reservationId
-                    replyTo ! Registered(existing.clientId, grant.map(_.reservationId),
-                      grant.map(_.quota).getOrElse(0), grant.map(_.lockDeadlineMillis).getOrElse(0L),
-                      grant.map(g => spawnDelegate(reservationOf(g), clientRef)))
-                  }
-                case None =>
-                  planGrant(state, existing, totalWork, None) match {
-                    case Some(grant) =>
-                      Effect.persist(grant).thenRun { (_: EquipmentLedgerState) =>
-                        replyTo ! Registered(existing.clientId, Some(grant.reservationId),
-                          grant.quota, grant.lockDeadlineMillis,
-                          Some(spawnDelegate(reservationOf(grant), clientRef)))
-                      }
-                    case None =>
-                      replyTo ! Registered(existing.clientId, None, 0, 0L, None)
-                      Effect.none
-                  }
-              }
-            case None =>
-              val clientId = s"client-${state.sequence + 1}"
-              val registered = ClientRegistered(clientId, registrationId, areaId,
-                math.max(0, totalWork), now)
-              val after = simulate(state, Seq(registered))
-              val grant = planGrant(after, after.clients(clientId), totalWork, None)
-              Effect.persist(registered +: grant.toSeq).thenRun { (_: EquipmentLedgerState) =>
-                clientRefs += clientId -> clientRef
-                supplyCursor :+= clientId
-                replyTo ! Registered(clientId, grant.map(_.reservationId),
-                  grant.map(_.quota).getOrElse(0), grant.map(_.lockDeadlineMillis).getOrElse(0L),
-                  grant.map(g => spawnDelegate(reservationOf(g), clientRef)))
-              }
-          }
-
-        case ReserveCapacity(clientId, requestId, wantItems, replyTo) =>
-          state.byRequest(requestId).filter(_.phase == ReservationPhase.Locked) match {
-            case Some(r) if r.clientId != clientId =>
-              replyTo ! ReserveRejected(requestId, Codes.UnknownReservation)
-              Effect.none
-            case Some(r) if r.lockDeadlineMillis <= now =>
-              val expired = ReservationExpired(r.reservationId, clientId, now)
-              val supply = planSupply(simulate(state, Seq(expired)), exclude = Some(clientId))
-              persistWithSupply(expired +: supply.toSeq, supply, () => {
-                  delegates.get(r.reservationId).foreach(context.stop)
-                  delegates -= r.reservationId
-                  replyTo ! ReserveRejected(requestId, Codes.ReservationExpired)
-              })
-            case Some(r) => // requestId idempotent: same reservation, fresh delegate if void
-              clientRefs.get(clientId) match {
-                case Some(ref) =>
-                  replyTo ! Reserved(requestId, r.reservationId, r.quota, r.lockDeadlineMillis,
-                    ensureDelegate(r, ref))
-                case None => replyTo ! ReserveRejected(requestId, Codes.ClientNotBound)
-              }
-              Effect.none
-            case None =>
-              (state.clients.get(clientId), clientRefs.get(clientId)) match {
-                case (None, _) =>
-                  replyTo ! ReserveRejected(requestId, Codes.UnknownClient); Effect.none
-                case (_, None) =>
-                  replyTo ! ReserveRejected(requestId, Codes.ClientNotBound); Effect.none
-                case (Some(client), Some(ref)) =>
-                  planGrant(state, client, wantItems, Some(requestId)) match {
-                    case Some(grant) =>
-                      Effect.persist(grant).thenRun { (_: EquipmentLedgerState) =>
-                        replyTo ! Reserved(requestId, grant.reservationId, grant.quota,
-                          grant.lockDeadlineMillis, spawnDelegate(reservationOf(grant), ref))
-                      }
-                    case None =>
-                      replyTo ! ReserveRejected(requestId, Codes.NoCapacity); Effect.none
-                  }
-              }
-          }
-
-        case AdjustTotalWork(_, _, replyTo) =>
-          replyTo ! AdjustReply(Codes.TotalWorkImmutable)
-          Effect.none
-
-        case DeregisterClient(clientId, replyTo) =>
-          state.clients.get(clientId) match {
-            case None =>
-              replyTo ! DeregisterReply(clientId, Some(Codes.UnknownClient)); Effect.none
-            case Some(client) if client.inFlight > 0 || state.clientReserved(clientId) > 0 =>
-              replyTo ! DeregisterReply(clientId, Some(Codes.DeregisterInFlight)); Effect.none
-            case Some(client) =>
-              val event = ClientDeregistered(clientId, client.totalWork - client.completed,
-                auto = false, now)
-              Effect.persist(event).thenRun { (_: EquipmentLedgerState) =>
-                clientRefs -= clientId
-                supplyCursor = supplyCursor.filterNot(_ == clientId)
-                replyTo ! DeregisterReply(clientId, None)
-              }
-          }
-
-        case ReconcileCompleted(clientId, reservationId, replyTo) =>
-          state.reservations.get(reservationId).filter(_.clientId == clientId) match {
-            case None =>
-              replyTo ! ReconcileReply(clientId, reservationId, Some(Codes.UnknownReservation))
-              Effect.none
-            case Some(r) if r.phase == ReservationPhase.Accepted =>
-              val completed = TasksCompleted(reservationId, clientId, r.acceptedItems,
-                r.acceptedBytes, reconciled = true, now)
-              val supply = planSupply(simulate(state, Seq(completed)), exclude = None)
-              persistWithSupply(completed +: supply.toSeq, supply, () => {
-                  replyTo ! ReconcileReply(clientId, reservationId, None)
-              })
-            case Some(r) if r.phase == ReservationPhase.Finished && r.acceptedItems > 0 =>
-              replyTo ! ReconcileReply(clientId, reservationId, None) // idempotent replay
-              Effect.none
-            case Some(_) =>
-              replyTo ! ReconcileReply(clientId, reservationId, Some(Codes.ReservationNotInFlight))
-              Effect.none
-          }
-
-        case GetClientState(clientId, replyTo) =>
-          replyTo ! state.clients.get(clientId).map(c =>
-            ClientState(c.clientId, c.totalWork, c.completed, state.clientReserved(clientId),
-              c.inFlight))
-          Effect.none
-
-        case DelegateReceived(clientId, reservationId, items, bytes) =>
-          state.reservations.get(reservationId)
-            .filter(r => r.phase == ReservationPhase.Locked && r.clientId == clientId) match {
-            case Some(_) => Effect.persist(TasksAccepted(reservationId, clientId, items, bytes, now))
-            case None => Effect.none
-          }
-
-        case DelegateCompleted(clientId, reservationId, items, bytes) =>
-          state.reservations.get(reservationId)
-            .filter(r => r.phase == ReservationPhase.Accepted && r.clientId == clientId) match {
-            case Some(_) =>
-              val completed = TasksCompleted(reservationId, clientId, items, bytes,
-                reconciled = false, now)
-              val supply = planSupply(simulate(state, Seq(completed)), exclude = None)
-              persistWithSupply(completed +: supply.toSeq, supply, () => {
-                  timers.cancel(s"lock-$reservationId")
-                  delegates -= reservationId
-              })
-            case None => Effect.none
-          }
-
-        case LockExpired(reservationId) =>
-          state.reservations.get(reservationId)
-            .filter(_.phase == ReservationPhase.Locked) match {
-            case Some(r) =>
-              val expired = ReservationExpired(reservationId, r.clientId, now)
-              val supply = planSupply(simulate(state, Seq(expired)), exclude = Some(r.clientId))
-              persistWithSupply(expired +: supply.toSeq, supply, () => {
-                  delegates.get(reservationId).foreach(context.stop)
-                  delegates -= reservationId
-                  clientRefs.get(r.clientId).foreach(_ !
-                    EquipmentProtocol.ReservationExpired[T, R](r.clientId, reservationId))
-              })
-            case None => Effect.none
-          }
-
-        case IdleSweep() =>
-          val cutoff = now - settings.idleDeregisterAfter.toMillis
-          val idle = state.clients.values.filter(c => c.lastActivityMillis <= cutoff &&
-            c.inFlight == 0 && state.clientReserved(c.clientId) == 0).toSeq
-          if (idle.isEmpty) Effect.none
-          else Effect.persist(idle.map(c => ClientDeregistered(c.clientId,
-            c.totalWork - c.completed, auto = true, now))).thenRun { (_: EquipmentLedgerState) =>
-            idle.foreach { c =>
-              clientRefs.get(c.clientId).foreach(_ !
-                ClientAutoDeregistered[T, R](c.clientId, c.totalWork - c.completed))
-              clientRefs -= c.clientId
-              supplyCursor = supplyCursor.filterNot(_ == c.clientId)
-            }
-          }
+    private def handleRegisterActiveHost(
+        state: EquipmentManagerState,
+        cmd: RegisterActiveHostCommand[In, RawFeedback]
+    ): MgrEf = {
+      activeHosts = activeHosts.updated(cmd.equipmentId, cmd.hostRef)
+      // Wakeup catch-up: forward cached raw GEN|v1 proofs to the waking host (zero trust dilution!)
+      val proofs = if (liveCachedProofs.nonEmpty) liveCachedProofs else state.cachedGenProofs
+      val ignoreReply = ctx.system.ignoreRef[Either[RejectCode, GenerationUpdateAck]]
+      proofs.values.toVector.sortBy(_.newGeneration).foreach { genCmd =>
+        cmd.hostRef ! EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, ignoreReply)
       }
+      Effect.reply(cmd.replyTo)(viewOf(state))
+    }
+
+    private def handleUnregisterActiveHost(
+        state: EquipmentManagerState,
+        cmd: UnregisterActiveHostCommand[In, RawFeedback]
+    ): MgrEf = {
+      activeHosts = activeHosts.removed(cmd.equipmentId)
+      if (livePendingFanoutHosts.contains(cmd.equipmentId)) {
+        livePendingFanoutHosts = livePendingFanoutHosts - cmd.equipmentId
+        if (livePendingFanoutHosts.isEmpty) {
+          liveActiveFanout.foreach(active => completeFanoutNow(state, active, fanoutWaiters))
+        }
+      }
+      Effect.reply(cmd.replyTo)(viewOf(state))
+    }
+
+    private def handleMarkExcluded(
+        state: EquipmentManagerState,
+        cmd: MarkExcludedAwaitingSyncCommand[In, RawFeedback]
+    ): MgrEf = {
+      admissionMode = AreaAdmissionMode.ExcludedAwaitingSync
+      Effect.reply(cmd.replyTo)(viewOf(state))
+    }
+
+    private def viewOf(state: EquipmentManagerState): EquipmentManagerView =
+      state
+        .copy(pendingFanoutHosts = livePendingFanoutHosts)
+        .toView(settings.capacity, admissionMode)
   }
-}
-
-/** Data-plane delegate for exactly one reservation. Created by the manager
-  * at grant time, destroyed after completion or expiry; behind it sits the
-  * real equipment (the process function here). Feedback precedes quota
-  * release: results go to the client, the delegate waits for FeedbackAck
-  * (resending the same feedbackId on timeout), and only then reports
-  * completed to the manager and stops.
-  */
-object EquipmentDelegate {
-
-
-  def apply[T, R](clientId: String, reservationId: String, quota: Int, quotaBytes: Long,
-      lockDeadlineMillis: Long, settings: EquipmentSettings,
-      clientRef: ActorRef[ClientCommand[T, R]],
-      managerRef: ActorRef[ManagerCommand[T, R]],
-      process: Seq[T] => Seq[R]): Behavior[DelegateCommand[T, R]] =
-    Behaviors.setup { _ =>
-      Behaviors.withTimers { timers =>
-        var pendingFeedback: Option[(String, Seq[R], Int, Long)] = None
-        var submitted = false
-
-        def sendFeedback(feedbackId: String, results: Seq[R]): Unit = {
-          // ackTo is filled by the manager-facing ref below via context.self
-          timers.startSingleTimer(s"ack-$feedbackId", AckTimeout[T, R](feedbackId),
-            settings.feedbackAckTimeout)
-        }
-
-        Behaviors.receive[DelegateCommand[T, R]] { (context, message) =>
-          message match {
-            case SubmitTasks(cid, rid, chunk, byteCount, replyTo) =>
-              if (submitted || cid != clientId || rid != reservationId) {
-                replyTo ! SubmitRejected(Codes.QuotaExceeded)
-                Behaviors.same
-              } else if (System.currentTimeMillis() > lockDeadlineMillis) {
-                replyTo ! SubmitRejected(Codes.ReservationExpired)
-                Behaviors.stopped
-              } else if (chunk.size > quota || byteCount > quotaBytes) {
-                replyTo ! SubmitRejected(Codes.QuotaExceeded)
-                Behaviors.same
-              } else {
-                submitted = true
-                replyTo ! SubmitAccepted(chunk.size, byteCount)
-                managerRef ! DelegateReceived[T, R](clientId, reservationId,
-                  chunk.size, byteCount)
-                val results = process(chunk)
-                val feedbackId = s"feedback-$reservationId"
-                pendingFeedback = Some((feedbackId, results, chunk.size, byteCount))
-                clientRef ! Feedback[T, R](feedbackId, clientId, results, context.self)
-                sendFeedback(feedbackId, results)
-                Behaviors.same
-              }
-            case FeedbackAck(_, feedbackId) =>
-              pendingFeedback.filter(_._1 == feedbackId) match {
-                case Some((_, _, items, bytes)) =>
-                  timers.cancel(s"ack-$feedbackId")
-                  managerRef ! DelegateCompleted[T, R](clientId, reservationId, items, bytes)
-                  Behaviors.stopped
-                case None => Behaviors.same
-              }
-            case AckTimeout(feedbackId) =>
-              pendingFeedback.filter(_._1 == feedbackId).foreach { case (_, results, _, _) =>
-                clientRef ! Feedback[T, R](feedbackId, clientId, results, context.self)
-                timers.startSingleTimer(s"ack-$feedbackId", AckTimeout[T, R](feedbackId),
-                  settings.feedbackAckTimeout)
-              }
-              Behaviors.same
-          }
-        }.receiveSignal { case (_, PostStop) => Behaviors.same
-                         case (_, Terminated(_)) => Behaviors.same }
-      }
-    }
 }

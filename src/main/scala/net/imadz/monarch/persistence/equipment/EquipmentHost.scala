@@ -59,7 +59,7 @@ object EquipmentHost {
         )
         EventSourcedBehavior[EquipmentHostCommand[In, RawFeedback], EquipmentHostEvent, EquipmentHostState](
           persistenceId = PersistenceId.ofUniqueId(persistenceIdFor(areaId, equipmentId)),
-          emptyState = EquipmentHostState.empty(equipmentId, areaId),
+          emptyState = EquipmentHostState.empty(equipmentId, areaId, settings.maxOccupancyHistorySize),
           commandHandler = runtime.handleCommand,
           eventHandler = (state, event) => state.applyEvent(event)
         ).receiveSignal {

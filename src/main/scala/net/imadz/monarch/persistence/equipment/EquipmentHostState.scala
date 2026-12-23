@@ -549,8 +549,18 @@ final case class EquipmentHostState(
 
 object EquipmentHostState {
 
-  def empty(equipmentId: EquipmentId, areaId: AreaId): EquipmentHostState =
-    EquipmentHostState(equipmentId = equipmentId, areaId = areaId)
+  def empty(
+      equipmentId: EquipmentId,
+      areaId: AreaId,
+      maxOccupancyHistorySize: Int = BoundedIdempotencyWindow.DefaultMaxSize
+  ): EquipmentHostState =
+    EquipmentHostState(
+      equipmentId = equipmentId,
+      areaId = areaId,
+      occupancy = OccupancyLifecycle
+        .create(maxOccupancyHistorySize)
+        .fold(c => throw new IllegalArgumentException(c.businessCode), identity)
+    )
 
   /** Maps a Gate-2 `prepare` rejection disposition to its 3-way `PrepareFailureDisposition`. */
   def prepareFailureDispositionFor(code: RejectCode): PrepareFailureDisposition =

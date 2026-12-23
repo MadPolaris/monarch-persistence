@@ -1,0 +1,149 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.equipment.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 EquipmentManager (P4/P5, zero Java serialization).
+// Serializer ID: 77102170, manifests: "EME1" (events), "EMS1" (snapshots).
+
+message ManagerIssuerProofPO {
+  string issuer_id = 1;
+  string key_id = 2;
+  string algorithm = 3;
+  string signature_base64 = 4;
+}
+
+message ManagerRotationScopePO {
+  // 1 = SystemScope, 2 = WorkOrderScope, 3 = LotScope, 4 = AreaScope
+  uint32 kind = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  string area_id = 4;
+}
+
+message ManagerGenUpdateCommandPO {
+  ManagerRotationScopePO scope = 1;
+  int64 new_generation = 2;
+  ManagerIssuerProofPO proof = 3;
+  int64 issued_at_millis = 4;
+  optional int64 proof_expires_at_millis = 5;
+}
+
+message ManagerRejectCodePO {
+  // 1 = Retryable, 2 = Harmless, 3 = DangerousKeepAlive
+  uint32 disposition = 1;
+  string business_code = 2;
+}
+
+message ManagerQueuedRegistrationPO {
+  string process_batch_id = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  string original_lot_id = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+  int64 byte_size = 7;
+  string group_key = 8;
+  int64 registered_at_millis = 9;
+}
+
+message ManagerInFlightAllocationPO {
+  string equipment_area_batch_id = 1;
+  repeated string process_batch_ids = 2;
+  int64 item_count = 3;
+  int64 byte_size = 4;
+  uint32 redispatch_attempts = 5;
+  bool held_for_verification = 6;
+  optional int64 held_since_millis = 7;
+  optional string assigned_equipment_id = 8;
+}
+
+message AreaBatchRegisteredPO {
+  ManagerQueuedRegistrationPO registration = 1;
+}
+
+message AreaBatchUnregisteredPO {
+  string process_batch_id = 1;
+  int64 refunded_items = 2;
+  int64 refunded_bytes = 3;
+  int64 at_millis = 4;
+}
+
+message AreaGroupingLoadedPO {
+  string equipment_area_batch_id = 1;
+  repeated string process_batch_ids = 2;
+  repeated string work_order_ids = 3;
+  repeated string lot_ids = 4;
+  string group_key = 5;
+  int64 total_items = 6;
+  int64 total_bytes = 7;
+  optional string assigned_equipment_id = 8;
+  int64 at_millis = 9;
+}
+
+message AreaBatchPulledPO {
+  string equipment_area_batch_id = 1;
+  string process_batch_id = 2;
+  string work_order_id = 3;
+  string lot_id = 4;
+  int64 item_count = 5;
+  int64 byte_size = 6;
+  optional string assigned_equipment_id = 7;
+  int64 at_millis = 8;
+}
+
+message AreaPrepareFailedAccountedPO {
+  string equipment_area_batch_id = 1;
+  ManagerRejectCodePO code = 2;
+  // 1 = RedispatchInArea, 2 = ReleaseAndReturnSameStep, 3 = HoldForVerification
+  uint32 action_kind = 3;
+  uint32 redispatch_attempt = 4;
+  int64 released_items = 5;
+  int64 released_bytes = 6;
+  int64 at_millis = 7;
+}
+
+message AreaCapacityReleasedPO {
+  string equipment_area_batch_id = 1;
+  int64 released_items = 2;
+  int64 released_bytes = 3;
+  bool reconciled_unstarted = 4;
+  int64 at_millis = 5;
+}
+
+message AreaGenerationSyncedPO {
+  ManagerGenUpdateCommandPO command = 1;
+  repeated string snapped_host_ids = 2;
+  int64 at_millis = 3;
+}
+
+message EquipmentManagerEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    AreaBatchRegisteredPO batch_registered = 2;
+    AreaBatchUnregisteredPO batch_unregistered = 3;
+    AreaGroupingLoadedPO grouping_loaded = 4;
+    AreaBatchPulledPO batch_pulled = 5;
+    AreaPrepareFailedAccountedPO prepare_failed_accounted = 6;
+    AreaCapacityReleasedPO capacity_released = 7;
+    AreaGenerationSyncedPO generation_synced = 8;
+  }
+}
+
+message EquipmentManagerStatePO {
+  uint32 schema_version = 1;
+  string area_id = 2;
+  int64 used_items = 3;
+  int64 used_bytes = 4;
+  repeated ManagerQueuedRegistrationPO queued = 5;
+  repeated ManagerInFlightAllocationPO in_flight = 6;
+  int64 system_gen = 7;
+  map<string, int64> work_order_gens = 8;
+  map<string, int64> lot_gens = 9;
+  map<string, int64> area_gens = 10;
+  repeated ManagerGenUpdateCommandPO cached_gen_proofs = 11;
+  repeated string pending_fanout_hosts = 12;
+  optional int64 active_fanout_generation = 13;
+  optional ManagerRotationScopePO active_fanout_scope = 14;
+  int64 batch_sequence = 15;
+}

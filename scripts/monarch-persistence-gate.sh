@@ -82,10 +82,7 @@ fail_if_grep_matches() {
 collect_v4_main_files() {
   local files=()
   shopt -s nullglob
-  for f in src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHost*.scala; do
-    files+=("$f")
-  done
-  for d in controlplane workorder lot slice; do
+  for d in equipment controlplane workorder lot slice; do
     if [[ -d "src/main/scala/net/imadz/monarch/persistence/${d}" ]]; then
       while IFS= read -r f; do
         files+=("$f")
