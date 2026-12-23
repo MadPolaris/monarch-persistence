@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Deterministic Tiered Engineering Gate for monarch-persistence (UB-Mode Runtime Six-Gate Authority)
+#
+# Usage:
+#   ./scripts/monarch-persistence-gate.sh --tier0
+#   ./scripts/monarch-persistence-gate.sh --tier1 [TestOnlyPattern]
+#   ./scripts/monarch-persistence-gate.sh --tier2 --changed-since <base-commit> [--allow-empty] [--jobs N]
+#   ./scripts/monarch-persistence-gate.sh --tier3 [--allow-empty] [--jobs N] [--cold-jvm]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+MODE=""
+TEST_PATTERN=""
+CHANGED_SINCE=""
+JOBS=""
+ALLOW_EMPTY="false"
+EXTRA_MUTATION_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tier0|--tier1|--tier2|--tier3)
+      MODE="$1"
+      shift
+      if [[ "${MODE}" == "--tier1" && $# -gt 0 && "${1:-}" != --* ]]; then
+        TEST_PATTERN="$1"
+        shift
+      fi
+      ;;
+    --changed-since)
+      CHANGED_SINCE="$2"
+      shift 2
+      ;;
+    --jobs)
+      JOBS="$2"
+      shift 2
+      ;;
+    --allow-empty)
+      ALLOW_EMPTY="true"
+      EXTRA_MUTATION_ARGS+=("$1")
+      shift
+      ;;
+    --cold-jvm|--verbose)
+      EXTRA_MUTATION_ARGS+=("$1")
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${MODE}" ]]; then
+  echo "ERROR: Specify one of --tier0, --tier1, --tier2, or --tier3" >&2
+  exit 2
+fi
+
+fail_if_grep_matches() {
+  local label="$1"
+  shift
+  local hits
+  set +e
+  hits="$(grep "$@" 2>/dev/null)"
+  local rc=$?
+  set -e
+  if [[ ${rc} -eq 0 && -n "${hits}" ]]; then
+    echo "FAIL [${label}]: forbidden matches found:" >&2
+    echo "${hits}" >&2
+    exit 1
+  fi
+  echo "PASS [${label}]: 0 hits"
+}
+
+collect_v4_main_files() {
+  local files=()
+  shopt -s nullglob
+  for f in src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHost*.scala; do
+    files+=("$f")
+  done
+  for d in controlplane workorder lot slice; do
+    if [[ -d "src/main/scala/net/imadz/monarch/persistence/${d}" ]]; then
+      while IFS= read -r f; do
+        files+=("$f")
+      done < <(find "src/main/scala/net/imadz/monarch/persistence/${d}" -name '*.scala' | sort)
+    fi
+  done
+  shopt -u nullglob
+  if [[ ${#files[@]} -gt 0 ]]; then
+    printf '%s\n' "${files[@]}"
+  fi
+}
+
+collect_v4_test_dirs() {
+  local dirs=()
+  for d in equipment controlplane workorder lot slice; do
+    if [[ -d "src/test/scala/net/imadz/monarch/persistence/${d}" ]]; then
+      dirs+=("src/test/scala/net/imadz/monarch/persistence/${d}")
+    fi
+  done
+  if [[ ${#dirs[@]} -gt 0 ]]; then
+    printf '%s\n' "${dirs[@]}"
+  fi
+}
+
+check_z3_signature() {
+  local smt_file="$1"
+  local expected_sig="$2"
+  local actual_sig
+  actual_sig="$(z3 "${smt_file}" | grep -E "^(sat|unsat)$" | paste -sd, -)"
+  if [[ "${actual_sig}" != "${expected_sig}" ]]; then
+    echo "FAIL [z3:$(basename "${smt_file}")]: expected=${expected_sig} actual=${actual_sig}" >&2
+    exit 1
+  fi
+  echo "PASS [z3:$(basename "${smt_file}")]: ${actual_sig}"
+}
+
+run_z3_invariants() {
+  local z3_dir="${REPO_ROOT}/../knowledge_base/monarch/z3_pilot"
+  if [[ ! -d "${z3_dir}" ]]; then
+    echo "SKIP [z3]: ${z3_dir} not present"
+    return 0
+  fi
+  if ! command -v z3 >/dev/null 2>&1; then
+    echo "FAIL [z3]: z3 binary not found in PATH while ${z3_dir} exists" >&2
+    exit 1
+  fi
+  echo "=== Tier 0: Z3 Formal Invariant Regression (< 0.2s) ==="
+  check_z3_signature "${z3_dir}/01-conservation-conwip.smt2" "unsat,unsat,sat"
+  check_z3_signature "${z3_dir}/02-conwip-diagram-gap.smt2" "sat"
+  check_z3_signature "${z3_dir}/03-fencing.smt2" "unsat,unsat,unsat,sat"
+  check_z3_signature "${z3_dir}/04-occupancy-and-hold.smt2" "unsat,unsat,unsat"
+}
+
+run_tier0() {
+  echo "=== Tier 0: Runtime Static Red-Line & Purity Scans (< 1s) ==="
+
+  fail_if_grep_matches "zero-await-blocking" \
+    -rnE "Await\.result|Await\.ready" \
+    src/main/scala/
+
+  fail_if_grep_matches "retired-concepts" \
+    -rnE "FeederCredit|LotAPlusState" \
+    src/main/scala/
+
+  fail_if_grep_matches "equipment-breakpoint-unawareness" \
+    -rniE "breakpoint|singlestep" \
+    src/main/scala/net/imadz/monarch/persistence/equipment/
+
+  local v4_main_files=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && v4_main_files+=("$f")
+  done < <(collect_v4_main_files)
+
+  if [[ ${#v4_main_files[@]} -gt 0 ]]; then
+    fail_if_grep_matches "v4-forbidden-business-words" \
+      -niE "recipe|wafer|foup|etch|sftp|salary|fundcode|tenant|quota|prebatch|bank|fab" \
+      "${v4_main_files[@]}"
+    fail_if_grep_matches "v4-no-private-key-leak" \
+      -nE "PrivateKey|JcaAsymmetricProof\.generate" \
+      "${v4_main_files[@]}"
+  else
+    echo "PASS [v4-forbidden-business-words]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-private-key-leak]: 0 hits (0 v0.4 production files yet)"
+  fi
+
+  local v4_test_dirs=()
+  while IFS= read -r d; do
+    [[ -n "$d" ]] && v4_test_dirs+=("$d")
+  done < <(collect_v4_test_dirs)
+
+  if [[ ${#v4_test_dirs[@]} -gt 0 ]]; then
+    fail_if_grep_matches "v4-weak-assertions" \
+      -rn "isRight\|isLeft\|include(\|startWith\|\.asInstanceOf" \
+      "${v4_test_dirs[@]}"
+  else
+    echo "PASS [v4-weak-assertions]: 0 hits (0 v0.4 test suites yet)"
+  fi
+
+  run_z3_invariants
+}
+
+run_tier1() {
+  run_tier0
+  echo "=== Tier 1: Fast Incremental Compile & Test ==="
+  if [[ -n "${TEST_PATTERN}" ]]; then
+    sbt -batch "testOnly ${TEST_PATTERN}"
+  else
+    sbt -batch test
+  fi
+}
+
+collect_v4_test_patterns() {
+  local patterns=()
+  for d in equipment controlplane workorder lot slice; do
+    if [[ -d "src/test/scala/net/imadz/monarch/persistence/${d}" ]]; then
+      patterns+=("net.imadz.monarch.persistence.${d}.*Spec")
+    fi
+  done
+  if [[ ${#patterns[@]} -gt 0 ]]; then
+    printf '%s ' "${patterns[@]}"
+  fi
+}
+
+run_coverage_crap_clean_test_and_mima() {
+  local scope="$1" # "v4-fast" for --tier2, "full" for --tier3
+  local test_cmd="test"
+  if [[ "${scope}" == "v4-fast" ]]; then
+    local v4_patterns
+    v4_patterns="$(collect_v4_test_patterns)"
+    if [[ -n "${v4_patterns}" ]]; then
+      test_cmd="testOnly ${v4_patterns}"
+    elif [[ "${ALLOW_EMPTY}" == "true" ]]; then
+      # Guardrail-only commit before first v0.4 suite exists: run one fast non-JVM spec to verify toolchain + scoverage + MiMa
+      test_cmd="testOnly net.imadz.monarch.persistence.EquipmentManagerSpec"
+    else
+      echo "FAIL [--tier2]: 0 v0.4 test suites found under src/test/scala/net/imadz/monarch/persistence/{equipment,controlplane,workorder,lot,slice}. Pass --allow-empty for guardrail-only commits." >&2
+      exit 1
+    fi
+  fi
+
+  echo "=== Coverage Report (Instrumented, scope=${scope}: ${test_cmd}) ==="
+  sbt -batch "clean; coverage; ${test_cmd}; coverageReport"
+
+  local crap_cmd=(node scripts/scala-crap-gate.mjs --max-ccn 10 --max-crap 15 --min-stmt 90 --min-branch 85 --show-uncovered)
+  if [[ "${ALLOW_EMPTY}" == "true" ]]; then
+    crap_cmd+=(--allow-empty)
+  fi
+  echo "=== CRAP & Scoverage Gate (CCN <= 10, CRAP <= 15, Stmt >= 90%, Branch >= 85%) ==="
+  "${crap_cmd[@]}"
+
+  echo "=== Clean Non-Instrumented Build, Test & MiMa (scope=${scope}: ${test_cmd}) ==="
+  sbt -batch "clean; ${test_cmd}; mimaReportBinaryIssues"
+}
+
+run_mutation_gate() {
+  local extra=("$@")
+  local cmd=(node scripts/scala-mutation-gate.mjs --min-kill-rate 85 --max-compile-errors 0)
+  if [[ -n "${JOBS}" ]]; then
+    cmd+=(--jobs "${JOBS}")
+  fi
+  if [[ ${#extra[@]} -gt 0 ]]; then
+    cmd+=("${extra[@]}")
+  fi
+  if [[ ${#EXTRA_MUTATION_ARGS[@]} -gt 0 ]]; then
+    cmd+=("${EXTRA_MUTATION_ARGS[@]}")
+  fi
+  echo "=== Mutation Gate: ${cmd[*]} ==="
+  "${cmd[@]}"
+}
+
+case "${MODE}" in
+  --tier0)
+    run_tier0
+    ;;
+  --tier1)
+    run_tier1
+    ;;
+  --tier2)
+    if [[ -z "${CHANGED_SINCE}" ]]; then
+      echo "ERROR: --tier2 requires --changed-since <base-commit> (e.g. HEAD~1 or pre-slice base commit) to prevent silent empty runs." >&2
+      exit 2
+    fi
+    run_tier0
+    run_coverage_crap_clean_test_and_mima "v4-fast"
+    run_mutation_gate --changed-since "${CHANGED_SINCE}"
+    ;;
+  --tier3)
+    run_tier0
+    run_coverage_crap_clean_test_and_mima "full"
+    run_mutation_gate
+    ;;
+esac
+
+echo "GATE PASSED (${MODE})"
