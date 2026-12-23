@@ -221,6 +221,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
 
   "W2a1-T1 EquipmentHost[In] 10-state x 4-phase lifecycle, provenance anchors, and fencing" should {
 
+    // @spec: PREP_ADMITTED, PREP_NOT_AVAIL, DEP_TO_POSTCOND, DEP_IDEMPOTENT, PC_RELEASED
     "execute full 10-state lifecycle with 3 physical moments, 5 provenance anchors, and Pause/Resume without rotation" in {
       val eqId     = EquipmentId("eq-full-lifecycle")
       val behavior = new StubBehavior()
@@ -341,6 +342,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       rec.capacityReleases.asScala.toVector shouldBe Vector((eqId, EquipmentAreaBatchId("eab-1"), 1L))
     }
 
+    // @spec: GEN_ADVANCED, GEN_IDEMPOTENT, GEN_REGRESSION, PREP_FUTURE_GEN, PREP_OPS_FORBID, ABORT_DISPATCHED, ABORT_ALREADY_LIVE, CABORT_DONE
     "enforce GEN|v1 vs TOK|v1 isolation, jump monotonicity, AreaOpsTokenScope controls, and transitionEpoch Abort preemption" in {
       val eqId     = EquipmentId("eq-fencing-preempt")
       val behavior = new StubBehavior()
@@ -436,6 +438,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       rec.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some(EquipmentHostRejectCodes.AbortedOutcomeReason)
     }
 
+    // @spec: PREP_BIG_PAYLOAD, PASS_INITIATED
     "handle Gate-2 PrepareRejected 3-way accounting, P4 payload size reject, HeartbeatLoss, and 3-way Passivation" in {
       val cp   = ControlPlaneLedger()
       val tok1 = mintLotToken(cp, lot1)
@@ -549,6 +552,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       querySnapshot(respawnOk).keepAliveAlert shouldBe false
     }
 
+    // @spec: PREP_NO_CAP, ABORT_NO_CAP, PASS_NOT_IDLE, PASS_NOT_AVAIL
     "enforce StartFailed, PauseFailed/ResumeFailed, CapabilityNotSupported, Passivate precondition, and P4 RecoveryDecodeFailed" in {
       val cp    = ControlPlaneLedger()
       val tok1  = mintLotToken(cp, lot1)
@@ -597,6 +601,24 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(
         RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Running}"),
         EquipmentState.Running
+      )
+
+      // Unsupported Prepare capability rejected with CAPABILITY_NOT_SUPPORTED:Prepare
+      val hostNoPrep = spawnHost(EquipmentId("eq-no-prep-cap"), new StubBehavior(capabilities = LifecycleCommandKind.all - LifecycleCommandKind.Prepare))
+      hostNoPrep ! PrepareCommand(woId, lot1, ProcessBatchId("pb-nc"), node1, EquipmentAreaBatchId("eab-nc"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.CapabilityNotSupported}:Prepare"),
+        EquipmentState.Idle
+      )
+
+      // Unsupported Abort capability rejected with CAPABILITY_NOT_SUPPORTED:Abort
+      val hostNoAbort = spawnHost(EquipmentId("eq-no-abort-cap"), new StubBehavior(capabilities = LifecycleCommandKind.all - LifecycleCommandKind.Abort))
+      hostNoAbort ! PrepareCommand(woId, lot1, ProcessBatchId("pb-na"), node1, EquipmentAreaBatchId("eab-na"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      hostNoAbort ! AbortCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.CapabilityNotSupported}:Abort"),
+        EquipmentState.Ready
       )
 
       // Unsupported GracefulStop rejected with CAPABILITY_NOT_SUPPORTED:GracefulStop
@@ -665,6 +687,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
 
   "W2a1-T2 Renovated 5 Legacy Probes (Decoupled FeedbackAck Outbox & Three Physical Moments)" should {
 
+    // @spec: DEP_TO_AVAILABLE
     "P1.host.awaitingAckHoldsCapacity (renovated): capacity releases on MaterialDeparted(false) and admits next batch even while FeedbackAck is pending" in {
       val eqId     = EquipmentId("eq-probe-p1")
       val behavior = new StubBehavior()
@@ -711,6 +734,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       querySnapshot(host).pendingOutboxIds shouldBe Vector(FeedbackId("fb-eq-probe-p1-eab-p1-1-e1-term"))
     }
 
+    // @spec: PREP_STALE_GEN
     "P3.handover.awaitingAckBeforeRelease (renovated): shift handover rotation + PostConditioningCompleted releases capacity for next batch without waiting for FeedbackAck" in {
       val eqId     = EquipmentId("eq-probe-p3")
       val behavior = new StubBehavior()
@@ -817,6 +841,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       viewAfterAck.taskRunEpoch shouldBe 2L
     }
 
+    // @spec: ABORT_IDLE
     "N09d (renovated): ordinary Abort while Idle with pending Outbox FeedbackAck is rejected with INVALID_STATE:Idle without calling behavior.abort or dropping Outbox" in {
       val eqId     = EquipmentId("eq-probe-n09d")
       val behavior = new StubBehavior()
@@ -841,6 +866,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       querySnapshot(host).pendingOutboxIds shouldBe Vector(FeedbackId("fb-eq-probe-n09d-eab-n09d-1-e1-term"))
     }
 
+    // @spec: DEP_STALE_EPOCH, PC_STALE_EPOCH
     "N11f (renovated): crash recovery restores pending FeedbackOutbox and ticket context, redelivers same feedbackId, allows next batch after departure, and rejects stale epochs" in {
       val eqId      = EquipmentId("eq-probe-n11f")
       val behavior1 = new StubBehavior()
@@ -961,6 +987,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       querySnapshot(host2).heartbeatLost shouldBe true
     }
 
+    // @spec: PREP_NOT_IDLE, ABORT_BAD_TOKEN, DEP_EQ_MISMATCH, DEP_BAD_PHASE, DEP_BAD_TIME, PC_EQ_MISMATCH, PC_IDEMPOTENT
     "enforce ReportFromEquipment epoch/batch/state/codec guards and MaterialDeparted/PostConditioning error & idempotency paths" in {
       val cp       = ControlPlaneLedger()
       val tok1     = mintLotToken(cp, lot1)
@@ -1003,6 +1030,12 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
 
       host ! StartCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+
+      host ! PrepareCommand(woId, lot2, ProcessBatchId("pb-rg2"), node1, EquipmentAreaBatchId("eab-rg2"), "in2", mintLotToken(cp, lot2), reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Running}"),
+        EquipmentState.Running
+      )
 
       host ! ResumeCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(
@@ -1197,6 +1230,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       rec.deliveredOutbox.asScala.toVector shouldBe Vector.empty
     }
 
+    // @spec: CABORT_FAILED, CABORT_STALE
     "enforce transitionTimeout, isolate stale cross-batch and cross-transition hooks, and normalize hook exceptions and failed stops" in {
       val cp       = ControlPlaneLedger()
       val tok1     = mintLotToken(cp, lot1)
@@ -1422,6 +1456,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       ).occupancy shouldBe emptyHostState.occupancy
     }
 
+    // @spec: VR_NO_AUDIT, VR_NOT_ELIGIBLE, VR_NOT_STARTED, VR_STOPPED
     "unfreeze (Idle, Occupied) via authenticated ResolveVerificationCommand (ConfirmedNotStarted and ConfirmedStoppedAwaitingUnload)" in {
       val cp          = ControlPlaneLedger()
       val tok1        = mintLotToken(cp, lot1)
@@ -1664,6 +1699,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       querySnapshot(host4).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
     }
 
+    // @spec: PREP_PASSIVATING, PASS_IN_PROGRESS
     "prevent RequestPassivate vs PrepareCommand race and reject stale PassivateRetryTick/PassivateHookSettled on Occupied host" in {
       val cp    = ControlPlaneLedger()
       val tok1  = mintLotToken(cp, lot1)

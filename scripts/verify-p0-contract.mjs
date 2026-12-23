@@ -18,10 +18,19 @@ const PERSISTENCE_ROOT = path.resolve(SCRIPT_DIR, "..");
 const WORKSPACE_ROOT = path.resolve(PERSISTENCE_ROOT, "..");
 
 const P0_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md");
+const TYPES_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/slice_specs/monarch_types.json");
 const HOST_STATE_PATH = path.resolve(
   PERSISTENCE_ROOT,
   "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostState.scala"
 );
+
+const AGGREGATE_PREFIX = {
+  WorkOrder: "wo",
+  Lot: "lot",
+  EquipmentManager: "area",
+  EquipmentHost: "host",
+  ControlPlane: "cp",
+};
 
 const CANONICAL_LANES = new Set(["PHYSICAL", "JUDGMENT", "CONTROL"]);
 
@@ -217,6 +226,32 @@ function main() {
     }
   }
 
+  // Rule 2b: 3-way alignment with Tier-1 EARS symbol table (monarch_types.json)
+  let typesAlignedCount = 0;
+  if (fs.existsSync(TYPES_PATH)) {
+    const typesJson = JSON.parse(fs.readFileSync(TYPES_PATH, "utf8"));
+    for (const [aggName, aggDef] of Object.entries(typesJson.aggregates ?? {})) {
+      const prefix = AGGREGATE_PREFIX[aggName];
+      if (!prefix) {
+        fail("TYPES_UNKNOWN_AGGREGATE", `monarch_types.json declares unknown aggregate '${aggName}'.`);
+        continue;
+      }
+      const declaredEvents = new Set((aggDef.events ?? []).map((e) => `${prefix}.${e}.v1`));
+      const p0AggEvents = new Set([...seenEvents.keys()].filter((e) => e.startsWith(`${prefix}.`)));
+      for (const ev of declaredEvents) {
+        if (!p0AggEvents.has(ev)) {
+          fail("TYPES_ORPHAN_EVENT", `monarch_types.json (${aggName}) declares '${ev}' which is NOT in P0 §2.`);
+        }
+      }
+      for (const ev of p0AggEvents) {
+        if (!declaredEvents.has(ev)) {
+          fail("TYPES_MISSING_EVENT", `P0 §2 registers '${ev}' which is missing from monarch_types.json (${aggName}.events).`);
+        }
+      }
+      typesAlignedCount += declaredEvents.size;
+    }
+  }
+
   // Rule 3: Wave 2a2 finalized U-3 ControlPlane events present in P0 §2
   const requiredU3Events = ["cp.ExcludedAreaRejoined.v1"];
   for (const reqEv of requiredU3Events) {
@@ -275,13 +310,13 @@ function main() {
     }
   }
 
-  reportAndExit(rows.length, seenEvents.size, scalaEvents.length);
+  reportAndExit(rows.length, seenEvents.size, scalaEvents.length, typesAlignedCount);
 }
 
-function reportAndExit(rowCount = 0, eventCount = 0, hostCodeEventCount = 0) {
+function reportAndExit(rowCount = 0, eventCount = 0, hostCodeEventCount = 0, typesAlignedCount = 0) {
   if (failures.length === 0) {
     console.log(
-      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, ${hostCodeEventCount}/${hostCodeEventCount} EquipmentHostEvent mapped, canonical lanes & U-3/I-1..I-10/DTOs aligned.`
+      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, ${hostCodeEventCount}/${hostCodeEventCount} EquipmentHostEvent & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
     );
     process.exit(0);
   }

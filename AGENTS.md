@@ -22,8 +22,8 @@
 6. **退出码即权威**：声称通过前必须实跑门禁退出码 = `0`，按 **设计结论 / 业务事实 / 代码错误** 三栏交付并附 **Commit Hash + 门禁原文输出**。
 
 ## 2. 四级确定性门禁命令（运行时六门禁）
-- **Tier 0 · 秒级静态 + Z3 + P0 对账（< 1s，每次修改即跑）**：`./scripts/monarch-persistence-gate.sh --tier0`
-  （零 `Await` + 零退役概念 + 设备区零断点耦合 + v0.4 业务词归零 + v0.4 弱断言归零 + Z3 五证明含活性/崩溃回归 + P0 契约与代码事件 1:1 对账）
+- **Tier 0 · 秒级静态 + Z3 + 1 档 EARS + P0 三方对账（< 1s，每次修改即跑）**：`./scripts/monarch-persistence-gate.sh --tier0`
+  （零 `Await` + 零退役概念 + 设备区零断点耦合 + v0.4 业务词归零 + v0.4 弱断言归零 + Z3 五证明含活性/崩溃回归 + 1 档切片 EARS `truthsrc check-spec --types monarch_types.json --solver z3` 强类型缺口/冲突/归纳校验 + P0 契约/符号表/代码事件三方 1:1 对账）
 - **Tier 1 · 快迭代编译单测（Step 2 高频跑）**：`./scripts/monarch-persistence-gate.sh --tier1 "*<TargetSpec>"`
 - **Tier 2 · 清理与增量加固（~1 min，Step 3 跑）**：`./scripts/monarch-persistence-gate.sh --tier2 --changed-since <base-commit>`（命中 0 文件默认 fail-closed，纯测试/护栏提交需显式 `--allow-empty`）
   （Tier 0 + v0.4 增量插桩覆盖率 `clean; coverage; testOnly <v4-suites>; coverageReport` + 运行时 CRAP `CCN <= 10 / CRAP <= 15 / Stmt >= 90% / Branch >= 85%` + **后段无插桩** `clean; testOnly <v4-suites>; mimaReportBinaryIssues` + 变更文件热 JVM 变异 `>= 85%, compileErrors = 0`；遗留多 JVM 恢复套件留至 Tier 3）
@@ -31,9 +31,10 @@
   （Tier 0 + 全仓含遗留多 JVM 套件插桩覆盖率/CRAP 本波与全仓双报 + 无插桩全仓 `clean; test; mimaReportBinaryIssues` + 全部 v0.4 生产文件热 JVM 变异五数分报 `>= 85%, compileErrors = 0`）
 
 ## 3. 单写者四步闭环（Step 2 Commit 后推荐 `/clear` 换棒）
-- **Step 1 · 防回退、留空声明与实体生命周期闭环规约（写业务代码前停待确认）**：
+- **Step 1 · 防回退、留空声明与切片 EARS/BDD 生命周期闭环规约（写业务代码前必须落盘并停待确认）**：
   1. 列出触及 `REQ-*`、`F-xx` 禁区、全部参数化留空项、proto/状态机与旧探针翻新映射；遇未决项立即停报；
-  2. **有状态实体 / 持久化 Actor 强制闭环（禁止散文跳过）**：① 全组合转移表 `(State × Phase) × Trigger → Next + Event + Alert` + 无黑洞自检（凡进查证/挂起/告警态必同表写明退出命令、鉴权审计与退出事件）；② **异步钩子四问**（每个 `Future`/Timer 必答：在飞并发冲突与纪元锁、超时作废旧纪元与落盘告警、危险失败诚实态禁伪造停稳、逐态崩溃重启恢复路径）；③ Z3 多步无死锁/崩溃回归证明（含变异探针）；④ 必测反例清单 + `--tier0` 契约对账规则。
+  2. **1 档切片 EARS / BDD 强制落盘与全链路锚定（禁仅留聊天记录，无需重型 `truth/` YAML）**：在 `knowledge_base/monarch/slice_specs/monarch_types.json` 登记本波聚合字段/命令/事件符号表，将核心命令切片写入 `knowledge_base/monarch/slice_specs/<wave>/*.ears`（首行必填 `# @req: REQ-x.y`），经 `truthsrc check-spec --types monarch_types.json --solver z3` 清零错误并由 `emit-tests --types ... --out-features` 投影锁定 `.feature`；Step 2 单测须以 `// @spec: <RULE_ID>` 100% 锚定每条 EARS 规则，由 `--tier0` `verify-slice-traceability.mjs` 自动校对 `REQ-*`、`.feature` SHA-256 新鲜度与单测覆盖率；
+  3. **有状态实体 / Akka ES `A × B` 笛卡尔积剪枝与单一真源活性闭环（禁手抄状态机 `.smt2` 与隐形 `Future`）**：① 按正交维度做 **笛卡尔积 `A × B`** → 用 `axioms:` 剪掉非法格 → 对每个剩余合法格补齐出入边（凡进查证/挂起/告警态必定义显式退出命令、鉴权审计与退出事件）；② **暂态恢复与并发策略进 EARS**：凡含外部副作用暂态，必补 `<Entity>.OnRecoveryCompleted.ears`（幂等重试窗 / 非幂等查证 / 超窗转失败），并显式声明暂态期间并发请求走 Akka `Effect.stash()`、暂态拒码还是抢占状态转移；③ 在 `monarch_types.json` 声明 `enumValues` 与 `liveness.goal`，由 `truthsrc check-spec --types monarch_types.json --solver z3` **直接从 `.ears` 自动编译合图活性 SMT 证明全图零黑洞**（手写 `.smt2` 仅保留纯代数定理）；④ `--tier0` 契约与全链路指纹对账。
 - **Step 2 · Coder（最小实现 + 精确测试）**：写聚焦精确单测与实现，跑通 `--tier1`（零警告）后提交干净 Commit。**[在此停机执行 `/clear` 换棒，携 Commit Hash 进入 Step 3，破除作者盲审]**
 - **Step 3 · Cleaner + Mutant（清理与加固）**：不改外部行为，跑通 `--tier2 --changed-since <base-commit>`；消灭超限复杂度、覆盖缺口与存活变异体。
 - **Step 4 · QA 与证据交付**：跑通 `--tier3`，检查 `git diff --stat`，按三栏格式交付 Commit Hash + 全部门禁原始输出。

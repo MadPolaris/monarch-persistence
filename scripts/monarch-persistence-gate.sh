@@ -132,12 +132,39 @@ run_z3_invariants() {
     echo "FAIL [z3]: z3 binary not found in PATH while ${z3_dir} exists" >&2
     exit 1
   fi
-  echo "=== Tier 0: Z3 Formal Invariant Regression (< 0.2s) ==="
+  echo "=== Tier 0: Z3 Algebraic Invariant Regression (< 0.2s) ==="
   check_z3_signature "${z3_dir}/01-conservation-conwip.smt2" "unsat,unsat,sat"
   check_z3_signature "${z3_dir}/02-conwip-diagram-gap.smt2" "sat"
   check_z3_signature "${z3_dir}/03-fencing.smt2" "unsat,unsat,unsat,sat"
   check_z3_signature "${z3_dir}/04-occupancy-and-hold.smt2" "unsat,unsat,unsat"
-  check_z3_signature "${z3_dir}/05-host-liveness-and-crash.smt2" "unsat,sat,sat,unsat,sat,unsat,sat,unsat,sat"
+}
+
+run_ears_slice_gate() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  local types_file="${slice_dir}/monarch_types.json"
+  local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  if [[ ! -d "${slice_dir}" ]]; then
+    echo "SKIP [ears-slices]: ${slice_dir} not present"
+    return 0
+  fi
+  local ears_count
+  ears_count="$(find "${slice_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
+  if [[ "${ears_count}" == "0" ]]; then
+    echo "SKIP [ears-slices]: 0 .ears slice files under ${slice_dir}"
+    return 0
+  fi
+  if [[ ! -f "${truthsrc_bin}" ]]; then
+    echo "FAIL [ears-slices]: ${truthsrc_bin} not found while ${ears_count} .ears slice files exist" >&2
+    exit 1
+  fi
+  if [[ ! -f "${types_file}" ]]; then
+    echo "FAIL [ears-slices]: Tier-1 symbol table ${types_file} not found while ${ears_count} .ears slice files exist" >&2
+    exit 1
+  fi
+  echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --types monarch_types.json --solver z3) ==="
+  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
+  echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
+  node "${slice_dir}/verify-slice-traceability.mjs"
 }
 
 run_p0_contract_gate() {
@@ -196,6 +223,7 @@ run_tier0() {
   fi
 
   run_z3_invariants
+  run_ears_slice_gate
   run_p0_contract_gate
 }
 

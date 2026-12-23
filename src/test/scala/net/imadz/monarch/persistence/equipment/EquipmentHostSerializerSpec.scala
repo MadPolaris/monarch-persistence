@@ -300,6 +300,7 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
       }
     }
 
+    // @spec-sealed: VR_BAD_MODE (sealed trait VerificationResolution; unknown wire code rejected fail-closed in serializer)
     "fail closed on unsupported schema version, unknown manifest, empty oneof, or unsupported value" in {
       val serializer = SerializationExtension(testKit.system).serializerByIdentity(EquipmentHostSerializer.Identifier) match {
         case s: akka.serialization.SerializerWithStringManifest => s
