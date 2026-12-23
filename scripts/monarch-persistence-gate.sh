@@ -160,6 +160,18 @@ run_ears_slice_gate() {
   fi
   echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --types monarch_types.json --solver z3) ==="
   node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
+  # Enforce 1-reject-cause = 1-Rule-ID (--strict-reject-branches) automatically for Wave 2b1 and all subsequent waves
+  local strict_wave_dir
+  for strict_wave_dir in "${slice_dir}"/wave_2b* "${slice_dir}"/wave_2c*; do
+    if [[ -d "${strict_wave_dir}" ]]; then
+      local wave_ears_count
+      wave_ears_count="$(find "${strict_wave_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
+      if [[ "${wave_ears_count}" != "0" ]]; then
+        echo "=== Tier 0: Strict Atomic Reject-Branch Check ($(basename "${strict_wave_dir}")) ==="
+        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --solver z3 --format human
+      fi
+    fi
+  done
   echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
   node "${slice_dir}/verify-slice-traceability.mjs"
 }
