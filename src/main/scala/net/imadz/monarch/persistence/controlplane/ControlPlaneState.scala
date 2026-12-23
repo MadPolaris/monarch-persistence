@@ -118,18 +118,26 @@ final case class ControlPlaneState(
       barrierDriverActive = barrierDriverActive
     )
 
-  def applyEvent(event: ControlPlaneEvent): ControlPlaneState = event match {
-    case e: RotationInitiated               => applyRotationInitiated(e)
-    case e: AreaRotationAckRecorded         => applyAreaAck(e)
-    case e: RotationStuckMarked             => applyRotationStuck(e)
-    case e: RotationEscalated               => applyRotationEscalated(e)
-    case e: RotationCommitted               => applyRotationCommitted(e)
-    case e: RotationSuperseded              => applyRotationSuperseded(e)
-    case e: RotationBarrierUnlockedManually => applyBarrierUnlocked(e)
-    case e: ExcludedAreaRejoined            => applyExcludedRejoined(e)
-    case e: TokenIssuedAudit                => applyTokenIssuedAudit(e)
-    case e: BreakpointPolicyUpserted        => applyBreakpointUpserted(e)
-    case e: BreakpointPolicyRemoved         => applyBreakpointRemoved(e)
+  def applyEvent(event: ControlPlaneEvent): ControlPlaneState =
+    applyRotationEvent(event).getOrElse(applyGovernanceEvent(event))
+
+  private def applyRotationEvent(event: ControlPlaneEvent): Option[ControlPlaneState] = event match {
+    case e: RotationInitiated               => Some(applyRotationInitiated(e))
+    case e: AreaRotationAckRecorded         => Some(applyAreaAck(e))
+    case e: RotationStuckMarked             => Some(applyRotationStuck(e))
+    case e: RotationEscalated               => Some(applyRotationEscalated(e))
+    case e: RotationCommitted               => Some(applyRotationCommitted(e))
+    case e: RotationSuperseded              => Some(applyRotationSuperseded(e))
+    case e: RotationBarrierUnlockedManually => Some(applyBarrierUnlocked(e))
+    case _                                  => None
+  }
+
+  private def applyGovernanceEvent(event: ControlPlaneEvent): ControlPlaneState = event match {
+    case e: ExcludedAreaRejoined     => applyExcludedRejoined(e)
+    case e: TokenIssuedAudit         => applyTokenIssuedAudit(e)
+    case e: BreakpointPolicyUpserted => applyBreakpointUpserted(e)
+    case e: BreakpointPolicyRemoved  => applyBreakpointRemoved(e)
+    case _                           => this
   }
 
   private def applyRotationInitiated(ev: RotationInitiated): ControlPlaneState = {
@@ -221,8 +229,7 @@ final case class ControlPlaneState(
 
   private def applyTokenIssuedAudit(ev: TokenIssuedAudit): ControlPlaneState = {
     val nextBounds = ledger.expiryBounds.record(ev.audit.scope, Instant.ofEpochMilli(ev.audit.expiresAtMillis))
-    val appended   = recentTokenAudits :+ ev.audit
-    val trimmed    = if (appended.size > maxTokenAuditRetained) appended.takeRight(maxTokenAuditRetained) else appended
+    val trimmed    = (recentTokenAudits :+ ev.audit).takeRight(maxTokenAuditRetained)
     copy(ledger = ledger.copy(expiryBounds = nextBounds), recentTokenAudits = trimmed)
   }
 

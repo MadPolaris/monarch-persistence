@@ -103,13 +103,18 @@ object ControlPlaneActor {
       case c: SupersedeRotationCommand           => handleSupersede(state, c)
       case c: UnlockBarrierWithExclusionsCommand => handleUnlockWithExclusions(state, c)
       case c: RecordExcludedAreaRejoinedCommand  => handleExcludedRejoined(state, c)
-      case c: IssueTokenCommand                  => handleIssueToken(state, c)
-      case c: UpsertBreakpointPolicyCommand      => handleUpsertBreakpoint(state, c)
-      case c: RemoveBreakpointPolicyCommand      => handleRemoveBreakpoint(state, c)
-      case c: GetControlPlaneSnapshot            => Effect.reply(c.replyTo)(state.toView(barrierDriverActive))
-      case StuckTimerTick                        => handleStuckTimerTick(state)
-      case EscalateTimerTick                     => handleEscalateTimerTick(state)
-      case ResignTimerTick                       => handleResignTimerTick(state)
+      case other                                 => handleGovernanceAndTimerCommand(state, other)
+    }
+
+    private def handleGovernanceAndTimerCommand(state: ControlPlaneState, cmd: ControlPlaneCommand): CpEf = cmd match {
+      case c: IssueTokenCommand             => handleIssueToken(state, c)
+      case c: UpsertBreakpointPolicyCommand => handleUpsertBreakpoint(state, c)
+      case c: RemoveBreakpointPolicyCommand => handleRemoveBreakpoint(state, c)
+      case c: GetControlPlaneSnapshot       => Effect.reply(c.replyTo)(state.toView(barrierDriverActive))
+      case StuckTimerTick                   => handleStuckTimerTick(state)
+      case EscalateTimerTick                => handleEscalateTimerTick(state)
+      case ResignTimerTick                  => handleResignTimerTick(state)
+      case _                                => Effect.none
     }
 
     private def handleInitiateRotation(state: ControlPlaneState, cmd: InitiateRotationCommand): CpEf = {
@@ -181,10 +186,11 @@ object ControlPlaneActor {
               case Right(resigned) =>
                 val ev = RotationStuckMarked(meta.barrier.scope, meta.barrier.targetGeneration, meta.barrier.pendingAreas, now.toEpochMilli)
                 Effect.persist(ev).thenRun { updated =>
-                  barrierDriverActive = true
                   callbacks.onBroadcastGeneration(meta.barrier.pendingAreas, resigned)
-                  updated.barrierMeta.foreach(m => callbacks.onBarrierStuck(m.barrier, m.barrier.pendingAreas))
-                  scheduleResignTimer()
+                  updated.barrierMeta.foreach { m =>
+                    callbacks.onBarrierStuck(m.barrier, m.barrier.pendingAreas)
+                    armEscalateAndResignTimers(m, now.toEpochMilli)
+                  }
                   cmd.replyTo ! Right(resigned)
                 }
             }
@@ -194,7 +200,6 @@ object ControlPlaneActor {
           signForActiveBarrier(state.ledger, now) match {
             case Left(err) => Effect.reply(cmd.replyTo)(Left(err))
             case Right(resigned) =>
-              barrierDriverActive = true
               callbacks.onBroadcastGeneration(meta.barrier.pendingAreas, resigned)
               Effect.reply(cmd.replyTo)(Right(resigned))
           }
@@ -247,7 +252,6 @@ object ControlPlaneActor {
             supersededAtMillis = now.toEpochMilli
           )
           Effect.persist(ev).thenRun { updated =>
-            barrierDriverActive = true
             cancelBarrierTimers()
             callbacks.onBroadcastGeneration(supRes.barrier.expectedAreas, supRes.command)
             updated.barrierMeta.foreach(armTimersFor)
@@ -396,14 +400,17 @@ object ControlPlaneActor {
       if (meta.barrier.phase == RotationPhase.RotationInitiated) {
         val remStuck = math.max(0L, (meta.initiatedAtMillis + settings.rotationStuckThreshold.toMillis) - nowMs)
         timers.startSingleTimer(StuckTimerKey, StuckTimerTick, remStuck.millis)
-      }
-      if (meta.barrier.phase != RotationPhase.RotationEscalated) {
-        val remEsc = math.max(0L, (meta.initiatedAtMillis + settings.rotationEscalateThreshold.toMillis) - nowMs)
-        timers.startSingleTimer(EscalateTimerKey, EscalateTimerTick, remEsc.millis)
-      }
-      if (meta.barrier.phase != RotationPhase.RotationInitiated) {
+      } else if (meta.barrier.phase == RotationPhase.RotationStuck) {
+        armEscalateAndResignTimers(meta, nowMs)
+      } else {
         scheduleResignTimer()
       }
+    }
+
+    private def armEscalateAndResignTimers(meta: ActiveBarrierMetadata, nowMs: Long): Unit = {
+      val remEsc = math.max(0L, (meta.initiatedAtMillis + settings.rotationEscalateThreshold.toMillis) - nowMs)
+      timers.startSingleTimer(EscalateTimerKey, EscalateTimerTick, remEsc.millis)
+      scheduleResignTimer()
     }
 
     private def scheduleResignTimer(): Unit =

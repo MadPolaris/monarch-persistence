@@ -22,7 +22,11 @@ class ControlPlaneActorSpec
         .withFallback(ConfigFactory.parseResources("controlplane-reference.conf"))
     )
     with AnyWordSpecLike
-    with Matchers {
+    with Matchers
+    with org.scalatest.concurrent.Eventually {
+
+  implicit override val patienceConfig: PatienceConfig =
+    PatienceConfig(timeout = scaled(3.seconds), interval = scaled(20.millis))
 
   private val baseTime = Instant.parse("2026-12-23T11:00:00Z")
   private val areaA    = AreaId("area-A")
@@ -109,12 +113,16 @@ class ControlPlaneActorSpec
       cp ! RecordAreaAckCommand(areaA, 2L, ackProbe.ref)
       ackProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.RotationNotActive))
 
-      // Role & audit checks: SystemScope requires ControlAdmin; MonitorReadOnly denied; blank audit denied
+      // Role & audit checks: SystemScope requires ControlAdmin; MonitorReadOnly denied; partial/full blank audit denied
       cp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, opsCtx, rotProbe.ref)
       rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlPermissionDenied))
       cp ! InitiateRotationCommand(RotationScope.AreaScope(areaA), Set(areaA), None, readCtx, rotProbe.ref)
       rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlPermissionDenied))
       cp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, blankCtx, rotProbe.ref)
+      rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlAuditRequired))
+      cp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, ControlActorContext("admin-1", ControlPlaneRole.ControlAdmin, "   "), rotProbe.ref)
+      rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlAuditRequired))
+      cp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, ControlActorContext("   ", ControlPlaneRole.ControlAdmin, "valid-reason"), rotProbe.ref)
       rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlAuditRequired))
       cp ! InitiateRotationCommand(RotationScope.SystemScope, Set.empty, None, adminCtx, rotProbe.ref)
       rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.RotationAreasRequired))
@@ -126,6 +134,7 @@ class ControlPlaneActorSpec
       val gen2Cmd = rotProbe.receiveMessage().toOption.get
       gen2Cmd.newGeneration shouldBe 2L
       broadcasts.poll() shouldBe (Set(areaA, areaB), gen2Cmd)
+      snapshotOf(cp).barrierDriverActive shouldBe true
 
       // Concurrent initiation blocked; token issuance blocked while barrier open
       cp ! InitiateRotationCommand(RotationScope.AreaScope(areaA), Set(areaA), None, opsCtx, rotProbe.ref)
@@ -139,15 +148,18 @@ class ControlPlaneActorSpec
       cp ! RecordAreaAckCommand(areaA, 1L, ackProbe.ref)
       ackProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.GenerationNotMonotonic))
 
-      // Partial ack + idempotent duplicate ack + final commit
+      // Partial ack + idempotent duplicate ack + wrong gen on already-acked area + final commit
       cp ! RecordAreaAckCommand(areaA, 2L, ackProbe.ref)
       ackProbe.receiveMessage().toOption.get.committed shouldBe false
       cp ! RecordAreaAckCommand(areaA, 2L, ackProbe.ref)
       ackProbe.receiveMessage().toOption.get.committed shouldBe false
+      cp ! RecordAreaAckCommand(areaA, 999L, ackProbe.ref)
+      ackProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.GenerationNotMonotonic))
       cp ! RecordAreaAckCommand(areaB, 2L, ackProbe.ref)
       val committed = ackProbe.receiveMessage().toOption.get
       committed.committed shouldBe true
       committed.ledger.authoritative.system shouldBe 2L
+      snapshotOf(cp).barrierDriverActive shouldBe false
 
       // Issue audited AreaOpsTokenScope token -> verifies on public key ring & records SHA-256 fingerprint only
       val opsScope = AreaOpsTokenScope.create(areaA, "shift-pause", Set(LifecycleCommandKind.Pause), 5.minutes).toOption.get
@@ -240,7 +252,9 @@ class ControlPlaneActorSpec
       cp ! EscalateRotationCommand(viewProbe.ref)
       viewProbe.receiveMessage().toOption.get.activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationEscalated
 
-      // Road A Supersede guards
+      // Road A Supersede guards (including cross-scope GENERATION_SCOPE_MISMATCH)
+      cp ! SupersedeRotationCommand(RotationScope.SystemScope, Set(areaA, areaB, areaC), 5L, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.GenerationScopeMismatch))
       cp ! SupersedeRotationCommand(RotationScope.AreaScope(areaA), Set(areaA, areaB, areaC), 5L, opsCtx, rotProbe.ref)
       rotProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.ControlAdminRequired))
       cp ! SupersedeRotationCommand(RotationScope.AreaScope(areaA), Set(areaA, areaB, areaC), 5L, blankCtx, rotProbe.ref)
@@ -276,8 +290,10 @@ class ControlPlaneActorSpec
       cp ! UnlockBarrierWithExclusionsCommand(Set(areaB, areaC), BarrierFenceConfirmation.OldTokensExpired("ttl-check"), adminCtx, unlockProbe.ref)
       val unlocked = unlockProbe.receiveMessage().toOption.get
       unlocked.newlyExcludedAreas shouldBe Set(areaB, areaC)
-      snapshotOf(cp).excludedAreas shouldBe Set(areaB, areaC)
-      snapshotOf(cp).authoritative.areaGen(areaA) shouldBe 5L
+      val afterUnlockView = snapshotOf(cp)
+      afterUnlockView.excludedAreas shouldBe Set(areaB, areaC)
+      afterUnlockView.authoritative.areaGen(areaA) shouldBe 5L
+      afterUnlockView.barrierDriverActive shouldBe false
 
       // Cannot include excluded areaB in new InitiateRotation
       cp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA, areaB), None, adminCtx, rotProbe.ref)
@@ -404,6 +420,146 @@ class ControlPlaneActorSpec
       redriven._2.newGeneration shouldBe 2L
       redriven._2.issuedAt shouldBe baseTime.plusSeconds(15)
       redriven._2.proofExpiresAt shouldBe Some(baseTime.plusSeconds(75))
+
+      // 3) Long downtime (> 5m escalate threshold) while in RotationInitiated:
+      //    armTimersFor MUST arm ONLY StuckTimerKey first, then persist RotationStuckMarked -> arm EscalateTimerKey ->
+      //    persist RotationEscalated strictly in order (zero 0ms timer race!).
+      val longDownCpId = uniqueCpId("cp-long-down")
+      val longNowRef   = new AtomicReference[Instant](baseTime)
+      val phaseLog     = new ConcurrentLinkedQueue[String]()
+      val longCallbacks = ControlPlaneCallbacks(
+        onBarrierStuck = (_, _) => phaseLog.add("STUCK"),
+        onBarrierEscalated = (_, _) => phaseLog.add("ESCALATED")
+      )
+      val longSettings = makeSettings(stuck = 30.seconds, escalate = 5.minutes, resign = 10.minutes)
+      val lcp1 = testKit.spawn(
+        ControlPlaneActor(longDownCpId, signer, longSettings, longCallbacks, () => longNowRef.get())
+      )
+      lcp1 ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA, areaB), None, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get.newGeneration shouldBe 2L
+      testKit.stop(lcp1)
+
+      // Restart after 6 minutes (> 5m escalate threshold)
+      val restartTime = baseTime.plusSeconds(360)
+      longNowRef.set(restartTime)
+      val lcp2 = testKit.spawn(
+        ControlPlaneActor(longDownCpId, signer, longSettings, longCallbacks, () => longNowRef.get())
+      )
+      eventually {
+        val v = snapshotOf(lcp2)
+        val m = v.activeBarrier.getOrElse(fail("expected active barrier"))
+        m.barrier.phase shouldBe RotationPhase.RotationEscalated
+        m.stuckAtMillis shouldBe Some(restartTime.toEpochMilli)
+        m.escalatedAtMillis shouldBe Some(restartTime.toEpochMilli)
+      }
+      Vector(phaseLog.poll(), phaseLog.poll()) shouldBe Vector("STUCK", "ESCALATED")
+
+      // Stop and restart again to prove both RotationStuckMarked and RotationEscalated were durably persisted
+      testKit.stop(lcp2)
+      val lcp3 = testKit.spawn(
+        ControlPlaneActor(longDownCpId, signer, longSettings, longCallbacks, () => longNowRef.get())
+      )
+      val replayedMeta = snapshotOf(lcp3).activeBarrier.get
+      replayedMeta.barrier.phase shouldBe RotationPhase.RotationEscalated
+      replayedMeta.stuckAtMillis shouldBe Some(restartTime.toEpochMilli)
+      replayedMeta.escalatedAtMillis shouldBe Some(restartTime.toEpochMilli)
+      testKit.stop(lcp3)
+
+      // 4) Restart while in RotationStuck arms EscalateTimerKey directly and escalates once 5m elapses
+      val stuckRecCpId = uniqueCpId("cp-stuck-rec")
+      val stuckNowRef  = new AtomicReference[Instant](baseTime)
+      val scp1 = testKit.spawn(
+        ControlPlaneActor(stuckRecCpId, signer, longSettings, ControlPlaneCallbacks(), () => stuckNowRef.get())
+      )
+      scp1 ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+      stuckNowRef.set(baseTime.plusSeconds(40))
+      scp1 ! MarkRotationStuckCommand(rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+      testKit.stop(scp1)
+
+      stuckNowRef.set(baseTime.plusSeconds(310))
+      val scp2 = testKit.spawn(
+        ControlPlaneActor(stuckRecCpId, signer, longSettings, ControlPlaneCallbacks(), () => stuckNowRef.get())
+      )
+      eventually {
+        snapshotOf(scp2).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationEscalated
+      }
+      testKit.stop(scp2)
+
+      // 5) Periodic ResignTimerTick re-signs and re-broadcasts while Stuck, and TokenIssuedAudit trims to maxTokenAuditRetained
+      val resignCpId       = uniqueCpId("cp-resign-tick")
+      val resignNowRef     = new AtomicReference[Instant](baseTime)
+      val resignBroadcasts = new ConcurrentLinkedQueue[(Set[AreaId], UpdateAuthoritativeGeneration)]()
+      val rcp = testKit.spawn(
+        ControlPlaneActor(
+          controlPlaneId = resignCpId,
+          signer = signer,
+          settings = makeSettings(stuck = 30.seconds, escalate = 5.minutes, resign = 50.millis, maxAudit = 2),
+          callbacks = ControlPlaneCallbacks(onBroadcastGeneration = (areas, cmd) => resignBroadcasts.add((areas, cmd))),
+          clock = () => resignNowRef.get()
+        )
+      )
+      val tokProbe = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      rcp ! IssueTokenCommand(LotTokenScope(wo1, lot1, Some(areaA)), baseTime.plusSeconds(60), opsCtx, tokProbe.ref)
+      val t1 = tokProbe.receiveMessage().toOption.get.token
+      rcp ! IssueTokenCommand(LotTokenScope(wo1, lot1, Some(areaB)), baseTime.plusSeconds(120), opsCtx, tokProbe.ref)
+      val t2 = tokProbe.receiveMessage().toOption.get.token
+      rcp ! IssueTokenCommand(LotTokenScope(wo1, lot1, None), baseTime.plusSeconds(180), opsCtx, tokProbe.ref)
+      val t3 = tokProbe.receiveMessage().toOption.get.token
+      val trimmedAudits = snapshotOf(rcp).recentTokenAudits.map(_.tokenFingerprintSha256)
+      trimmedAudits shouldBe Vector(
+        ControlPlaneActor.tokenFingerprintSha256(t2),
+        ControlPlaneActor.tokenFingerprintSha256(t3)
+      )
+      trimmedAudits.contains(ControlPlaneActor.tokenFingerprintSha256(t1)) shouldBe false
+
+      rcp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+      resignBroadcasts.clear()
+      resignNowRef.set(baseTime.plusSeconds(35))
+      rcp ! MarkRotationStuckCommand(rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+      resignBroadcasts.clear()
+      eventually {
+        resignBroadcasts.size should be >= 1
+      }
+      val periodicCmd = resignBroadcasts.poll()
+      periodicCmd._1 shouldBe Set(areaA)
+      periodicCmd._2.newGeneration shouldBe 2L
+
+      // 6) Scheduled Stuck & Escalate timers wait for full threshold delay before firing (never fire at 0ms prematurely)
+      val delayCpId   = uniqueCpId("cp-timer-delay")
+      val delayNowRef = new AtomicReference[Instant](baseTime)
+      val delayCp = testKit.spawn(
+        ControlPlaneActor(
+          controlPlaneId = delayCpId,
+          signer = signer,
+          settings = makeSettings(stuck = 120.millis, escalate = 300.millis, resign = 10.minutes),
+          clock = () => delayNowRef.get()
+        )
+      )
+      delayCp ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaA), None, adminCtx, rotProbe.ref)
+      rotProbe.receiveMessage().toOption.get
+      Thread.sleep(30L)
+      snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationInitiated
+      delayNowRef.set(baseTime.plusMillis(150L))
+      eventually {
+        snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
+      }
+      Thread.sleep(30L)
+      snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationStuck
+      delayNowRef.set(baseTime.plusMillis(350L))
+      eventually {
+        snapshotOf(delayCp).activeBarrier.get.barrier.phase shouldBe RotationPhase.RotationEscalated
+      }
+      testKit.stop(delayCp)
+
+      // 7) Defensive ControlPlaneState replay guards when barrierMeta is None
+      val emptyCp = ControlPlaneState.empty("cp-empty", 4)
+      emptyCp.applyEvent(ControlPlaneEvent.AreaRotationAckRecorded(areaA, 2L, 1L)) shouldBe emptyCp
+      emptyCp.applyEvent(ControlPlaneEvent.RotationStuckMarked(RotationScope.SystemScope, 2L, Set(areaA), 2L)) shouldBe emptyCp
+      emptyCp.applyEvent(ControlPlaneEvent.RotationEscalated(RotationScope.SystemScope, 2L, Set(areaA), 3L)) shouldBe emptyCp
     }
   }
 }

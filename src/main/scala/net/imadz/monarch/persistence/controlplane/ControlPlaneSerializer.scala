@@ -60,22 +60,35 @@ object ControlPlaneSerializer {
     LifecycleCommandKind.all.map(k => k.name -> k).toMap
 
   def eventToProto(event: ControlPlaneEvent): ControlPlaneEventPO = {
+    val arm = encodeRotationEvent(event).getOrElse(encodeGovernanceEvent(event))
+    ControlPlaneEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
+  }
+
+  private def encodeRotationEvent(event: ControlPlaneEvent): Option[ControlPlaneEventPO.Event] = {
     import ControlPlaneEvent._
     import ControlPlaneEventPO.Event
-    val arm: Event = event match {
-      case e: RotationInitiated               => Event.RotationInitiated(rotationInitiatedToProto(e))
-      case e: AreaRotationAckRecorded         => Event.AreaRotationAckRecorded(CpAreaRotationAckRecordedPO(e.areaId.value, e.ackGeneration, e.atMillis))
-      case e: RotationStuckMarked             => Event.RotationStuckMarked(CpRotationStuckMarkedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.pendingAreas.map(_.value).toVector.sorted, e.stuckAtMillis))
-      case e: RotationEscalated               => Event.RotationEscalated(CpRotationEscalatedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.pendingAreas.map(_.value).toVector.sorted, e.escalatedAtMillis))
-      case e: RotationCommitted               => Event.RotationCommitted(CpRotationCommittedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.ackedAreas.map(_.value).toVector.sorted, e.committedAtMillis))
-      case e: RotationSuperseded              => Event.RotationSuperseded(rotationSupersededToProto(e))
-      case e: RotationBarrierUnlockedManually => Event.RotationBarrierUnlockedManually(unlockedToProto(e))
-      case e: ExcludedAreaRejoined            => Event.ExcludedAreaRejoined(CpExcludedAreaRejoinedPO(e.areaId.value, e.syncedSystemGen, e.syncedAreaGen, e.rejoinedAtMillis))
-      case e: TokenIssuedAudit                => Event.TokenIssuedAudit(CpTokenIssuedAuditPO(Some(auditToProto(e.audit))))
-      case e: BreakpointPolicyUpserted        => Event.BreakpointPolicyUpserted(CpBreakpointPolicyUpsertedPO(Some(ruleToProto(e.rule)), e.operatorId, e.reason, e.atMillis))
-      case e: BreakpointPolicyRemoved         => Event.BreakpointPolicyRemoved(CpBreakpointPolicyRemovedPO(e.ruleId.value, e.operatorId, e.reason, e.atMillis))
+    event match {
+      case e: RotationInitiated               => Some(Event.RotationInitiated(rotationInitiatedToProto(e)))
+      case e: AreaRotationAckRecorded         => Some(Event.AreaRotationAckRecorded(CpAreaRotationAckRecordedPO(e.areaId.value, e.ackGeneration, e.atMillis)))
+      case e: RotationStuckMarked             => Some(Event.RotationStuckMarked(CpRotationStuckMarkedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.pendingAreas.map(_.value).toVector.sorted, e.stuckAtMillis)))
+      case e: RotationEscalated               => Some(Event.RotationEscalated(CpRotationEscalatedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.pendingAreas.map(_.value).toVector.sorted, e.escalatedAtMillis)))
+      case e: RotationCommitted               => Some(Event.RotationCommitted(CpRotationCommittedPO(Some(scopeToProto(e.scope)), e.targetGeneration, e.ackedAreas.map(_.value).toVector.sorted, e.committedAtMillis)))
+      case e: RotationSuperseded              => Some(Event.RotationSuperseded(rotationSupersededToProto(e)))
+      case e: RotationBarrierUnlockedManually => Some(Event.RotationBarrierUnlockedManually(unlockedToProto(e)))
+      case _                                  => None
     }
-    ControlPlaneEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
+  }
+
+  private def encodeGovernanceEvent(event: ControlPlaneEvent): ControlPlaneEventPO.Event = {
+    import ControlPlaneEvent._
+    import ControlPlaneEventPO.Event
+    event match {
+      case e: ExcludedAreaRejoined     => Event.ExcludedAreaRejoined(CpExcludedAreaRejoinedPO(e.areaId.value, e.syncedSystemGen, e.syncedAreaGen, e.rejoinedAtMillis))
+      case e: TokenIssuedAudit         => Event.TokenIssuedAudit(CpTokenIssuedAuditPO(Some(auditToProto(e.audit))))
+      case e: BreakpointPolicyUpserted => Event.BreakpointPolicyUpserted(CpBreakpointPolicyUpsertedPO(Some(ruleToProto(e.rule)), e.operatorId, e.reason, e.atMillis))
+      case e: BreakpointPolicyRemoved  => Event.BreakpointPolicyRemoved(CpBreakpointPolicyRemovedPO(e.ruleId.value, e.operatorId, e.reason, e.atMillis))
+      case other                       => throw new IllegalArgumentException(s"Unexpected control plane event: $other")
+    }
   }
 
   def eventFromProto(po: ControlPlaneEventPO): ControlPlaneEvent = {

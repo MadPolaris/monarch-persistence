@@ -78,7 +78,7 @@ Compile / PB.targets := Seq(scalapb.gen() -> (Compile / sourceManaged).value / "
 
 libraryDependencies ++= Seq(
   "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.14" % "protobuf",
-  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+9-b081ee59-SNAPSHOT"),
+  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+10-f045917d-SNAPSHOT"),
   "com.typesafe.akka" %% "akka-actor-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-persistence-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-serialization-jackson" % akkaVersion,

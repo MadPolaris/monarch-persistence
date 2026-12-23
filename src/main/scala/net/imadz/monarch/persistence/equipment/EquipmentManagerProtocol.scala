@@ -274,16 +274,28 @@ object EquipmentManagerSerialization {
 
   def validate(system: ActorSystem[_]): Either[RejectCode, Unit] = {
     val serialization = SerializationExtension(system)
-    val eventSer      = serialization.serializerFor(classOf[EquipmentManagerEvent])
-    val stateSer      = serialization.serializerFor(classOf[EquipmentManagerState])
-    if (eventSer.identifier != EquipmentManagerSerializer.Identifier || stateSer.identifier != EquipmentManagerSerializer.Identifier) {
+    val requiredTypes: Vector[(String, Class[_])] = Vector(
+      "EquipmentManagerEvent" -> classOf[EquipmentManagerEvent],
+      "EquipmentManagerState" -> classOf[EquipmentManagerState]
+    )
+    val invalid = requiredTypes.flatMap { case (label, clazz) =>
+      try {
+        val ser = serialization.serializerFor(clazz)
+        if (ser.identifier == EquipmentManagerSerializer.Identifier) None
+        else Some(s"$label:${ser.getClass.getName}")
+      } catch {
+        case _: java.io.NotSerializableException =>
+          Some(s"$label:unbound")
+      }
+    }
+    if (invalid.isEmpty) {
+      Right(())
+    } else {
       Left(
         CoreRejectCodes.harmless(
-          s"${EquipmentManagerRejectCodes.SerializationBindingMissing}:event=${eventSer.identifier}:state=${stateSer.identifier}"
+          s"${EquipmentManagerRejectCodes.SerializationBindingMissing}:${invalid.mkString(",")}"
         )
       )
-    } else {
-      Right(())
     }
   }
 }

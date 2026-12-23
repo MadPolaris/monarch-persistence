@@ -96,7 +96,7 @@ final case class EquipmentManagerState(
     else AreaGenSyncPhase.Idle
 
   def waitRatePct: Int =
-    if (usedItems <= 0L) 0
+    if (usedItems == 0L) 0
     else math.round(queuedItems.toDouble * 100.0 / usedItems.toDouble).toInt
 
   def isAlreadyRegistered(pbId: ProcessBatchId): Boolean =

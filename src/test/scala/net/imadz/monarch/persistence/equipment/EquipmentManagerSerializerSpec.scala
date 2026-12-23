@@ -1,6 +1,6 @@
 package net.imadz.monarch.persistence.equipment
 
-import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import akka.actor.testkit.typed.scaladsl.{ActorTestKit, ScalaTestWithActorTestKit}
 import akka.serialization.{SerializationExtension, Serializers}
 import com.typesafe.config.ConfigFactory
 import net.imadz.monarch.domain._
@@ -50,11 +50,64 @@ class EquipmentManagerSerializerSpec
   "EquipmentManagerSerializer (P4 protobuf, migrated ResourceProtoSpec invariants)" should {
     "validate serialization bindings fail-closed" in {
       EquipmentManagerSerialization.validate(testKit.system) shouldBe Right(())
+
+      val brokenConfig = ConfigFactory
+        .parseString(
+          """akka.actor.serialization-bindings {
+            |  "net.imadz.monarch.persistence.equipment.EquipmentManagerEvent" = none
+            |}""".stripMargin
+        )
+        .withFallback(ConfigFactory.load())
+      val brokenKit = ActorTestKit("EquipmentManagerSerializerBrokenSpec", brokenConfig)
+      try {
+        EquipmentManagerSerialization.validate(brokenKit.system) shouldBe Left(
+          RejectCode(
+            RejectDisposition.Harmless,
+            s"${EquipmentManagerRejectCodes.SerializationBindingMissing}:EquipmentManagerEvent:unbound"
+          )
+        )
+      } finally {
+        brokenKit.shutdownTestKit()
+      }
+
+      val wrongSerConfig = ConfigFactory
+        .parseString(
+          """akka.actor.serialization-bindings {
+            |  "net.imadz.monarch.persistence.equipment.EquipmentManagerState" = jackson-json
+            |}""".stripMargin
+        )
+        .withFallback(ConfigFactory.load())
+      val wrongSerKit = ActorTestKit("EquipmentManagerSerializerWrongSpec", wrongSerConfig)
+      try {
+        EquipmentManagerSerialization.validate(wrongSerKit.system) shouldBe Left(
+          RejectCode(
+            RejectDisposition.Harmless,
+            s"${EquipmentManagerRejectCodes.SerializationBindingMissing}:EquipmentManagerState:akka.serialization.jackson.JacksonJsonSerializer"
+          )
+        )
+      } finally {
+        wrongSerKit.shutdownTestKit()
+      }
     }
 
     "round-trip all 7 P0 EquipmentManagerEvent variants and EquipmentManagerState snapshot" in {
-      val genCmd = ControlPlaneLedger()
+      val genAreaCmd = ControlPlaneLedger()
         .initiateRotation(RotationScope.AreaScope(areaId), Set(areaId), signer, now, proofExpiresAt = Some(now.plusSeconds(60)))
+        .toOption
+        .get
+        .command
+      val genSysCmd = ControlPlaneLedger()
+        .initiateRotation(RotationScope.SystemScope, Set(areaId), signer, now, jumpTo = Some(3L))
+        .toOption
+        .get
+        .command
+      val genWoCmd = ControlPlaneLedger()
+        .initiateRotation(RotationScope.WorkOrderScope(wo1), Set(areaId), signer, now, jumpTo = Some(4L))
+        .toOption
+        .get
+        .command
+      val genLotCmd = ControlPlaneLedger()
+        .initiateRotation(RotationScope.LotScope(wo1, lot1), Set(areaId), signer, now, jumpTo = Some(5L))
         .toOption
         .get
         .command
@@ -103,19 +156,33 @@ class EquipmentManagerSerializerSpec
           1600L
         ),
         EquipmentManagerEvent.AreaCapacityReleased(eab1, 25L, 4096L, reconciledUnstarted = true, 1700L),
-        EquipmentManagerEvent.AreaGenerationSynced(genCmd, Vector(eqId), 1800L)
+        EquipmentManagerEvent.AreaGenerationSynced(genAreaCmd, Vector(eqId), 1800L),
+        EquipmentManagerEvent.AreaGenerationSynced(genSysCmd, Vector(eqId), 1801L),
+        EquipmentManagerEvent.AreaGenerationSynced(genWoCmd, Vector(eqId), 1802L),
+        EquipmentManagerEvent.AreaGenerationSynced(genLotCmd, Vector(eqId), 1803L)
       )
 
       events.foreach { ev =>
         roundTrip(ev, EquipmentManagerSerializer.EventManifest) shouldBe ev
       }
 
+      val eab2 = EquipmentAreaBatchId("eab-ser-2")
       val state = EquipmentManagerState(
         areaId = areaId,
-        usedItems = 50L,
-        usedBytes = 8192L,
+        usedItems = 75L,
+        usedBytes = 12288L,
         queued = Vector(queuedEntry),
         inFlight = Map(
+          eab2 -> ManagerInFlightEntry(
+            equipmentAreaBatchId = eab2,
+            processBatchIds = Vector(pb1),
+            itemCount = 25L,
+            byteSize = 4096L,
+            redispatchAttempts = 0,
+            heldForVerification = false,
+            heldSinceMillis = None,
+            assignedEquipmentId = Some(eqId)
+          ),
           eab1 -> ManagerInFlightEntry(
             equipmentAreaBatchId = eab1,
             processBatchIds = Vector(pb2),
@@ -128,15 +195,20 @@ class EquipmentManagerSerializerSpec
           )
         ),
         authoritative = AuthoritativeGenerations(
-          system = 2L,
-          workOrders = Map(wo1 -> 3L),
-          lots = Map(lot1 -> 4L),
-          areas = Map(areaId -> 5L)
+          system = 3L,
+          workOrders = Map(wo1 -> 4L),
+          lots = Map(lot1 -> 5L),
+          areas = Map(areaId -> 2L)
         ),
-        cachedGenProofs = Map(genCmd.scope -> genCmd),
+        cachedGenProofs = Map(
+          genLotCmd.scope -> genLotCmd,
+          genAreaCmd.scope -> genAreaCmd,
+          genSysCmd.scope -> genSysCmd,
+          genWoCmd.scope -> genWoCmd
+        ),
         pendingFanoutHosts = Set(eqId),
-        activeFanoutGeneration = Some(2L),
-        activeFanoutScope = Some(RotationScope.AreaScope(areaId)),
+        activeFanoutGeneration = Some(5L),
+        activeFanoutScope = Some(RotationScope.LotScope(wo1, lot1)),
         batchSequence = 7L
       )
       roundTrip(state, EquipmentManagerSerializer.StateManifest) shouldBe state
@@ -175,6 +247,47 @@ class EquipmentManagerSerializerSpec
       intercept[IllegalArgumentException](
         ser.fromBinary(badActionEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
       ).getMessage shouldBe "Unknown prepare failure action_kind: 99"
+
+      val badDispEvent = EquipmentManagerEventPO(
+        schemaVersion = 1,
+        event = EquipmentManagerEventPO.Event.PrepareFailedAccounted(
+          AreaPrepareFailedAccountedPO(
+            equipmentAreaBatchId = "eab-1",
+            code = Some(ManagerRejectCodePO(99, "ERR")),
+            actionKind = 2
+          )
+        )
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(badDispEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
+      ).getMessage shouldBe "Unknown reject disposition: 99"
+
+      val badScopeEvent = EquipmentManagerEventPO(
+        schemaVersion = 1,
+        event = EquipmentManagerEventPO.Event.GenerationSynced(
+          AreaGenerationSyncedPO(
+            command = Some(
+              ManagerGenUpdateCommandPO(
+                scope = Some(ManagerRotationScopePO(kind = 77)),
+                newGeneration = 2L,
+                proof = Some(ManagerIssuerProofPO("i", "k", "ECDSA", "sig")),
+                issuedAtMillis = 100L
+              )
+            )
+          )
+        )
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(badScopeEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
+      ).getMessage shouldBe "Unknown rotation scope kind: 77"
+
+      val missingRegEvent = EquipmentManagerEventPO(
+        schemaVersion = 1,
+        event = EquipmentManagerEventPO.Event.BatchRegistered(AreaBatchRegisteredPO(registration = None))
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(missingRegEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
+      ).getMessage shouldBe "Missing required protobuf field: registration"
 
       intercept[IllegalArgumentException](ser.manifest("not-manager-type")).getMessage shouldBe
         "Unsupported equipment manager type: java.lang.String"

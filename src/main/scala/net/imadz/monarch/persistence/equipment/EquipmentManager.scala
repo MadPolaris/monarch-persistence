@@ -31,7 +31,9 @@ object EquipmentManager {
       proofVerifier: TokenProofVerifier,
       preAdmissionValidator: Option[PreAdmissionValidator[In]] = None,
       initialExcludedAwaitingSync: Boolean = false,
-      clock: () => Instant = () => Instant.now()
+      clock: () => Instant = () => Instant.now(),
+      initialActiveHosts: Map[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]] =
+        Map.empty[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]]
   ): Behavior[EquipmentManagerCommand[In, RawFeedback]] =
     Behaviors.setup { ctx =>
       Behaviors.withTimers { timers =>
@@ -41,6 +43,7 @@ object EquipmentManager {
           proofVerifier = proofVerifier,
           preAdmissionValidator = preAdmissionValidator,
           initialExcludedAwaitingSync = initialExcludedAwaitingSync,
+          initialActiveHosts = initialActiveHosts,
           clock = clock,
           ctx = ctx,
           timers = timers
@@ -82,6 +85,7 @@ object EquipmentManager {
       proofVerifier: TokenProofVerifier,
       preAdmissionValidator: Option[PreAdmissionValidator[In]],
       initialExcludedAwaitingSync: Boolean,
+      initialActiveHosts: Map[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]],
       clock: () => Instant,
       ctx: ActorContext[EquipmentManagerCommand[In, RawFeedback]],
       timers: TimerScheduler[EquipmentManagerCommand[In, RawFeedback]]
@@ -97,12 +101,11 @@ object EquipmentManager {
 
     private var admissionMode: AreaAdmissionMode =
       if (initialExcludedAwaitingSync) AreaAdmissionMode.ExcludedAwaitingSync else AreaAdmissionMode.Open
-    private var activeHosts: Map[EquipmentId, HostRef]                      = Map.empty
-    private var livePendingFanoutHosts: Set[EquipmentId]                    = Set.empty
-    private var liveActiveFanout: Option[UpdateAuthoritativeGeneration]     = None
+    private var activeHosts: Map[EquipmentId, HostRef]                              = initialActiveHosts
+    private var livePendingFanoutHosts: Set[EquipmentId]                            = Set.empty
+    private var liveActiveFanout: Option[UpdateAuthoritativeGeneration]             = None
     private var liveCachedProofs: Map[RotationScope, UpdateAuthoritativeGeneration] = Map.empty
     private var fanoutWaiters: Vector[ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]] = Vector.empty
-    private var fanoutHookActive: Boolean                                   = false
 
     def onRecoveryCompleted(state: EquipmentManagerState): Unit = {
       liveCachedProofs = state.cachedGenProofs
@@ -112,12 +115,9 @@ object EquipmentManager {
         if (stillLive.isEmpty) {
           livePendingFanoutHosts = Set.empty
           liveActiveFanout = None
-          fanoutHookActive = false
-          if (!initialExcludedAwaitingSync) admissionMode = AreaAdmissionMode.Open
         } else {
           livePendingFanoutHosts = stillLive
           liveActiveFanout = state.activeFanoutScope.flatMap(liveCachedProofs.get)
-          fanoutHookActive = true
           dispatchFanoutToPending()
           scheduleFanoutRetry()
         }
@@ -125,13 +125,17 @@ object EquipmentManager {
     }
 
     def handleCommand(state: EquipmentManagerState, cmd: Cmd): MgrEf = cmd match {
-      case c: RegisterBatchCommand[In, RawFeedback]            => handleRegister(state, c)
-      case c: UnregisterBatchCommand[In, RawFeedback]          => handleUnregister(state, c)
-      case c: PullBatchCommand[In, RawFeedback]                => handlePull(state, c)
-      case c: AccountPrepareFailedCommand[In, RawFeedback]     => handlePrepareFailed(state, c)
-      case c: ReleaseCapacityCommand[In, RawFeedback]          => handleReleaseCapacity(state, c)
-      case c: SyncAreaGenerationCommand[In, RawFeedback]       => handleSyncGeneration(state, c)
-      case c: RecordHostGenerationAckCommand[In, RawFeedback]  => handleHostGenAck(state, c)
+      case c: RegisterBatchCommand[In, RawFeedback]           => handleRegister(state, c)
+      case c: UnregisterBatchCommand[In, RawFeedback]         => handleUnregister(state, c)
+      case c: PullBatchCommand[In, RawFeedback]               => handlePull(state, c)
+      case c: AccountPrepareFailedCommand[In, RawFeedback]    => handlePrepareFailed(state, c)
+      case c: ReleaseCapacityCommand[In, RawFeedback]         => handleReleaseCapacity(state, c)
+      case c: SyncAreaGenerationCommand[In, RawFeedback]      => handleSyncGeneration(state, c)
+      case c: RecordHostGenerationAckCommand[In, RawFeedback] => handleHostGenAck(state, c)
+      case other                                              => handleFencingAndHostCommand(state, other)
+    }
+
+    private def handleFencingAndHostCommand(state: EquipmentManagerState, cmd: Cmd): MgrEf = cmd match {
       case c: PreCheckAndForwardCommand[In, RawFeedback]       => handlePreCheckAndForward(state, c)
       case c: RegisterActiveHostCommand[In, RawFeedback]       => handleRegisterActiveHost(state, c)
       case c: UnregisterActiveHostCommand[In, RawFeedback]     => handleUnregisterActiveHost(state, c)
@@ -139,6 +143,7 @@ object EquipmentManager {
       case c: GetManagerSnapshot[In, RawFeedback]              => Effect.reply(c.replyTo)(viewOf(state))
       case _: HostFanoutRetryTick[In, RawFeedback]             => handleFanoutRetryTick()
       case c: HostGenReplyAdapted[In, RawFeedback]             => handleHostGenReplyAdapted(state, c)
+      case _                                                   => Effect.none
     }
 
     private def handleRegister(state: EquipmentManagerState, cmd: RegisterBatchCommand[In, RawFeedback]): MgrEf =
@@ -323,11 +328,8 @@ object EquipmentManager {
         cohort: Vector[ManagerQueuedEntry],
         descs: Vector[PulledBatchDescriptor]
     ): Either[RejectCode, Unit] = {
-      val byPb           = cohort.map(e => e.processBatchId -> e).toMap
-      val distinctWos    = cohort.map(_.workOrderId).toSet
-      val lotMutated     = descs.exists(d => isDescriptorMutated(byPb, d))
-      val collapsedCross = distinctWos.size > 1 && descs.map(_.workOrderId).toSet.size < distinctWos.size
-      if (lotMutated || collapsedCross) {
+      val byPb = cohort.map(e => e.processBatchId -> e).toMap
+      if (descs.size != cohort.size || descs.exists(d => isDescriptorMutated(byPb, d))) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
       } else {
         Right(())
@@ -415,15 +417,15 @@ object EquipmentManager {
         replyTo: ActorRef[Either[RejectCode, AreaGenerationUpdateAck]]
     ): MgrEf = {
       liveCachedProofs = liveCachedProofs.updated(genCmd.scope, genCmd)
-      if (livePendingFanoutHosts.nonEmpty && liveActiveFanout.exists(a => a.scope == genCmd.scope && a.newGeneration == genCmd.newGeneration)) {
-        liveActiveFanout = Some(genCmd)
-        fanoutWaiters = fanoutWaiters :+ replyTo
-        fanoutHookActive = true
-        dispatchFanoutToPending()
-        scheduleFanoutRetry()
-        Effect.none
-      } else {
-        Effect.reply(replyTo)(Right(AreaGenerationUpdateAck(areaId, genCmd.scope, genCmd.newGeneration, state.authoritative)))
+      liveActiveFanout match {
+        case Some(active) if active.scope == genCmd.scope && active.newGeneration == genCmd.newGeneration =>
+          liveActiveFanout = Some(genCmd)
+          fanoutWaiters = fanoutWaiters :+ replyTo
+          dispatchFanoutToPending()
+          scheduleFanoutRetry()
+          Effect.none
+        case _ =>
+          Effect.reply(replyTo)(Right(AreaGenerationUpdateAck(areaId, genCmd.scope, genCmd.newGeneration, state.authoritative)))
       }
     }
 
@@ -441,7 +443,6 @@ object EquipmentManager {
           livePendingFanoutHosts = snapped.toSet
           liveActiveFanout = Some(genCmd)
           fanoutWaiters = Vector(replyTo)
-          fanoutHookActive = true
           dispatchFanoutToPending()
           scheduleFanoutRetry()
         }
@@ -452,12 +453,13 @@ object EquipmentManager {
         state: EquipmentManagerState,
         cmd: RecordHostGenerationAckCommand[In, RawFeedback]
     ): MgrEf = {
-      val matches = liveActiveFanout.exists(a => a.scope == cmd.scope && a.newGeneration == cmd.ackGeneration)
-      if (matches && livePendingFanoutHosts.contains(cmd.equipmentId)) {
-        livePendingFanoutHosts = livePendingFanoutHosts - cmd.equipmentId
-        if (livePendingFanoutHosts.isEmpty) {
-          liveActiveFanout.foreach(active => completeFanoutNow(state, active, fanoutWaiters))
-        }
+      liveActiveFanout match {
+        case Some(active) if active.scope == cmd.scope && active.newGeneration == cmd.ackGeneration && livePendingFanoutHosts.contains(cmd.equipmentId) =>
+          livePendingFanoutHosts = livePendingFanoutHosts - cmd.equipmentId
+          if (livePendingFanoutHosts.isEmpty) {
+            completeFanoutNow(state, active, fanoutWaiters)
+          }
+        case _ => ()
       }
       cmd.replyTo.foreach(_ ! viewOf(state))
       Effect.none
@@ -474,7 +476,7 @@ object EquipmentManager {
     }
 
     private def handleFanoutRetryTick(): MgrEf = {
-      if (livePendingFanoutHosts.nonEmpty && fanoutHookActive) {
+      if (livePendingFanoutHosts.nonEmpty) {
         dispatchFanoutToPending()
       } else {
         timers.cancel(FanoutRetryTimerKey)
@@ -489,7 +491,6 @@ object EquipmentManager {
     ): Unit = {
       livePendingFanoutHosts = Set.empty
       liveActiveFanout = None
-      fanoutHookActive = false
       fanoutWaiters = Vector.empty
       admissionMode = AreaAdmissionMode.Open
       timers.cancel(FanoutRetryTimerKey)
@@ -499,26 +500,34 @@ object EquipmentManager {
 
     private def dispatchFanoutToPending(): Unit =
       liveActiveFanout.foreach { genCmd =>
-        implicit val askTimeout: Timeout = Timeout(settings.hostGenAckTimeout)
         livePendingFanoutHosts.foreach { eqId =>
           activeHosts.get(eqId).foreach { hostRef =>
-            ctx.pipeToSelf(
-              hostRef.ask[Either[RejectCode, GenerationUpdateAck]](replyTo =>
-                EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, replyTo)
-              )
-            ) {
-              case Success(res) => HostGenReplyAdapted(eqId, genCmd.scope, genCmd.newGeneration, res)
-              case Failure(_) =>
-                HostGenReplyAdapted(
-                  eqId,
-                  genCmd.scope,
-                  genCmd.newGeneration,
-                  Left(CoreRejectCodes.retryable("HOST_GEN_SYNC_TIMEOUT"))
-                )
-            }
+            sendGenUpdateToHostWithAck(eqId, hostRef, genCmd)
           }
         }
       }
+
+    private def sendGenUpdateToHostWithAck(
+        eqId: EquipmentId,
+        hostRef: HostRef,
+        genCmd: UpdateAuthoritativeGeneration
+    ): Unit = {
+      implicit val askTimeout: Timeout = Timeout(settings.hostGenAckTimeout)
+      ctx.pipeToSelf(
+        hostRef.ask[Either[RejectCode, GenerationUpdateAck]](replyTo =>
+          EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, replyTo)
+        )
+      ) {
+        case Success(res) => HostGenReplyAdapted(eqId, genCmd.scope, genCmd.newGeneration, res)
+        case Failure(_) =>
+          HostGenReplyAdapted(
+            eqId,
+            genCmd.scope,
+            genCmd.newGeneration,
+            Left(CoreRejectCodes.retryable("HOST_GEN_SYNC_TIMEOUT"))
+          )
+      }
+    }
 
     private def scheduleFanoutRetry(): Unit =
       timers.startTimerWithFixedDelay(
@@ -566,11 +575,17 @@ object EquipmentManager {
         cmd: RegisterActiveHostCommand[In, RawFeedback]
     ): MgrEf = {
       activeHosts = activeHosts.updated(cmd.equipmentId, cmd.hostRef)
-      // Wakeup catch-up: forward cached raw GEN|v1 proofs to the waking host (zero trust dilution!)
-      val proofs = if (liveCachedProofs.nonEmpty) liveCachedProofs else state.cachedGenProofs
+      // Wakeup catch-up: forward cached raw GEN|v1 proofs to the waking host (zero trust dilution!).
+      // If the host is currently pending in an active fanout, use ask so its GenerationUpdateAck closes the barrier.
       val ignoreReply = ctx.system.ignoreRef[Either[RejectCode, GenerationUpdateAck]]
-      proofs.values.toVector.sortBy(_.newGeneration).foreach { genCmd =>
-        cmd.hostRef ! EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, ignoreReply)
+      val activePending =
+        if (livePendingFanoutHosts.contains(cmd.equipmentId)) liveActiveFanout else None
+      liveCachedProofs.values.toVector.sortBy(_.newGeneration).foreach { genCmd =>
+        if (activePending.contains(genCmd)) {
+          sendGenUpdateToHostWithAck(cmd.equipmentId, cmd.hostRef, genCmd)
+        } else {
+          cmd.hostRef ! EquipmentHostCommand.ApplyGenerationUpdate[In, RawFeedback](genCmd, ignoreReply)
+        }
       }
       Effect.reply(cmd.replyTo)(viewOf(state))
     }

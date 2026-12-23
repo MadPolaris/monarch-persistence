@@ -146,6 +146,11 @@ class EquipmentManagerSpec
       val cap = Capacity.create(100L, 10000L, 50L, 2).toOption.get
       EquipmentManagerSettings.create(cap, GroupingPolicy.WithinWorkOrder(minGroupItems = 0L), 1, 1.second, 100.millis, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidGroupingPolicy}:minGroupItems=0"))
+      EquipmentManagerSettings.create(cap, GroupingPolicy.WithinWorkOrder(minGroupItems = 50L), 0, 1.second, 100.millis, 10, 2)
+        .toOption
+        .get
+        .groupingPolicy
+        .minGroupItems shouldBe 50L
       EquipmentManagerSettings.create(cap, GroupingPolicy.WithinWorkOrder(minGroupItems = 51L), 1, 1.second, 100.millis, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidGroupingPolicy}:minGroupItems=51"))
       EquipmentManagerSettings.create(cap, GroupingPolicy.WithinWorkOrder(), -1, 1.second, 100.millis, 10, 2) shouldBe
@@ -213,23 +218,24 @@ class EquipmentManagerSpec
       register(mgr, makeReg(areaId, "pb-bigbatch", items = 31L, bytes = 500L)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaBatchItemLimitExceeded))
 
-      // Admit 2 batches (25 + 20 = 45 <= 50)
-      val v1 = register(mgr, makeReg(areaId, "pb-1", items = 25L, bytes = 900L)).toOption.get
+      // Admit 2 batches hitting exact maxBatchItems (30), maxItems (50), and maxBytes (2000) boundaries!
+      val v1 = register(mgr, makeReg(areaId, "pb-1", items = 30L, bytes = 1200L)).toOption.get
       v1.occupancyMode shouldBe AreaOccupancyMode.QueuedOnly
-      v1.usedItems shouldBe 25L
+      v1.usedItems shouldBe 30L
       v1.waitRatePct shouldBe 100
 
-      // Duplicate & over-capacity rejections
+      // Duplicate & over-capacity rejections (1 over exact remaining capacity)
       register(mgr, makeReg(areaId, "pb-1", items = 10L, bytes = 100L)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.AreaRegistrationAlreadyExists}:pb-1"))
-      register(mgr, makeReg(areaId, "pb-over-items", items = 26L, bytes = 100L)) shouldBe
+      register(mgr, makeReg(areaId, "pb-over-items", items = 21L, bytes = 100L)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaCapacityExceeded))
-      register(mgr, makeReg(areaId, "pb-over-bytes", items = 10L, bytes = 1200L)) shouldBe
+      register(mgr, makeReg(areaId, "pb-over-bytes", items = 10L, bytes = 801L)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaByteCapacityExceeded))
 
       val v2 = register(mgr, makeReg(areaId, "pb-2", items = 20L, bytes = 800L)).toOption.get
       v2.queuedCount shouldBe 2
-      v2.usedItems shouldBe 45L
+      v2.usedItems shouldBe 50L
+      v2.usedBytes shouldBe 2000L
 
       // Unregister missing -> AREA_REGISTRATION_NOT_FOUND
       unregister(mgr, ProcessBatchId("pb-missing")) shouldBe
@@ -271,49 +277,81 @@ class EquipmentManagerSpec
       pull(mgr, eq1, grouped = true) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaQueueEmpty))
 
-      // Register cross-WO batches sharing groupKey "k-shared" plus a different groupKey
-      register(mgr, makeReg(areaId, "pb-a", wo1, lot1, origLot1, items = 20L, bytes = 500L, groupKey = "k-shared")).toOption.get
+      // Register cross-WO batches sharing groupKey "k-shared" (25 + 25 == 50 exact maxBatchItems; 3rd 10L overflows and stays queued!)
+      register(mgr, makeReg(areaId, "pb-a", wo1, lot1, origLot1, items = 25L, bytes = 500L, groupKey = "k-shared")).toOption.get
       register(mgr, makeReg(areaId, "pb-b", wo2, lot2, origLot2, items = 25L, bytes = 600L, groupKey = "k-shared")).toOption.get
+      register(mgr, makeReg(areaId, "pb-overflow", wo1, lot1, origLot1, items = 10L, bytes = 200L, groupKey = "k-shared")).toOption.get
       register(mgr, makeReg(areaId, "pb-c", wo1, lot1, origLot1, items = 10L, bytes = 200L, groupKey = "k-other")).toOption.get
       register(mgr, makeReg(areaId, "pb-d", wo2, lot2, origLot2, items = 10L, bytes = 200L, groupKey = "k-other")).toOption.get
-      register(mgr, makeReg(areaId, "pb-e", wo1, lot1, origLot1, items = 10L, bytes = 200L, groupKey = "k-single")).toOption.get
 
-      // Custom builder attempting to mutate lotId across work orders is rejected fail-closed!
-      val badBuilder: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
+      // Custom builder attempting to mutate ONLY workOrderId, ONLY lotId, ONLY originalLotId, or drop a batch is rejected fail-closed!
+      val badWoOnly: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
+        Right(cohort.zipWithIndex.map { case (e, idx) =>
+          PulledBatchDescriptor(EquipmentAreaBatchId(s"b-$idx"), e.processBatchId, wo1, e.lotId, e.originalLotId, e.itemCount, e.amountMinor)
+        })
+      val badLotOnly: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
+        Right(cohort.zipWithIndex.map { case (e, idx) =>
+          PulledBatchDescriptor(EquipmentAreaBatchId(s"b-$idx"), e.processBatchId, e.workOrderId, lot1, e.originalLotId, e.itemCount, e.amountMinor)
+        })
+      val badOrigLotOnly: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
+        Right(cohort.zipWithIndex.map { case (e, idx) =>
+          PulledBatchDescriptor(EquipmentAreaBatchId(s"b-$idx"), e.processBatchId, e.workOrderId, e.lotId, origLot1, e.itemCount, e.amountMinor)
+        })
+      val droppedBatch: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
+        Right(cohort.take(1).map { e =>
+          PulledBatchDescriptor(EquipmentAreaBatchId("b-0"), e.processBatchId, e.workOrderId, e.lotId, e.originalLotId, e.itemCount, e.amountMinor)
+        })
+      pull(mgr, eq1, grouped = true, custom = Some(badWoOnly)) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+      pull(mgr, eq1, grouped = true, custom = Some(badLotOnly)) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+      pull(mgr, eq1, grouped = true, custom = Some(badOrigLotOnly)) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+      pull(mgr, eq1, grouped = true, custom = Some(droppedBatch)) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
+
+      // Custom builder returning fabricated unknown processBatchId is also rejected fail-closed
+      val fabricatedBuilder: Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]] = cohort =>
         Right(cohort.map { e =>
           PulledBatchDescriptor(
-            EquipmentAreaBatchId("bad"),
-            e.processBatchId,
-            wo1, // mutated wo2 -> wo1!
-            lot1, // mutated lot2 -> lot1!
-            origLot1,
+            EquipmentAreaBatchId("fab"),
+            ProcessBatchId("pb-fabricated"),
+            e.workOrderId,
+            e.lotId,
+            e.originalLotId,
             e.itemCount,
             e.amountMinor
           )
         })
-      pull(mgr, eq1, grouped = true, custom = Some(badBuilder)) shouldBe
+      pull(mgr, eq1, grouped = true, custom = Some(fabricatedBuilder)) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.CrossWorkOrderLotMergeForbidden))
 
-      // Valid cross-WO grouped pull emits AreaGroupingLoaded preserving both wo1/lot1 and wo2/lot2
+      // Valid cross-WO grouped pull emits AreaGroupingLoaded preserving both wo1/lot1 and wo2/lot2 (leaving pb-overflow queued!)
       val g1 = pull(mgr, eq1, grouped = true).toOption.get
       g1.grouped shouldBe true
+      g1.equipmentAreaBatchId shouldBe EquipmentAreaBatchId(s"eab-${areaId.value}-1")
+      g1.batches.map(_.equipmentAreaBatchId) shouldBe
+        Vector(EquipmentAreaBatchId(s"eab-${areaId.value}-1-1"), EquipmentAreaBatchId(s"eab-${areaId.value}-1-2"))
       g1.batches.map(b => (b.processBatchId, b.workOrderId, b.lotId)) shouldBe
         Vector((ProcessBatchId("pb-a"), wo1, lot1), (ProcessBatchId("pb-b"), wo2, lot2))
       snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.InFlightActive
 
-      // Mark g1 as DangerousKeepAlive -> HeldForVerification, then pull grouped & single while held
+      // Mark g1 as DangerousKeepAlive -> HeldForVerification, then pull single-remaining grouped (pb-overflow -> grouped=false) & grouped (pb-c, pb-d)
       prepareFailed(mgr, g1.equipmentAreaBatchId, CoreRejectCodes.dangerousKeepAlive("UNCERTAIN")).toOption.get shouldBe
-        PrepareFailureAction.HoldForVerification(g1.equipmentAreaBatchId, 45L, 1100L)
+        PrepareFailureAction.HoldForVerification(g1.equipmentAreaBatchId, 50L, 1100L)
+      snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.HeldForVerification
+
+      val s1 = pull(mgr, eq2, grouped = true).toOption.get
+      s1.grouped shouldBe false
+      s1.equipmentAreaBatchId shouldBe EquipmentAreaBatchId(s"eab-${areaId.value}-2")
+      s1.batches.map(_.equipmentAreaBatchId) shouldBe Vector(s1.equipmentAreaBatchId)
+      s1.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-overflow"))
       snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.HeldForVerification
 
       val g2 = pull(mgr, eq2, grouped = true).toOption.get
       g2.grouped shouldBe true
+      g2.equipmentAreaBatchId shouldBe EquipmentAreaBatchId(s"eab-${areaId.value}-3")
       g2.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-c"), ProcessBatchId("pb-d"))
-      snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.HeldForVerification
-
-      val s1 = pull(mgr, eq2, grouped = false).toOption.get
-      s1.grouped shouldBe false
-      s1.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-e"))
       snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.HeldForVerification
 
       // Max concurrent (3) reached
@@ -321,14 +359,20 @@ class EquipmentManagerSpec
       pull(mgr, eq1, grouped = false) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaConcurrentBatchesExceeded))
 
-      // Single pull from QueuedOnly -> InFlightActive on a fresh area + Excluded pull guard
+      // Single pull from QueuedOnly -> InFlightActive on a fresh area + WithinWorkOrder grouping + Excluded pull guard
       val area2 = uniqueArea("area-single")
       val mgr2 = testKit.spawn(
-        EquipmentManager[WholeBatchInput[String], String](area2, makeSettings(maxConcurrent = 2), verifier, clock = () => baseTime)
+        EquipmentManager[WholeBatchInput[String], String](area2, makeSettings(maxConcurrent = 2, maxBatchItems = 50L), verifier, clock = () => baseTime)
       )
-      register(mgr2, makeReg(area2, "pb-s1", items = 10L, bytes = 200L)).toOption.get
-      val pulled = pull(mgr2, eq1, grouped = false).toOption.get
+      register(mgr2, makeReg(area2, "pb-w1a", wo1, lot1, origLot1, items = 10L, bytes = 200L)).toOption.get
+      register(mgr2, makeReg(area2, "pb-w2a", wo2, lot2, origLot2, items = 10L, bytes = 200L)).toOption.get
+      register(mgr2, makeReg(area2, "pb-w1b", wo1, lot1, origLot1, items = 15L, bytes = 200L)).toOption.get
+      val withinGrouped = pull(mgr2, eq1, grouped = true).toOption.get
+      withinGrouped.grouped shouldBe true
+      withinGrouped.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-w1a"), ProcessBatchId("pb-w1b"))
+      val pulled = pull(mgr2, eq2, grouped = false).toOption.get
       pulled.grouped shouldBe false
+      pulled.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-w2a"))
       snapshotOf(mgr2).occupancyMode shouldBe AreaOccupancyMode.InFlightActive
 
       val markProbe = testKit.createTestProbe[EquipmentManagerView]()
@@ -506,10 +550,22 @@ class EquipmentManagerSpec
       snapshotOf(mgr).genSyncPhase shouldBe AreaGenSyncPhase.FanoutInProgress
       snapshotOf(mgr).pendingFanoutHosts shouldBe Set(eq1, eq2)
 
-      // Host1 acks (partial); stale ack ignored
+      // Host1 acks (partial); stale ack ignored; idempotent sync on DIFFERENT scope (SystemScope gen 1) returns immediate ack without disturbing AreaScope fanout
       val ackViewProbe = testKit.createTestProbe[EquipmentManagerView]()
       mgr ! RecordHostGenerationAckCommand(eq1, gen2Cmd.scope, 999L, Some(ackViewProbe.ref))
       ackViewProbe.receiveMessage().pendingFanoutHosts shouldBe Set(eq1, eq2)
+
+      val sysGen1Cmd = UpdateAuthoritativeGeneration(
+        RotationScope.SystemScope,
+        1L,
+        signer.sign(CanonicalProofPayload.forGenerationUpdate(signer.issuerId, RotationScope.SystemScope, 1L, baseTime, None)).toOption.get,
+        baseTime,
+        None
+      )
+      val sysSyncProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      mgr ! SyncAreaGenerationCommand(sysGen1Cmd, sysSyncProbe.ref)
+      sysSyncProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(areaId, RotationScope.SystemScope, 1L, AuthoritativeGenerations(areas = Map(areaId -> 2L))))
 
       m1.replyTo ! Right(GenerationUpdateAck(eq1, gen2Cmd.scope, 2L))
       syncProbe.expectNoMessage(80.millis)
@@ -610,10 +666,100 @@ class EquipmentManagerSpec
       mgr ! PreCheckAndForwardCommand(eq1, exactTok, LifecycleCommandKind.Prepare, None, preProbe.ref)
       preProbe.receiveMessage() shouldBe Right(())
 
+      // PreCheckAndForwardCommand with hostCommand: forwards to known active host, rejects unknown host
+      val hostViewProbe = testKit.createTestProbe[EquipmentHostView]()
+      val forwardedCmd  = EquipmentHostCommand.GetHostSnapshot[WholeBatchInput[String], String](hostViewProbe.ref)
+      mgr ! PreCheckAndForwardCommand(eq1, exactTok, LifecycleCommandKind.Prepare, Some(forwardedCmd), preProbe.ref)
+      preProbe.receiveMessage() shouldBe Right(())
+      host1Probe.expectMessage(forwardedCmd)
+
+      mgr ! PreCheckAndForwardCommand(EquipmentId("eq-unknown"), exactTok, LifecycleCommandKind.Prepare, Some(forwardedCmd), preProbe.ref)
+      preProbe.receiveMessage() shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${EquipmentManagerRejectCodes.UnknownEquipmentHost}:eq-unknown"))
+
+      // Unregister active host removes it from routing; unregistering last pending host during fanout completes fanout
+      mgr ! UnregisterActiveHostCommand(eq1, regProbe.ref)
+      regProbe.receiveMessage()
+      mgr ! PreCheckAndForwardCommand(eq1, exactTok, LifecycleCommandKind.Prepare, Some(forwardedCmd), preProbe.ref)
+      preProbe.receiveMessage() shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${EquipmentManagerRejectCodes.UnknownEquipmentHost}:eq-1"))
+
+      val gen3Cmd = cpGen2
+        .initiateRotation(RotationScope.AreaScope(areaId), Set(areaId), signer, nowRef.get())
+        .toOption
+        .get
+        .command
+      mgr ! SyncAreaGenerationCommand(gen3Cmd, syncProbe.ref)
+      host2Probe.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      snapshotOf(mgr).pendingFanoutHosts shouldBe Set(eq2)
+      mgr ! UnregisterActiveHostCommand(eq2, regProbe.ref)
+      regProbe.receiveMessage()
+      syncProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(areaId, gen3Cmd.scope, 3L, AuthoritativeGenerations(areas = Map(areaId -> 3L))))
+      snapshotOf(mgr).genSyncPhase shouldBe AreaGenSyncPhase.Idle
+
+      // Fanout retry tick + ask timeout recovery: first request times out (ignored), retry tick re-drives and completes
+      val retryArea = uniqueArea("area-fanout-retry")
+      val fastRetrySettings = EquipmentManagerSettings
+        .create(
+          capacity = Capacity.create(100L, 10000L, 60L, 2).toOption.get,
+          groupingPolicy = GroupingPolicy.WithinWorkOrder(),
+          maxInAreaRedispatches = 1,
+          hostGenAckTimeout = 40.millis,
+          hostGenRetryInterval = 60.millis,
+          snapshotEvery = 10,
+          keepNSnapshots = 2
+        )
+        .toOption
+        .get
+      val retryMgr = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](retryArea, fastRetrySettings, verifier, clock = () => baseTime)
+      )
+      val flakyHost = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      retryMgr ! RegisterActiveHostCommand(eq1, flakyHost.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val genRetryCmd = ControlPlaneLedger()
+        .initiateRotation(RotationScope.AreaScope(retryArea), Set(retryArea), signer, baseTime)
+        .toOption
+        .get
+        .command
+      val retrySyncProbe = testKit.createTestProbe[Either[RejectCode, AreaGenerationUpdateAck]]()
+      retryMgr ! SyncAreaGenerationCommand(genRetryCmd, retrySyncProbe.ref)
+      // Drop first attempt so ask times out and triggers HostGenReplyAdapted(Left(...))
+      flakyHost.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      // Retry tick re-dispatches -> host now responds with Right(ack)
+      val retryAttempt = flakyHost.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]](2.seconds)
+      retryAttempt.replyTo ! Right(GenerationUpdateAck(eq1, genRetryCmd.scope, 2L))
+      retrySyncProbe.receiveMessage() shouldBe
+        Right(AreaGenerationUpdateAck(retryArea, genRetryCmd.scope, 2L, AuthoritativeGenerations(areas = Map(retryArea -> 2L))))
+
+      // Defensive EquipmentManagerState replay guards (unknown inFlight & non-advancing generation)
+      val emptySt = EquipmentManagerState.empty(areaId)
+      emptySt.applyEvent(
+        EquipmentManagerEvent.AreaPrepareFailedAccounted(
+          EquipmentAreaBatchId("missing"),
+          CoreRejectCodes.harmless("ERR"),
+          PrepareFailureAction.ReleaseAndReturnSameStep(1L, 1L, Vector.empty),
+          10L
+        )
+      ) shouldBe emptySt
+      emptySt.applyEvent(
+        EquipmentManagerEvent.AreaCapacityReleased(EquipmentAreaBatchId("missing"), 1L, 1L, reconciledUnstarted = false, 10L)
+      ) shouldBe emptySt
+      val syncedOnce = emptySt.applyEvent(EquipmentManagerEvent.AreaGenerationSynced(gen3Cmd, Vector.empty, 10L))
+      syncedOnce.activeFanoutGeneration shouldBe None
+      val syncedWithHost = emptySt.applyEvent(EquipmentManagerEvent.AreaGenerationSynced(gen3Cmd, Vector(eq1), 10L))
+      syncedWithHost.activeFanoutGeneration shouldBe Some(3L)
+      val syncedSameGen = emptySt.applyEvent(EquipmentManagerEvent.AreaGenerationSynced(gen1Cmd, Vector.empty, 10L))
+      syncedSameGen.authoritative shouldBe AuthoritativeGenerations()
+      val syncedLower = syncedOnce.applyEvent(EquipmentManagerEvent.AreaGenerationSynced(gen2Cmd, Vector.empty, 11L))
+      syncedLower.authoritative.areaGen(areaId) shouldBe 3L
+
       // Excluded area blocks advance commands in pre-check
+      val exactTok3 = cpGen3.issueToken(LotTokenScope(wo1, lot1, Some(areaId)), nowRef.get().plusSeconds(60), signer, nowRef.get()).toOption.get.token
       mgr ! MarkExcludedAwaitingSyncCommand(regProbe.ref)
       regProbe.receiveMessage()
-      mgr ! PreCheckAndForwardCommand(eq1, exactTok, LifecycleCommandKind.Prepare, None, preProbe.ref)
+      mgr ! PreCheckAndForwardCommand(eq1, exactTok3, LifecycleCommandKind.Prepare, None, preProbe.ref)
       preProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.AreaExcludedAwaitingSync))
     }
 
@@ -664,6 +810,76 @@ class EquipmentManagerSpec
       mgr3 ! RegisterActiveHostCommand(eq1, wakingHost.ref, regProbe.ref)
       regProbe.receiveMessage()
       wakingHost.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]].cmd shouldBe gen2
+
+      // Crash mid-fanout -> restart with initialActiveHosts containing pending eq1:
+      // onRecoveryCompleted MUST re-drive ApplyGenerationUpdate via ask and close fanout upon Ack!
+      val areaRedrive = uniqueArea("area-rec-redrive")
+      val slowRetrySettings = EquipmentManagerSettings
+        .create(
+          capacity = Capacity.create(100L, 10000L, 60L, 2).toOption.get,
+          groupingPolicy = GroupingPolicy.WithinWorkOrder(),
+          maxInAreaRedispatches = 1,
+          hostGenAckTimeout = 2.seconds,
+          hostGenRetryInterval = 30.seconds,
+          snapshotEvery = 10,
+          keepNSnapshots = 2
+        )
+        .toOption
+        .get
+      val mgrR1 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](areaRedrive, slowRetrySettings, verifier, clock = () => baseTime)
+      )
+      val h1Before = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      val h2Before = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrR1 ! RegisterActiveHostCommand(eq1, h1Before.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      mgrR1 ! RegisterActiveHostCommand(eq2, h2Before.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val genRedrive = ControlPlaneLedger()
+        .initiateRotation(RotationScope.AreaScope(areaRedrive), Set(areaRedrive), signer, baseTime)
+        .toOption
+        .get
+        .command
+      mgrR1 ! SyncAreaGenerationCommand(genRedrive, syncProbe.ref)
+      h1Before.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      h2Before.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      testKit.stop(mgrR1)
+
+      val h1After = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      val h2After = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      val mgrR2 = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](
+          areaId = areaRedrive,
+          settings = slowRetrySettings,
+          proofVerifier = verifier,
+          clock = () => baseTime,
+          initialActiveHosts = Map(eq1 -> h1After.ref, eq2 -> h2After.ref)
+        )
+      )
+      val redrivenH1 = h1After.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      val redrivenH2 = h2After.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      redrivenH1.cmd shouldBe genRedrive
+      redrivenH2.cmd shouldBe genRedrive
+      snapshotOf(mgrR2).genSyncPhase shouldBe AreaGenSyncPhase.FanoutInProgress
+      snapshotOf(mgrR2).pendingFanoutHosts shouldBe Set(eq1, eq2)
+
+      // Host1 acks recovered fanout; Host2 re-registers with a fresh ref (without waiting for 30s retry tick)
+      // and handleRegisterActiveHost MUST send via ask so its Ack closes the fanout barrier!
+      redrivenH1.replyTo ! Right(GenerationUpdateAck(eq1, genRedrive.scope, 2L))
+      eventually {
+        snapshotOf(mgrR2).pendingFanoutHosts shouldBe Set(eq2)
+      }
+      val h2Reborn = testKit.createTestProbe[EquipmentHostCommand[WholeBatchInput[String], String]]()
+      mgrR2 ! RegisterActiveHostCommand(eq2, h2Reborn.ref, regProbe.ref)
+      regProbe.receiveMessage()
+      val rebornMsg = h2Reborn.expectMessageType[EquipmentHostCommand.ApplyGenerationUpdate[WholeBatchInput[String], String]]
+      rebornMsg.cmd shouldBe genRedrive
+      rebornMsg.replyTo ! Right(GenerationUpdateAck(eq2, genRedrive.scope, 2L))
+      eventually {
+        val v = snapshotOf(mgrR2)
+        v.genSyncPhase shouldBe AreaGenSyncPhase.Idle
+        v.pendingFanoutHosts shouldBe Set.empty
+      }
     }
 
     "wire real EquipmentHost VerificationResolved(ConfirmedNotStarted) end-to-end into EquipmentManager AreaCapacityReleased (P0 #25/#51)" in {
@@ -749,6 +965,17 @@ class EquipmentManagerSpec
         v.occupancyMode shouldBe AreaOccupancyMode.Empty
         v.usedItems shouldBe 0L
         v.heldVerificationCount shouldBe 0
+      }
+
+      // Also verify hostCapacityReleaseCallback releases a normal (non-held) batch with reconcileUnstarted = false
+      register(mgr, makeReg(areaId, "pb-e2e-normal", items = 15L, bytes = 300L)).toOption.get
+      val normalPulled = pull(mgr, eq1).toOption.get
+      snapshotOf(mgr).occupancyMode shouldBe AreaOccupancyMode.InFlightActive
+      EquipmentManager.hostCapacityReleaseCallback(mgr, system.ignoreRef)(eq1, normalPulled.equipmentAreaBatchId, 2L)
+      eventually {
+        val v = snapshotOf(mgr)
+        v.occupancyMode shouldBe AreaOccupancyMode.Empty
+        v.usedItems shouldBe 0L
       }
     }
   }

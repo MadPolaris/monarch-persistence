@@ -220,16 +220,28 @@ object ControlPlaneSerialization {
 
   def validate(system: ActorSystem[_]): Either[RejectCode, Unit] = {
     val serialization = SerializationExtension(system)
-    val eventSer      = serialization.serializerFor(classOf[ControlPlaneEvent])
-    val stateSer      = serialization.serializerFor(classOf[ControlPlaneState])
-    if (eventSer.identifier != ControlPlaneSerializer.Identifier || stateSer.identifier != ControlPlaneSerializer.Identifier) {
+    val requiredTypes: Vector[(String, Class[_])] = Vector(
+      "ControlPlaneEvent" -> classOf[ControlPlaneEvent],
+      "ControlPlaneState" -> classOf[ControlPlaneState]
+    )
+    val invalid = requiredTypes.flatMap { case (label, clazz) =>
+      try {
+        val ser = serialization.serializerFor(clazz)
+        if (ser.identifier == ControlPlaneSerializer.Identifier) None
+        else Some(s"$label:${ser.getClass.getName}")
+      } catch {
+        case _: java.io.NotSerializableException =>
+          Some(s"$label:unbound")
+      }
+    }
+    if (invalid.isEmpty) {
+      Right(())
+    } else {
       Left(
         CoreRejectCodes.harmless(
-          s"${ControlPlaneRejectCodes.SerializationBindingMissing}:event=${eventSer.identifier}:state=${stateSer.identifier}"
+          s"${ControlPlaneRejectCodes.SerializationBindingMissing}:${invalid.mkString(",")}"
         )
       )
-    } else {
-      Right(())
     }
   }
 }

@@ -59,6 +59,7 @@ class InMemorySliceStoreSpec extends AnyWordSpec with Matchers {
       store.activePinsFor(s1) shouldBe Set.empty
       store.tryGarbageCollect(s1) shouldBe Right(())
       store.retainedSliceCount shouldBe 0
+      store.activePinsFor(s1) shouldBe Set.empty
       store.tryGarbageCollect(s1) shouldBe Right(())
       store.confirmNextHopTerminal(s1, hopB) shouldBe Right(())
       store.resolve(refA) shouldBe
