@@ -93,6 +93,12 @@ private[equipment] object EquipmentHostProtoConverters {
   )
   private val CodeToCompletionKind: Map[Int, HostCompletionKind] = CompletionKindToCode.map(_.swap)
 
+  private val ResolutionToCode: Map[VerificationResolution, Int] = Map(
+    VerificationResolution.ConfirmedNotStarted            -> 1,
+    VerificationResolution.ConfirmedStoppedAwaitingUnload -> 2
+  )
+  private val CodeToResolution: Map[Int, VerificationResolution] = ResolutionToCode.map(_.swap)
+
   private def requireSchema(version: Int): Unit =
     if (version != CurrentSchemaVersion) {
       throw new IllegalArgumentException(s"unsupported equipment host schema_version: $version")
@@ -108,7 +114,8 @@ private[equipment] object EquipmentHostProtoConverters {
     val arm = event match {
       case e: HostFencingEvent                => encodeFencingEvent(e)
       case e: HostPrepareStartEvent           => encodePrepareStartEvent(e)
-      case e: HostControlEvent                => encodeControlEvent(e)
+      case e: HostPauseResumeEvent            => encodePauseResumeEvent(e)
+      case e: HostStopAndFaultEvent           => encodeStopAndFaultEvent(e)
       case e: HostCompletionAndOccupancyEvent => encodeCompletionAndOccupancyEvent(e)
     }
     EquipmentHostEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
@@ -117,7 +124,8 @@ private[equipment] object EquipmentHostProtoConverters {
   def eventFromProto(po: EquipmentHostEventPO): EquipmentHostEvent = {
     requireSchema(po.schemaVersion)
     decodePrepareStartEvent(po.event)
-      .orElse(decodeControlEvent(po.event))
+      .orElse(decodePauseResumeEvent(po.event))
+      .orElse(decodeStopAndFaultEvent(po.event))
       .orElse(decodeCompletionAndFencingEvent(po.event))
       .getOrElse(throw new IllegalArgumentException("equipment host event with empty oneof"))
   }
@@ -236,7 +244,7 @@ private[equipment] object EquipmentHostProtoConverters {
       )
   }
 
-  private def encodeControlEvent(event: HostControlEvent): Event = event match {
+  private def encodePauseResumeEvent(event: HostPauseResumeEvent): Event = event match {
     case e: PauseRequested =>
       Event.PauseRequested(HostPauseRequestedPO(e.equipmentAreaBatchId.value, e.taskRunEpoch, e.transitionEpoch, e.atMillis))
     case e: Paused =>
@@ -253,12 +261,43 @@ private[equipment] object EquipmentHostProtoConverters {
       Event.ResumeFailed(
         HostResumeFailedPO(e.equipmentAreaBatchId.value, e.taskRunEpoch, e.transitionEpoch, Some(rejectToProto(e.code)), e.enterVerification, e.atMillis)
       )
+  }
+
+  private def encodeStopAndFaultEvent(event: HostStopAndFaultEvent): Event = event match {
     case e: GracefulStopRequested =>
       Event.GracefulStopRequested(
         HostGracefulStopRequestedPO(e.equipmentAreaBatchId.value, e.taskRunEpoch, e.transitionEpoch, e.atMillis)
       )
+    case e: GracefulStopFailed =>
+      Event.GracefulStopFailed(
+        HostGracefulStopFailedPO(
+          e.equipmentAreaBatchId.value,
+          e.taskRunEpoch,
+          e.transitionEpoch,
+          Some(rejectToProto(e.code)),
+          e.enterVerification,
+          e.atMillis
+        )
+      )
     case e: AbortRequested =>
       Event.AbortRequested(HostAbortRequestedPO(e.equipmentAreaBatchId.value, e.taskRunEpoch, e.transitionEpoch, e.atMillis))
+    case e: AbortFailed =>
+      Event.AbortFailed(
+        HostAbortFailedPO(e.equipmentAreaBatchId.value, e.taskRunEpoch, e.transitionEpoch, Some(rejectToProto(e.code)), e.atMillis)
+      )
+    case e: TransitionTimedOutRecorded =>
+      Event.TransitionTimedOut(
+        HostTransitionTimedOutPO(
+          e.equipmentId.value,
+          e.areaId.value,
+          e.equipmentAreaBatchId.value,
+          e.taskRunEpoch,
+          e.transitionEpoch,
+          StateToCode(e.timedOutState),
+          e.detailCode,
+          e.atMillis
+        )
+      )
   }
 
   private def encodeCompletionAndOccupancyEvent(event: HostCompletionAndOccupancyEvent): Event = event match {
@@ -304,6 +343,21 @@ private[equipment] object EquipmentHostProtoConverters {
           e.detailCode,
           e.keptAlive,
           e.atMillis
+        )
+      )
+    case e: VerificationResolved =>
+      Event.VerificationResolved(
+        HostVerificationResolvedPO(
+          e.equipmentId.value,
+          e.areaId.value,
+          e.equipmentAreaBatchId.value,
+          e.taskRunEpoch,
+          e.transitionEpoch,
+          ResolutionToCode(e.resolution),
+          e.operatorId,
+          e.reason,
+          e.atMillis,
+          e.outboxEntry.map(outboxToProto)
         )
       )
   }
@@ -365,7 +419,7 @@ private[equipment] object EquipmentHostProtoConverters {
     case _ => None
   }
 
-  private def decodeControlEvent(ev: Event): Option[EquipmentHostEvent] = ev match {
+  private def decodePauseResumeEvent(ev: Event): Option[EquipmentHostEvent] = ev match {
     case Event.PauseRequested(p) =>
       Some(PauseRequested(EquipmentAreaBatchId(p.equipmentAreaBatchId), p.taskRunEpoch, p.transitionEpoch, p.atMillis))
     case Event.Paused(p) =>
@@ -396,10 +450,48 @@ private[equipment] object EquipmentHostProtoConverters {
           p.atMillis
         )
       )
+    case _ => None
+  }
+
+  private def decodeStopAndFaultEvent(ev: Event): Option[EquipmentHostEvent] = ev match {
     case Event.GracefulStopRequested(p) =>
       Some(GracefulStopRequested(EquipmentAreaBatchId(p.equipmentAreaBatchId), p.taskRunEpoch, p.transitionEpoch, p.atMillis))
+    case Event.GracefulStopFailed(p) =>
+      Some(
+        GracefulStopFailed(
+          EquipmentAreaBatchId(p.equipmentAreaBatchId),
+          p.taskRunEpoch,
+          p.transitionEpoch,
+          rejectFromProto(requirePresent(p.code, "code")),
+          p.enterVerification,
+          p.atMillis
+        )
+      )
     case Event.AbortRequested(p) =>
       Some(AbortRequested(EquipmentAreaBatchId(p.equipmentAreaBatchId), p.taskRunEpoch, p.transitionEpoch, p.atMillis))
+    case Event.AbortFailed(p) =>
+      Some(
+        AbortFailed(
+          EquipmentAreaBatchId(p.equipmentAreaBatchId),
+          p.taskRunEpoch,
+          p.transitionEpoch,
+          rejectFromProto(requirePresent(p.code, "code")),
+          p.atMillis
+        )
+      )
+    case Event.TransitionTimedOut(p) =>
+      Some(
+        TransitionTimedOutRecorded(
+          EquipmentId(p.equipmentId),
+          AreaId(p.areaId),
+          EquipmentAreaBatchId(p.equipmentAreaBatchId),
+          p.taskRunEpoch,
+          p.transitionEpoch,
+          lookup(CodeToState, p.timedOutState, "timed_out_state"),
+          p.detailCode,
+          p.atMillis
+        )
+      )
     case _ => None
   }
 
@@ -469,6 +561,21 @@ private[equipment] object EquipmentHostProtoConverters {
           p.atMillis
         )
       )
+    case Event.VerificationResolved(p) =>
+      Some(
+        VerificationResolved(
+          EquipmentId(p.equipmentId),
+          AreaId(p.areaId),
+          EquipmentAreaBatchId(p.equipmentAreaBatchId),
+          p.taskRunEpoch,
+          p.transitionEpoch,
+          lookup(CodeToResolution, p.resolution, "verification_resolution"),
+          p.operatorId,
+          p.reason,
+          p.atMillis,
+          p.outboxEntry.map(outboxFromProto)
+        )
+      )
     case _ => None
   }
 
@@ -528,7 +635,9 @@ private[equipment] object EquipmentHostProtoConverters {
       frozenPayload = Some(payloadToProto(t.frozenPayload)),
       externalTicketRef = t.externalTicketRef.map(_.value),
       heartbeatLost = t.heartbeatLost,
-      heartbeatLostReason = t.heartbeatLostReason
+      heartbeatLostReason = t.heartbeatLostReason,
+      verificationRequired = t.verificationRequired,
+      verificationReason = t.verificationReason
     )
 
   private def activeTaskFromProto(p: HostActiveTaskPO): HostActiveTaskContext =
@@ -542,7 +651,9 @@ private[equipment] object EquipmentHostProtoConverters {
       frozenPayload = payloadFromProto(requirePresent(p.frozenPayload, "frozen_payload")),
       externalTicketRef = p.externalTicketRef.map(ExternalTicketRef.apply),
       heartbeatLost = p.heartbeatLost,
-      heartbeatLostReason = p.heartbeatLostReason
+      heartbeatLostReason = p.heartbeatLostReason,
+      verificationRequired = p.verificationRequired,
+      verificationReason = p.verificationReason
     )
 
   private def outboxToProto(e: HostFeedbackEnvelope): HostOutboxEntryPO =

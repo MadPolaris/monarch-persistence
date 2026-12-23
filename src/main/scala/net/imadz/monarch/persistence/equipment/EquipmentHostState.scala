@@ -13,15 +13,18 @@ final case class HostActiveTaskContext(
     frozenPayload: EncodedPayload,
     externalTicketRef: Option[ExternalTicketRef] = None,
     heartbeatLost: Boolean = false,
-    heartbeatLostReason: Option[String] = None
+    heartbeatLostReason: Option[String] = None,
+    verificationRequired: Boolean = false,
+    verificationReason: Option[String] = None
 )
 
-/** Sealed journal event hierarchy for `EquipmentHost` partitioned into 4 sub-hierarchies for bounded CCN. */
+/** Sealed journal event hierarchy for `EquipmentHost` partitioned into 5 sub-hierarchies for bounded CCN. */
 sealed trait EquipmentHostEvent
 
 sealed trait HostFencingEvent                extends EquipmentHostEvent
 sealed trait HostPrepareStartEvent           extends EquipmentHostEvent
-sealed trait HostControlEvent                extends EquipmentHostEvent
+sealed trait HostPauseResumeEvent            extends EquipmentHostEvent
+sealed trait HostStopAndFaultEvent           extends EquipmentHostEvent
 sealed trait HostCompletionAndOccupancyEvent extends EquipmentHostEvent
 
 object EquipmentHostEvent {
@@ -92,14 +95,14 @@ object EquipmentHostEvent {
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class Paused(
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class PauseFailed(
       equipmentAreaBatchId: EquipmentAreaBatchId,
@@ -108,21 +111,21 @@ object EquipmentHostEvent {
       code: RejectCode,
       enterVerification: Boolean,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class ResumeRequested(
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class Resumed(
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class ResumeFailed(
       equipmentAreaBatchId: EquipmentAreaBatchId,
@@ -131,21 +134,49 @@ object EquipmentHostEvent {
       code: RejectCode,
       enterVerification: Boolean,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostPauseResumeEvent
 
   final case class GracefulStopRequested(
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostStopAndFaultEvent
+
+  final case class GracefulStopFailed(
+      equipmentAreaBatchId: EquipmentAreaBatchId,
+      taskRunEpoch: Long,
+      transitionEpoch: Long,
+      code: RejectCode,
+      enterVerification: Boolean,
+      atMillis: Long
+  ) extends HostStopAndFaultEvent
 
   final case class AbortRequested(
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       transitionEpoch: Long,
       atMillis: Long
-  ) extends HostControlEvent
+  ) extends HostStopAndFaultEvent
+
+  final case class AbortFailed(
+      equipmentAreaBatchId: EquipmentAreaBatchId,
+      taskRunEpoch: Long,
+      transitionEpoch: Long,
+      code: RejectCode,
+      atMillis: Long
+  ) extends HostStopAndFaultEvent
+
+  final case class TransitionTimedOutRecorded(
+      equipmentId: EquipmentId,
+      areaId: AreaId,
+      equipmentAreaBatchId: EquipmentAreaBatchId,
+      taskRunEpoch: Long,
+      transitionEpoch: Long,
+      timedOutState: EquipmentState,
+      detailCode: String,
+      atMillis: Long
+  ) extends HostStopAndFaultEvent
 
   final case class ProcessingCompletedRecorded(
       equipmentId: EquipmentId,
@@ -196,6 +227,19 @@ object EquipmentHostEvent {
       detailCode: String,
       keptAlive: Boolean,
       atMillis: Long
+  ) extends HostCompletionAndOccupancyEvent
+
+  final case class VerificationResolved(
+      equipmentId: EquipmentId,
+      areaId: AreaId,
+      equipmentAreaBatchId: EquipmentAreaBatchId,
+      taskRunEpoch: Long,
+      transitionEpoch: Long,
+      resolution: VerificationResolution,
+      operatorId: String,
+      reason: String,
+      atMillis: Long,
+      outboxEntry: Option[HostFeedbackEnvelope] = None
   ) extends HostCompletionAndOccupancyEvent
 }
 
@@ -254,6 +298,8 @@ final case class EquipmentHostState(
       provenanceAnchor = provenanceAnchor,
       heartbeatLost = activeTask.exists(_.heartbeatLost),
       heartbeatLostReason = activeTask.flatMap(_.heartbeatLostReason),
+      verificationRequired = activeTask.exists(_.verificationRequired),
+      verificationReason = activeTask.flatMap(_.verificationReason),
       pendingOutboxIds = orderedOutboxEntries.map(_.feedbackId),
       keepAliveAlert = keepAliveAlert
     )
@@ -261,7 +307,8 @@ final case class EquipmentHostState(
   def applyEvent(event: EquipmentHostEvent): EquipmentHostState = event match {
     case e: HostFencingEvent                => applyFencingEvent(e)
     case e: HostPrepareStartEvent           => applyPrepareStartEvent(e)
-    case e: HostControlEvent                => applyControlEvent(e)
+    case e: HostPauseResumeEvent            => applyPauseResumeEvent(e)
+    case e: HostStopAndFaultEvent           => applyStopAndFaultEvent(e)
     case e: HostCompletionAndOccupancyEvent => applyCompletionAndOccupancyEvent(e)
   }
 
@@ -287,27 +334,50 @@ final case class EquipmentHostState(
       copy(
         executionState = EquipmentState.Idle,
         transitionEpoch = ev.transitionEpoch,
-        pendingOutbox = pendingOutbox.updated(ev.outboxEntry.feedbackId, ev.outboxEntry)
+        activeTask = activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(ev.code.businessCode))),
+        pendingOutbox = pendingOutbox.updated(ev.outboxEntry.feedbackId, ev.outboxEntry),
+        keepAliveAlert = keepAliveAlert || ev.code.disposition == RejectDisposition.DangerousKeepAlive
       )
   }
 
-  private def applyControlEvent(event: HostControlEvent): EquipmentHostState = event match {
-    case ev: PauseRequested        =>
+  private def applyPauseResumeEvent(event: HostPauseResumeEvent): EquipmentHostState = event match {
+    case ev: PauseRequested  =>
       copy(executionState = EquipmentState.Pausing, transitionEpoch = ev.transitionEpoch)
-    case ev: Paused                =>
+    case ev: Paused          =>
       copy(executionState = EquipmentState.Paused, transitionEpoch = ev.transitionEpoch)
-    case ev: PauseFailed           =>
+    case ev: PauseFailed     =>
       applyPauseOrResumeFailed(EquipmentState.Running, ev.transitionEpoch, ev.code, ev.enterVerification)
-    case ev: ResumeRequested       =>
+    case ev: ResumeRequested =>
       copy(executionState = EquipmentState.Resuming, transitionEpoch = ev.transitionEpoch)
-    case ev: Resumed               =>
+    case ev: Resumed         =>
       copy(executionState = EquipmentState.Running, transitionEpoch = ev.transitionEpoch)
-    case ev: ResumeFailed          =>
+    case ev: ResumeFailed    =>
       applyPauseOrResumeFailed(EquipmentState.Paused, ev.transitionEpoch, ev.code, ev.enterVerification)
-    case ev: GracefulStopRequested =>
+  }
+
+  private def applyStopAndFaultEvent(event: HostStopAndFaultEvent): EquipmentHostState = event match {
+    case ev: GracefulStopRequested      =>
       copy(executionState = EquipmentState.Stopping, transitionEpoch = ev.transitionEpoch)
-    case ev: AbortRequested        =>
+    case ev: GracefulStopFailed         =>
+      copy(
+        transitionEpoch = ev.transitionEpoch,
+        activeTask = activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(ev.code.businessCode))),
+        keepAliveAlert = keepAliveAlert || ev.enterVerification
+      )
+    case ev: AbortRequested             =>
       copy(executionState = EquipmentState.Aborting, transitionEpoch = ev.transitionEpoch)
+    case ev: AbortFailed                =>
+      copy(
+        transitionEpoch = ev.transitionEpoch,
+        activeTask = activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(ev.code.businessCode))),
+        keepAliveAlert = keepAliveAlert || ev.code.disposition == RejectDisposition.DangerousKeepAlive
+      )
+    case ev: TransitionTimedOutRecorded =>
+      copy(
+        transitionEpoch = ev.transitionEpoch,
+        activeTask = activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(ev.detailCode))),
+        keepAliveAlert = true
+      )
   }
 
   private def applyCompletionAndOccupancyEvent(event: HostCompletionAndOccupancyEvent): EquipmentHostState =
@@ -321,6 +391,7 @@ final case class EquipmentHostState(
         copy(pendingOutbox = pendingOutbox.removed(ev.feedbackId))
       case ev: PassivationRecorded               =>
         copy(keepAliveAlert = keepAliveAlert || ev.keptAlive)
+      case ev: VerificationResolved              => applyVerificationResolved(ev)
     }
 
   private def applyPrepareRequested(ev: PrepareRequested): EquipmentHostState = {
@@ -360,6 +431,7 @@ final case class EquipmentHostState(
       copy(
         executionState = EquipmentState.Idle,
         transitionEpoch = ev.transitionEpoch,
+        activeTask = activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(ev.code.businessCode))),
         keepAliveAlert = true
       )
     } else {
@@ -384,7 +456,7 @@ final case class EquipmentHostState(
   ): EquipmentHostState = {
     val nextTask =
       if (enterVerification) {
-        activeTask.map(_.copy(heartbeatLost = true, heartbeatLostReason = Some(code.businessCode)))
+        activeTask.map(_.copy(verificationRequired = true, verificationReason = Some(code.businessCode)))
       } else {
         activeTask
       }
@@ -395,6 +467,40 @@ final case class EquipmentHostState(
       keepAliveAlert = keepAliveAlert || enterVerification
     )
   }
+
+  private def applyVerificationResolved(ev: VerificationResolved): EquipmentHostState =
+    ev.resolution match {
+      case VerificationResolution.ConfirmedNotStarted =>
+        val releasedOccupancy = occupancy.copy(
+          phase = OccupancyPhase.Available,
+          activeAreaBatchId = None,
+          epochValid = false
+        )
+        copy(
+          executionState = EquipmentState.Idle,
+          occupancy = releasedOccupancy,
+          transitionEpoch = ev.transitionEpoch,
+          activeTask = None,
+          keepAliveAlert = false
+        )
+      case VerificationResolution.ConfirmedStoppedAwaitingUnload =>
+        val stoppedOccupancy = occupancy.copy(phase = OccupancyPhase.StoppedAwaitingUnload)
+        val clearedTask = activeTask.map(
+          _.copy(
+            verificationRequired = false,
+            verificationReason = None
+          )
+        )
+        val nextOutbox = ev.outboxEntry.fold(pendingOutbox)(e => pendingOutbox.updated(e.feedbackId, e))
+        copy(
+          executionState = EquipmentState.Idle,
+          occupancy = stoppedOccupancy,
+          transitionEpoch = ev.transitionEpoch,
+          activeTask = clearedTask,
+          pendingOutbox = nextOutbox,
+          keepAliveAlert = false
+        )
+    }
 
   private def applyProcessingCompleted(ev: ProcessingCompletedRecorded): EquipmentHostState = {
     val nextOccupancy = occupancy.copy(phase = OccupancyPhase.StoppedAwaitingUnload)

@@ -241,6 +241,8 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       initialView.transitionEpoch shouldBe 0L
       initialView.heartbeatLost shouldBe false
       initialView.heartbeatLostReason shouldBe None
+      initialView.verificationRequired shouldBe false
+      initialView.verificationReason shouldBe None
 
       // Idle -> Preparing -> Ready
       host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-1"), node1, EquipmentAreaBatchId("eab-1"), "in-1", tok1, reply.ref)
@@ -254,6 +256,8 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       afterPrepare.transitionEpoch shouldBe 1L
       afterPrepare.heartbeatLost shouldBe false
       afterPrepare.heartbeatLostReason shouldBe None
+      afterPrepare.verificationRequired shouldBe false
+      afterPrepare.verificationReason shouldBe None
       afterPrepare.activeStartGen shouldBe Some(TokenGenerations(1L, 1L, 1L, 1L))
       afterPrepare.provenanceAnchor shouldBe Some(
         EquipmentProvenanceAnchor(eqId, areaId, EquipmentAreaBatchId("eab-1"), baseTime.toEpochMilli, None)
@@ -563,8 +567,13 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val sfView = querySnapshot(hostSf)
       sfView.executionState shouldBe EquipmentState.Idle
       sfView.occupancyPhase shouldBe OccupancyPhase.Occupied
+      sfView.verificationRequired shouldBe true
+      sfView.verificationReason shouldBe Some("IGNITION_ERR")
+      sfView.keepAliveAlert shouldBe true
+      sfView.heartbeatLost shouldBe false
       sfView.pendingOutboxIds shouldBe Vector(FeedbackId("fb-eq-start-fail-eab-sf-e1-uncertain"))
       recSf.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.UncertainFault)
+      recSf.keepAliveAlerts.asScala.toVector shouldBe Vector((eqSf, CoreRejectCodes.dangerousKeepAlive("IGNITION_ERR")))
 
       // RequestPassivate while Idle + Occupied rejected with HOST_OCCUPANCY_NOT_AVAILABLE:Occupied
       hostSf ! RequestPassivate(reply.ref)
@@ -603,7 +612,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.retryable("PAUSE_BUSY"), EquipmentState.Running)
       querySnapshot(hostPr).keepAliveAlert shouldBe false
 
-      // Pause succeeds, then ResumeFailed (DangerousKeepAlive) stays Paused and raises alert
+      // Pause succeeds, then ResumeFailed (DangerousKeepAlive) stays Paused, raises verificationRequired & alert WITHOUT polluting heartbeatLost
       behPr.pauseHandler.set(() => Future.successful(Right(())))
       hostPr ! PauseCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Paused)
@@ -612,9 +621,22 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("INTERLOCK_OPEN"), EquipmentState.Paused)
       val prAfterResumeFail = querySnapshot(hostPr)
       prAfterResumeFail.keepAliveAlert shouldBe true
-      prAfterResumeFail.heartbeatLost shouldBe true
-      prAfterResumeFail.heartbeatLostReason shouldBe Some("INTERLOCK_OPEN")
+      prAfterResumeFail.heartbeatLost shouldBe false
+      prAfterResumeFail.heartbeatLostReason shouldBe None
+      prAfterResumeFail.verificationRequired shouldBe true
+      prAfterResumeFail.verificationReason shouldBe Some("INTERLOCK_OPEN")
       recPr.keepAliveAlerts.asScala.toVector shouldBe Vector((eqPr, CoreRejectCodes.dangerousKeepAlive("INTERLOCK_OPEN")))
+
+      // Steady Paused host with verificationRequired == true can also be resolved via ConfirmedStoppedAwaitingUnload
+      hostPr ! ResolveVerificationCommand(
+        VerificationResolution.ConfirmedStoppedAwaitingUnload,
+        mintOpsToken(cp, Set(LifecycleCommandKind.Abort)),
+        "op-pr",
+        "paused-interlock-cleared",
+        reply.ref
+      )
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      querySnapshot(hostPr).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
 
       // 3. P4 RecoveryDecodeFailed (codecTypeId mismatch on restart raises alert fail-closed)
       val eqBadRec   = EquipmentId("eq-bad-recovery")
@@ -1054,14 +1076,28 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
         RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:eq-wrong")
       )
 
-      // Resume -> TerminalReport("ok") -> MaterialDeparted(true) -> PostConditioningCompleted x2 (idempotent AlreadyApplied)
+      // Resume -> TerminalReport("ok") -> MaterialDeparted timestamp < enteredAt rejected fail-closed -> MaterialDeparted(true) -> PostConditioningCompleted x2
       host ! ResumeCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
       host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 1L, TerminalReport("ok"), repProbe.ref)
       repProbe.receiveMessage() shouldBe Right(())
 
+      val badDepartAt = baseTime.minusSeconds(1).toEpochMilli
       host ! ReportMaterialDeparted(
-        MaterialDeparted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = true, baseTime.plusSeconds(10).toEpochMilli),
+        MaterialDeparted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = false, badDepartAt),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() shouldBe Left(
+        RejectCode(
+          RejectDisposition.Harmless,
+          s"${EquipmentHostRejectCodes.InvalidProvenanceTimestamp}:departed=$badDepartAt:entered=${baseTime.toEpochMilli}"
+        )
+      )
+      querySnapshot(host).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+
+      // Same-millisecond boundary (departedAtMillis == enteredAtMillis) is accepted
+      host ! ReportMaterialDeparted(
+        MaterialDeparted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = true, baseTime.toEpochMilli),
         depProbe.ref
       )
       depProbe.receiveMessage() match {
@@ -1128,6 +1164,16 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val fb2 = FeedbackId("fb-eq-multi-outbox-eab-mo2-e2-term")
       querySnapshot(host).pendingOutboxIds shouldBe Vector(fb1, fb2)
 
+      // Mismatched processBatchId in ReceiveFeedbackAck rejected fail-closed without clearing outbox
+      host ! ReceiveFeedbackAck(FeedbackAck(ProcessBatchId("pb-wrong"), fb1), ackProbe.ref)
+      ackProbe.receiveMessage() shouldBe Left(
+        RejectCode(
+          RejectDisposition.Harmless,
+          s"${EquipmentHostRejectCodes.FeedbackProcessBatchMismatch}:expected=pb-mo1:actual=pb-wrong"
+        )
+      )
+      querySnapshot(host).pendingOutboxIds shouldBe Vector(fb1, fb2)
+
       // Ack ONLY fb1 -> Outbox timer MUST remain active so fb2 continues to redeliver
       host ! ReceiveFeedbackAck(FeedbackAck(ProcessBatchId("pb-mo1"), fb1), ackProbe.ref)
       ackProbe.receiveMessage() shouldBe Right(())
@@ -1158,7 +1204,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val reply    = testKit.createTestProbe[HostCommandReply]()
       val depProbe = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
 
-      // 1. transitionTimeout fires when hook stalls, and stale TransitionTimeoutTick after completion is ignored
+      // 1. transitionTimeout fires when hook stalls, persists alert + bumps transitionEpoch so late hook is ignored without second reply
       val eqTo  = EquipmentId("eq-trans-timeout")
       val behTo = new StubBehavior()
       val recTo = new RecordingCallbacks()
@@ -1167,7 +1213,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val hostTo = spawnHost(
         eqTo,
         behTo,
-        settings = defaultSettings(transitionTimeout = Some(250.millis)),
+        settings = defaultSettings(transitionTimeout = Some(180.millis)),
         callbacks = recTo.toCallbacks
       )
       hostTo ! PrepareCommand(woId, lot1, ProcessBatchId("pb-to1"), node1, EquipmentAreaBatchId("eab-to1"), "in", tok1, reply.ref)
@@ -1175,61 +1221,133 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(expectedTimeoutCode, EquipmentState.Preparing)
       recTo.keepAliveAlerts.asScala.toVector shouldBe Vector((eqTo, expectedTimeoutCode))
 
+      val afterTimeout = querySnapshot(hostTo)
+      afterTimeout.executionState shouldBe EquipmentState.Preparing
+      afterTimeout.transitionEpoch shouldBe 2L
+      afterTimeout.keepAliveAlert shouldBe true
+      afterTimeout.verificationRequired shouldBe true
+      afterTimeout.verificationReason shouldBe Some(s"${EquipmentHostRejectCodes.TransitionTimedOut}:${EquipmentState.Preparing}")
+
+      // Late completion of timed-out prep1 MUST NOT transition to Ready and MUST NOT send a second reply!
+      prep1.success(Right(()))
+      querySnapshot(hostTo).executionState shouldBe EquipmentState.Preparing
+      reply.expectNoMessage(100.millis)
+
+      // Durability across restart: transitionEpoch, keepAliveAlert, and verificationRequired survive crash
+      testKit.stop(hostTo)
+      val behToRec  = new StubBehavior()
+      val recToRec  = new RecordingCallbacks()
+      val hostToRec = spawnHost(
+        eqTo,
+        behToRec,
+        settings = defaultSettings(transitionTimeout = Some(2.seconds)),
+        callbacks = recToRec.toCallbacks
+      )
+      val recoveredTimeoutView = querySnapshot(hostToRec)
+      recoveredTimeoutView.executionState shouldBe EquipmentState.Preparing
+      recoveredTimeoutView.transitionEpoch shouldBe 2L
+      recoveredTimeoutView.keepAliveAlert shouldBe true
+      recoveredTimeoutView.verificationRequired shouldBe true
+
       // Preempt batch 1 Preparing via Abort, depart batch 1, start batch 2 Preparing (same expectedState=Preparing, different taskRunEpoch=2)
       val abortReply = testKit.createTestProbe[HostCommandReply]()
-      hostTo ! AbortCommand(tok1, abortReply.ref)
+      hostToRec ! AbortCommand(tok1, abortReply.ref)
       abortReply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
-      hostTo ! ReportMaterialDeparted(
+      hostToRec ! ReportMaterialDeparted(
         MaterialDeparted(eqTo, EquipmentAreaBatchId("eab-to1"), 1L, needsPostConditioning = false, baseTime.plusSeconds(5).toEpochMilli),
         depProbe.ref
       )
       depProbe.receiveMessage()
 
       val prep2 = Promise[Either[RejectCode, Unit]]()
-      behTo.prepareHandler.set(_ => prep2.future)
+      behToRec.prepareHandler.set(_ => prep2.future)
       val reply2 = testKit.createTestProbe[HostCommandReply]()
-      hostTo ! PrepareCommand(woId, lot2, ProcessBatchId("pb-to2"), node1, EquipmentAreaBatchId("eab-to2"), "in2", tok2, reply2.ref)
+      hostToRec ! PrepareCommand(woId, lot2, ProcessBatchId("pb-to2"), node1, EquipmentAreaBatchId("eab-to2"), "in2", tok2, reply2.ref)
       eventually {
-        querySnapshot(hostTo).executionState shouldBe EquipmentState.Preparing
+        querySnapshot(hostToRec).executionState shouldBe EquipmentState.Preparing
       }
 
-      // Stale prep1 completion (taskRunEpoch=1, expectedState=Preparing) MUST NOT corrupt batch 2 Preparing!
-      prep1.success(Right(()))
-      querySnapshot(hostTo).executionState shouldBe EquipmentState.Preparing
-      querySnapshot(hostTo).taskRunEpoch shouldBe 2L
-      // Stale TransitionTimeoutTick from batch 1 MUST NOT alert or reply
+      // Stale PrepareHookSettled (taskRunEpoch=1, expectedState=Preparing) MUST NOT corrupt batch 2 Preparing!
       val staleToProbe = testKit.createTestProbe[HostCommandReply]()
-      hostTo ! TransitionTimeoutTick[String, String](1L, 1L, EquipmentState.Preparing, staleToProbe.ref)
-      recTo.keepAliveAlerts.asScala.toVector shouldBe Vector((eqTo, expectedTimeoutCode))
+      hostToRec ! PrepareHookSettled[String, String](1L, 1L, Right(()), staleToProbe.ref)
+      querySnapshot(hostToRec).executionState shouldBe EquipmentState.Preparing
+      querySnapshot(hostToRec).taskRunEpoch shouldBe 2L
+      // Stale TransitionTimeoutTick from batch 1 MUST NOT alert or reply
+      hostToRec ! TransitionTimeoutTick[String, String](1L, 1L, EquipmentState.Preparing, Some(staleToProbe.ref))
+      recToRec.keepAliveAlerts.asScala.toVector shouldBe Vector.empty
 
       prep2.success(Right(()))
       reply2.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
 
       // 2. Same taskRunEpoch=2, stale PauseHookSettled with older transitionEpoch MUST NOT corrupt current Pausing
-      hostTo ! StartCommand(tok2, reply.ref)
+      hostToRec ! StartCommand(tok2, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
       val pause2 = Promise[Either[RejectCode, Unit]]()
-      behTo.pauseHandler.set(() => pause2.future)
+      behToRec.pauseHandler.set(() => pause2.future)
       val pauseReply = testKit.createTestProbe[HostCommandReply]()
-      hostTo ! PauseCommand(tok2, pauseReply.ref)
+      hostToRec ! PauseCommand(tok2, pauseReply.ref)
       eventually {
-        querySnapshot(hostTo).executionState shouldBe EquipmentState.Pausing
+        querySnapshot(hostToRec).executionState shouldBe EquipmentState.Pausing
       }
-      val curTrans = querySnapshot(hostTo).transitionEpoch
+      val curTrans = querySnapshot(hostToRec).transitionEpoch
       val staleProbe = testKit.createTestProbe[HostCommandReply]()
-      hostTo ! PauseHookSettled[String, String](2L, curTrans - 1L, Right(()), staleProbe.ref)
-      querySnapshot(hostTo).executionState shouldBe EquipmentState.Pausing
+      hostToRec ! PauseHookSettled[String, String](2L, curTrans - 1L, Right(()), staleProbe.ref)
+      querySnapshot(hostToRec).executionState shouldBe EquipmentState.Pausing
       pause2.success(Right(()))
       pauseReply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Paused)
 
-      // 3. GracefulStop hook returning Left(code) emits UncertainFault outbox & Rejects caller
-      behTo.gracefulStopHandler.set(() => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"))))
-      hostTo ! GracefulStopCommand(tok2, reply.ref)
-      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"), EquipmentState.Idle)
-      recTo.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.UncertainFault)
-      recTo.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some("GSTOP_ERR")
+      // 3. GracefulStop hook returning Left(DangerousKeepAlive) on a fresh host keeps Stopping + Occupied, raises alert, and NEVER fakes StoppedAwaitingUnload
+      val eqGstop  = EquipmentId("eq-gstop-fail")
+      val behGstop = new StubBehavior()
+      val recGstop = new RecordingCallbacks()
+      val hostGstop = spawnHost(eqGstop, behGstop, callbacks = recGstop.toCallbacks)
+      hostGstop ! PrepareCommand(woId, lot1, ProcessBatchId("pb-gs1"), node1, EquipmentAreaBatchId("eab-gs1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      hostGstop ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      behGstop.gracefulStopHandler.set(() => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"))))
+      hostGstop ! GracefulStopCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"), EquipmentState.Stopping)
+      val afterGstopFail = querySnapshot(hostGstop)
+      afterGstopFail.executionState shouldBe EquipmentState.Stopping
+      afterGstopFail.occupancyPhase shouldBe OccupancyPhase.Occupied
+      afterGstopFail.verificationRequired shouldBe true
+      afterGstopFail.verificationReason shouldBe Some("GSTOP_ERR")
+      afterGstopFail.keepAliveAlert shouldBe true
+      afterGstopFail.heartbeatLost shouldBe false
+      recGstop.keepAliveAlerts.asScala.toVector shouldBe Vector((eqGstop, CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR")))
 
-      // 4. Synchronous exception in prepare, failed Future in start, and failed abort hook
+      // Escalate failed GracefulStop via Abort -> completes cleanly to Idle + StoppedAwaitingUnload
+      hostGstop ! AbortCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      querySnapshot(hostGstop).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+
+      // GracefulStop returning Retryable (non-Dangerous) sets verificationRequired without keepAliveAlert
+      val eqGstopR  = EquipmentId("eq-gstop-retry")
+      val behGstopR = new StubBehavior()
+      val hostGstopR = spawnHost(eqGstopR, behGstopR)
+      hostGstopR ! PrepareCommand(woId, lot1, ProcessBatchId("pb-gs2"), node1, EquipmentAreaBatchId("eab-gs2"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      hostGstopR ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      behGstopR.gracefulStopHandler.set(() => Future.successful(Left(CoreRejectCodes.retryable("GSTOP_BUSY"))))
+      hostGstopR ! GracefulStopCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.retryable("GSTOP_BUSY"), EquipmentState.Stopping)
+      val afterGstopRetry = querySnapshot(hostGstopR)
+      afterGstopRetry.keepAliveAlert shouldBe false
+      afterGstopRetry.verificationRequired shouldBe true
+      // ResolveVerification(ConfirmedStoppedAwaitingUnload) works from Stopping when verificationRequired == true
+      hostGstopR ! ResolveVerificationCommand(
+        VerificationResolution.ConfirmedStoppedAwaitingUnload,
+        mintOpsToken(cp, Set(LifecycleCommandKind.Abort)),
+        "op-gs",
+        "confirmed-stopped",
+        reply.ref
+      )
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      querySnapshot(hostGstopR).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+
+      // 4. Synchronous exception in prepare, failed Future in start, and failed abort hook (stays Aborting + Occupied, retryable via Abort)
       val eqEx  = EquipmentId("eq-hook-ex")
       val behEx = new StubBehavior()
       val recEx = new RecordingCallbacks()
@@ -1245,7 +1363,8 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
 
       val eqEx2   = EquipmentId("eq-hook-ex-start")
       val behEx2  = new StubBehavior()
-      val hostEx2 = spawnHost(eqEx2, behEx2)
+      val recEx2  = new RecordingCallbacks()
+      val hostEx2 = spawnHost(eqEx2, behEx2, callbacks = recEx2.toCallbacks)
       behEx2.startHandler.set((_, _) => Future.failed(new RuntimeException("async-boom")))
       hostEx2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-ex2"), node1, EquipmentAreaBatchId("eab-ex2"), "in", tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
@@ -1254,8 +1373,11 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
         CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.StartHookException}:RuntimeException"),
         EquipmentState.Idle
       )
+      recEx2.keepAliveAlerts.asScala.toVector shouldBe Vector(
+        (eqEx2, CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.StartHookException}:RuntimeException"))
+      )
 
-      // Failed abort hook emits Aborted outbox with composite reason and rejects caller
+      // Failed abort hook stays Aborting + Occupied, raises DangerousKeepAlive alert, does NOT fake StoppedAwaitingUnload, and allows retry Abort
       val eqAbFail  = EquipmentId("eq-abort-fail")
       val behAbFail = new StubBehavior()
       val recAbFail = new RecordingCallbacks()
@@ -1264,17 +1386,30 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       hostAbFail ! PrepareCommand(woId, lot1, ProcessBatchId("pb-af1"), node1, EquipmentAreaBatchId("eab-af1"), "in", tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
       hostAbFail ! AbortCommand(tok1, reply.ref)
-      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK"), EquipmentState.Idle)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK"), EquipmentState.Aborting)
+      val afterAbFail = querySnapshot(hostAbFail)
+      afterAbFail.executionState shouldBe EquipmentState.Aborting
+      afterAbFail.occupancyPhase shouldBe OccupancyPhase.Occupied
+      afterAbFail.verificationRequired shouldBe true
+      afterAbFail.verificationReason shouldBe Some("ABORT_STUCK")
+      afterAbFail.keepAliveAlert shouldBe true
+      afterAbFail.pendingOutboxIds shouldBe Vector.empty
+      recAbFail.keepAliveAlerts.asScala.toVector shouldBe Vector((eqAbFail, CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK")))
+
+      // Retry AbortCommand now succeeds (not stuck in AlreadyApplied!) and enters Idle + StoppedAwaitingUnload + Outbox
+      behAbFail.abortHandler.set(() => Future.successful(Right(())))
+      hostAbFail ! AbortCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      behAbFail.abortCalls.get() shouldBe 2
+      querySnapshot(hostAbFail).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
       recAbFail.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.Aborted)
-      recAbFail.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some(
-        s"${EquipmentHostRejectCodes.AbortedOutcomeReason}:ABORT_STUCK"
-      )
+      recAbFail.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some(EquipmentHostRejectCodes.AbortedOutcomeReason)
 
       // Stale settled signals for Start/Resume/GracefulStop/Abort are ignored cleanly
       hostAbFail ! StartHookSettled[String, String](1L, 99L, Right(None), staleProbe.ref)
       hostAbFail ! ResumeHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
       hostAbFail ! GracefulStopHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
-      hostAbFail ! AbortHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
+      hostAbFail ! AbortHookSettled[String, String](1L, 99L, Right(()), Some(staleProbe.ref))
       querySnapshot(hostAbFail).executionState shouldBe EquipmentState.Idle
 
       // Pure EquipmentHostState defensive replay guard on out-of-phase departure/conditioning events
@@ -1285,6 +1420,302 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       emptyHostState.applyEvent(
         EquipmentHostEvent.PostConditioningCompletedRecorded(eqAbFail, areaId, EquipmentAreaBatchId("eab-none"), 1L, 100L)
       ).occupancy shouldBe emptyHostState.occupancy
+    }
+
+    "unfreeze (Idle, Occupied) via authenticated ResolveVerificationCommand (ConfirmedNotStarted and ConfirmedStoppedAwaitingUnload)" in {
+      val cp          = ControlPlaneLedger()
+      val tok1        = mintLotToken(cp, lot1)
+      val tok2        = mintLotToken(cp, lot2)
+      val opsAbortTok = mintOpsToken(cp, Set(LifecycleCommandKind.Abort))
+      val reply       = testKit.createTestProbe[HostCommandReply]()
+      val depProbe    = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
+
+      // 1. PrepareRejected(DangerousKeepAlive) -> (Idle, Occupied) -> ResolveVerification(ConfirmedNotStarted) -> (Idle, Available) + next batch succeeds
+      val eqUnf1  = EquipmentId("eq-unfreeze-not-started")
+      val behUnf1 = new StubBehavior()
+      val recUnf1 = new RecordingCallbacks()
+      behUnf1.prepareHandler.set(_ => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("PREP_UNKNOWN"))))
+      val host1 = spawnHost(eqUnf1, behUnf1, callbacks = recUnf1.toCallbacks)
+
+      host1 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-u1"), node1, EquipmentAreaBatchId("eab-u1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("PREP_UNKNOWN"), EquipmentState.Idle)
+      val stuck1 = querySnapshot(host1)
+      stuck1.executionState shouldBe EquipmentState.Idle
+      stuck1.occupancyPhase shouldBe OccupancyPhase.Occupied
+      stuck1.verificationRequired shouldBe true
+      stuck1.heartbeatLost shouldBe false
+
+      // Audit required (blank operatorId / blank reason rejected fail-closed)
+      host1 ! ResolveVerificationCommand(VerificationResolution.ConfirmedNotStarted, opsAbortTok, "   ", "checked", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, EquipmentHostRejectCodes.VerificationAuditRequired),
+        EquipmentState.Idle
+      )
+      host1 ! ResolveVerificationCommand(VerificationResolution.ConfirmedNotStarted, opsAbortTok, "op-1", "", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, EquipmentHostRejectCodes.VerificationAuditRequired),
+        EquipmentState.Idle
+      )
+
+      // ConfirmedNotStarted releases occupancy directly to Available and notifies onCapacityReleased
+      host1 ! ResolveVerificationCommand(VerificationResolution.ConfirmedNotStarted, opsAbortTok, "op-1", "chamber-verified-empty", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      val unfrozen1 = querySnapshot(host1)
+      unfrozen1.occupancyPhase shouldBe OccupancyPhase.Available
+      unfrozen1.epochValid shouldBe false
+      unfrozen1.keepAliveAlert shouldBe false
+      unfrozen1.verificationRequired shouldBe false
+      recUnf1.capacityReleases.asScala.toVector shouldBe Vector((eqUnf1, EquipmentAreaBatchId("eab-u1"), 1L))
+
+      // Next batch Prepare now succeeds immediately
+      behUnf1.prepareHandler.set(_ => Future.successful(Right(())))
+      host1 ! PrepareCommand(woId, lot2, ProcessBatchId("pb-u2"), node1, EquipmentAreaBatchId("eab-u2"), "in2", tok2, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+
+      // Cannot invoke ResolveVerification on healthy Running/Ready host
+      host1 ! ResolveVerificationCommand(VerificationResolution.ConfirmedNotStarted, opsAbortTok, "op-1", "invalid", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.HostNotInVerification}:${EquipmentState.Ready}:${OccupancyPhase.Occupied}"),
+        EquipmentState.Ready
+      )
+      host1 ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-1", "invalid", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.HostNotInVerification}:${EquipmentState.Ready}:${OccupancyPhase.Occupied}"),
+        EquipmentState.Ready
+      )
+
+      // 2. StartFailed (Harmless -> keepAliveAlert == false) -> (Idle, Occupied) -> ResolveVerification(ConfirmedStoppedAwaitingUnload) -> MaterialDeparted(false) -> Available
+      val eqUnf2  = EquipmentId("eq-unfreeze-awaiting-unload")
+      val behUnf2 = new StubBehavior()
+      val recUnf2 = new RecordingCallbacks()
+      behUnf2.startHandler.set((_, _) => Future.successful(Left(CoreRejectCodes.harmless("START_ABORTED"))))
+      val host2 = spawnHost(eqUnf2, behUnf2, callbacks = recUnf2.toCallbacks)
+
+      host2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-u3"), node1, EquipmentAreaBatchId("eab-u3"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host2 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.harmless("START_ABORTED"), EquipmentState.Idle)
+      val sfHarmlessView = querySnapshot(host2)
+      sfHarmlessView.occupancyPhase shouldBe OccupancyPhase.Occupied
+      sfHarmlessView.keepAliveAlert shouldBe false
+      sfHarmlessView.verificationRequired shouldBe true
+
+      host2 ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-2", "confirmed-stopped", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      querySnapshot(host2).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+      querySnapshot(host2).verificationRequired shouldBe false
+      // StartFailed already emitted UncertainFault outbox entry -> ResolveVerification does not duplicate it
+      recUnf2.deliveredOutbox.asScala.map(_.feedbackId).toVector shouldBe Vector(
+        FeedbackId("fb-eq-unfreeze-awaiting-unload-eab-u3-e1-uncertain")
+      )
+      recUnf2.capacityReleases.asScala.toVector shouldBe Vector.empty
+
+      host2 ! ReportMaterialDeparted(
+        MaterialDeparted(eqUnf2, EquipmentAreaBatchId("eab-u3"), 1L, needsPostConditioning = false, baseTime.plusSeconds(15).toEpochMilli),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() match {
+        case Right(OccupancyTransitionReply.Applied(lc, true)) => lc.phase shouldBe OccupancyPhase.Available
+        case other                                             => fail(s"Expected Available after unfreeze departure, got $other")
+      }
+      recUnf2.capacityReleases.asScala.toVector shouldBe Vector((eqUnf2, EquipmentAreaBatchId("eab-u3"), 1L))
+
+      // 3. ConfirmedStoppedAwaitingUnload from Running with heartbeatLost == true synthesizes UncertainFault outbox feedback (R-06)
+      val eqUnf3  = EquipmentId("eq-unfreeze-hb-lost")
+      val behUnf3 = new StubBehavior()
+      val recUnf3 = new RecordingCallbacks()
+      val host3   = spawnHost(eqUnf3, behUnf3, settings = defaultSettings(heartbeatTimeout = 80.millis), callbacks = recUnf3.toCallbacks)
+      host3 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-u4"), node1, EquipmentAreaBatchId("eab-u4"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host3 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      eventually(timeout(2.seconds)) {
+        querySnapshot(host3).heartbeatLost shouldBe true
+      }
+      host3 ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-3", "hb-lost-confirmed-stopped", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      val afterHbResolve = querySnapshot(host3)
+      afterHbResolve.occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+      afterHbResolve.keepAliveAlert shouldBe false
+      afterHbResolve.pendingOutboxIds shouldBe Vector(FeedbackId("fb-eq-unfreeze-hb-lost-eab-u4-e1-uncertain"))
+      recUnf3.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.UncertainFault)
+      recUnf3.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some("VERIFICATION_RESOLVED:hb-lost-confirmed-stopped")
+
+      // 3b. Crash recovery in (Idle, Occupied) MUST deliver decoded frozenInput to onRecoveryCompleted (R-06)
+      val eqIdleOccRec = EquipmentId("eq-idle-occupied-recovery")
+      val behIo1       = new StubBehavior()
+      behIo1.prepareHandler.set(_ => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("PREP_CRASH_HOLD"))))
+      val hostIo1 = spawnHost(eqIdleOccRec, behIo1)
+      hostIo1 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-io1"), node1, EquipmentAreaBatchId("eab-io1"), "frozen-idle-occ", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("PREP_CRASH_HOLD"), EquipmentState.Idle)
+      testKit.stop(hostIo1)
+
+      val behIo2 = new StubBehavior()
+      spawnHost(eqIdleOccRec, behIo2)
+      eventually(timeout(2.seconds)) {
+        behIo2.recoveryContexts.asScala.toVector shouldBe Vector(
+          RecoveryContext(EquipmentState.Idle, Some("frozen-idle-occ"), None)
+        )
+      }
+
+      // 4. ConfirmedStoppedAwaitingUnload rejected while transitional hook IS active, accepted after crash recovery (!hasActiveHookFor)
+      val eqUnf4  = EquipmentId("eq-unfreeze-transitional")
+      val behUnf4 = new StubBehavior()
+      behUnf4.prepareHandler.set(_ => Promise[Either[RejectCode, Unit]]().future)
+      val host4 = spawnHost(eqUnf4, behUnf4)
+      host4 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-u5"), node1, EquipmentAreaBatchId("eab-u5"), "in", tok1, testKit.createTestProbe[HostCommandReply]().ref)
+      eventually {
+        querySnapshot(host4).executionState shouldBe EquipmentState.Preparing
+      }
+      // While prepare hook is live, ResolveVerification is rejected
+      host4 ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-4", "too-early", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${EquipmentHostRejectCodes.HostNotInVerification}:${EquipmentState.Preparing}:${OccupancyPhase.Occupied}"),
+        EquipmentState.Preparing
+      )
+      // After crash in Preparing (!hasActiveHookFor), ResolveVerification(ConfirmedStoppedAwaitingUnload) succeeds and clears keepAliveAlert
+      testKit.stop(host4)
+      val host4Rec = spawnHost(eqUnf4, new StubBehavior())
+      host4Rec ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-4", "recovered-orphan-prep", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      val afterCrashPrepResolve = querySnapshot(host4Rec)
+      afterCrashPrepResolve.occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+      afterCrashPrepResolve.keepAliveAlert shouldBe false
+
+      // Also verify ConfirmedStoppedAwaitingUnload clears keepAliveAlert == true from StartFailed(DangerousKeepAlive)
+      val eqUnf5  = EquipmentId("eq-unfreeze-clear-alert")
+      val behUnf5 = new StubBehavior()
+      behUnf5.startHandler.set((_, _) => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("IGN_CRIT"))))
+      val host5 = spawnHost(eqUnf5, behUnf5)
+      host5 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-u6"), node1, EquipmentAreaBatchId("eab-u6"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host5 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("IGN_CRIT"), EquipmentState.Idle)
+      querySnapshot(host5).keepAliveAlert shouldBe true
+      host5 ! ResolveVerificationCommand(VerificationResolution.ConfirmedStoppedAwaitingUnload, opsAbortTok, "op-5", "confirmed-cleared", reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      querySnapshot(host5).keepAliveAlert shouldBe false
+      querySnapshot(host5).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+    }
+
+    "self-heal crash during Aborting on recovery and allow fresh AbortCommand if recovery hook fails" in {
+      val cp    = ControlPlaneLedger()
+      val tok1  = mintLotToken(cp, lot1)
+      val reply = testKit.createTestProbe[HostCommandReply]()
+
+      // Case 1: Crash in Aborting -> restart -> onRecoveryCompleted succeeds -> automatically re-drives abort() -> Idle + StoppedAwaitingUnload
+      val eqCrashAb1 = EquipmentId("eq-crash-aborting-auto")
+      val beh1       = new StubBehavior()
+      val hungAbort  = Promise[Either[RejectCode, Unit]]()
+      beh1.abortHandler.set(() => hungAbort.future)
+      val host1 = spawnHost(eqCrashAb1, beh1)
+      host1 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-ca1"), node1, EquipmentAreaBatchId("eab-ca1"), "payload-ca1", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host1 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      val abortProbe1 = testKit.createTestProbe[HostCommandReply]()
+      host1 ! AbortCommand(tok1, abortProbe1.ref)
+      eventually {
+        querySnapshot(host1).executionState shouldBe EquipmentState.Aborting
+      }
+      testKit.stop(host1)
+
+      val beh2  = new StubBehavior()
+      val rec2  = new RecordingCallbacks()
+      val host2 = spawnHost(eqCrashAb1, beh2, callbacks = rec2.toCallbacks)
+      eventually(timeout(2.seconds)) {
+        beh2.recoveryContexts.asScala.toVector shouldBe Vector(
+          RecoveryContext(EquipmentState.Aborting, Some("payload-ca1"), Some(ExternalTicketRef("ext-ticket-1")))
+        )
+        beh2.abortCalls.get() shouldBe 1
+        val v = querySnapshot(host2)
+        v.executionState shouldBe EquipmentState.Idle
+        v.occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+        v.pendingOutboxIds shouldBe Vector(FeedbackId("fb-eq-crash-aborting-auto-eab-ca1-e1-abort"))
+      }
+
+      // Case 2: Crash in Aborting -> restart where onRecoveryCompleted fails -> fresh AbortCommand re-drives abort() instead of returning AlreadyApplied
+      val eqCrashAb2 = EquipmentId("eq-crash-aborting-retry")
+      val beh3       = new StubBehavior()
+      beh3.abortHandler.set(() => Promise[Either[RejectCode, Unit]]().future)
+      val host3 = spawnHost(eqCrashAb2, beh3)
+      host3 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-ca2"), node1, EquipmentAreaBatchId("eab-ca2"), "payload-ca2", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host3 ! AbortCommand(tok1, testKit.createTestProbe[HostCommandReply]().ref)
+      eventually {
+        querySnapshot(host3).executionState shouldBe EquipmentState.Aborting
+      }
+      testKit.stop(host3)
+
+      val beh4 = new StubBehavior()
+      beh4.recoveryHandler.set(_ => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("REC_ABORT_HOLD"))))
+      val rec4  = new RecordingCallbacks()
+      val host4 = spawnHost(eqCrashAb2, beh4, callbacks = rec4.toCallbacks)
+      eventually(timeout(2.seconds)) {
+        rec4.keepAliveAlerts.asScala.toVector shouldBe Vector((eqCrashAb2, CoreRejectCodes.dangerousKeepAlive("REC_ABORT_HOLD")))
+      }
+      querySnapshot(host4).executionState shouldBe EquipmentState.Aborting
+      beh4.abortCalls.get() shouldBe 0
+
+      // Fresh AbortCommand re-invokes behavior.abort() and settles cleanly
+      host4 ! AbortCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      beh4.abortCalls.get() shouldBe 1
+      querySnapshot(host4).occupancyPhase shouldBe OccupancyPhase.StoppedAwaitingUnload
+    }
+
+    "prevent RequestPassivate vs PrepareCommand race and reject stale PassivateRetryTick/PassivateHookSettled on Occupied host" in {
+      val cp    = ControlPlaneLedger()
+      val tok1  = mintLotToken(cp, lot1)
+      val reply = testKit.createTestProbe[HostCommandReply]()
+
+      val eqRace      = EquipmentId("eq-passivate-race")
+      val behRace     = new StubBehavior()
+      val passPromise = Promise[Either[RejectCode, Unit]]()
+      behRace.passivateHandler.set(() => passPromise.future)
+      val host = spawnHost(eqRace, behRace)
+
+      val passReply = testKit.createTestProbe[HostCommandReply]()
+      host ! RequestPassivate(passReply.ref)
+      eventually {
+        behRace.passivateCalls.get() shouldBe 1
+      }
+
+      // While passivation is in flight, both PrepareCommand and duplicate RequestPassivate are rejected with HOST_PASSIVATION_IN_PROGRESS
+      host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-prace"), node1, EquipmentAreaBatchId("eab-prace"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.retryable(EquipmentHostRejectCodes.PassivationInProgress),
+        EquipmentState.Idle
+      )
+      host ! RequestPassivate(reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.retryable(EquipmentHostRejectCodes.PassivationInProgress),
+        EquipmentState.Idle
+      )
+
+      // While passivation is in flight (epoch 1), stale epoch 99 settled/retry MUST be dropped without stopping the host
+      val stalePassProbe = testKit.createTestProbe[HostCommandReply]()
+      host ! PassivateRetryTick[String, String](99L, 1, stalePassProbe.ref)
+      host ! PassivateHookSettled[String, String](99L, 0, Right(()), stalePassProbe.ref)
+      behRace.passivateCalls.get() shouldBe 1
+
+      // Complete passivation with DangerousKeepAlive -> host stays alive, passivating flag cleared, Prepare now succeeds
+      passPromise.success(Left(CoreRejectCodes.dangerousKeepAlive("VALVE_BUSY")))
+      passReply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("VALVE_BUSY"), EquipmentState.Idle)
+
+      host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-prace"), node1, EquipmentAreaBatchId("eab-prace"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+
+      // Late/raced PassivateRetryTick and PassivateHookSettled while Running + Occupied MUST be dropped and NEVER stop the host!
+      val callsBefore = behRace.passivateCalls.get()
+      host ! PassivateRetryTick[String, String](1L, 1, stalePassProbe.ref)
+      host ! PassivateHookSettled[String, String](1L, 0, Right(()), stalePassProbe.ref)
+      val stillRunning = querySnapshot(host)
+      stillRunning.executionState shouldBe EquipmentState.Running
+      stillRunning.occupancyPhase shouldBe OccupancyPhase.Occupied
+      behRace.passivateCalls.get() shouldBe callsBefore
     }
   }
 }

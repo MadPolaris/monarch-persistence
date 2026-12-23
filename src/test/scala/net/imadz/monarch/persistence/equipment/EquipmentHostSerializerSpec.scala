@@ -163,7 +163,48 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         Resumed(eabId, 1L, 4L, 155L),
         ResumeFailed(eabId, 1L, 4L, CoreRejectCodes.dangerousKeepAlive("RESUME_ERR"), enterVerification = true, 156L),
         GracefulStopRequested(eabId, 1L, 5L, 160L),
+        GracefulStopFailed(eabId, 1L, 5L, CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"), enterVerification = true, 161L),
         AbortRequested(eabId, 1L, 6L, 165L),
+        AbortFailed(eabId, 1L, 6L, CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK"), 166L),
+        TransitionTimedOutRecorded(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          7L,
+          EquipmentState.Preparing,
+          s"${EquipmentHostRejectCodes.TransitionTimedOut}:Preparing",
+          167L
+        ),
+        VerificationResolved(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          8L,
+          VerificationResolution.ConfirmedNotStarted,
+          "op-1",
+          "verified-clean",
+          168L
+        ),
+        VerificationResolved(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          9L,
+          VerificationResolution.ConfirmedStoppedAwaitingUnload,
+          "op-2",
+          "verified-stopped",
+          169L,
+          Some(
+            outboxEntry.copy(
+              completionKind = HostCompletionKind.UncertainFault,
+              rawFeedback = None,
+              uncertainReason = Some("VERIFICATION_RESOLVED:verified-stopped")
+            )
+          )
+        ),
         ProcessingCompletedRecorded(eqId, areaId, eabId, 1L, 7L, outboxEntry, 2000L),
         ProcessingCompletedRecorded(
           eqId,
@@ -239,7 +280,9 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
             frozenPayload = payload,
             externalTicketRef = Some(ExternalTicketRef("ticket-99")),
             heartbeatLost = true,
-            heartbeatLostReason = Some(EquipmentHostRejectCodes.HeartbeatTimeout)
+            heartbeatLostReason = Some(EquipmentHostRejectCodes.HeartbeatTimeout),
+            verificationRequired = true,
+            verificationReason = Some("INTERLOCK_OPEN")
           )
         ),
         provenanceAnchor = Some(EquipmentProvenanceAnchor(eqId, areaId, eabId, 1000L, Some(2200L))),

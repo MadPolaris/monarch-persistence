@@ -92,6 +92,13 @@ object EquipmentHost {
     type Cmd    = EquipmentHostCommand[In, RawFeedback]
     type HostEf = Effect[EquipmentHostEvent, EquipmentHostState]
 
+    private var activeHookTransitionEpoch: Long  = -1L
+    private var activePassivateEpoch: Option[Long] = None
+    private var passivateEpochCounter: Long      = 0L
+
+    private def hasActiveHookFor(state: EquipmentHostState): Boolean =
+      activeHookTransitionEpoch == state.transitionEpoch
+
     def onRecoveryCompleted(state: EquipmentHostState): Unit = {
       if (state.pendingOutbox.nonEmpty) {
         ensureOutboxTimer()
@@ -119,6 +126,7 @@ object EquipmentHost {
       case c: ReportPostConditioningCompleted[In, RawFeedback] => handlePostConditioningCompleted(state, c)
       case c: ReceiveFeedbackAck[In, RawFeedback]              => handleFeedbackAck(state, c)
       case c: RequestPassivate[In, RawFeedback]                => handleRequestPassivate(state, c)
+      case c: ResolveVerificationCommand[In, RawFeedback]      => handleResolveVerification(state, c)
       case c: GetHostSnapshot[In, RawFeedback]                 => Effect.reply(c.replyTo)(state.toView)
       case internal                                            => handleInternalSignal(state, internal)
     }
@@ -135,11 +143,11 @@ object EquipmentHost {
 
     private def handleTimerAndAuxSignal(state: EquipmentHostState, cmd: Cmd): HostEf = cmd match {
       case s: PassivateHookSettled[In, RawFeedback]  => handlePassivateSettled(state, s)
-      case t: PassivateRetryTick[In, RawFeedback]    => invokePassivate(t.attempt, t.replyTo)
+      case t: PassivateRetryTick[In, RawFeedback]    => handlePassivateRetryTick(state, t)
       case t: HeartbeatCheckTick[In, RawFeedback]    => handleHeartbeatTick(state, t)
       case _: OutboxRedeliverTick[In, RawFeedback]   => handleOutboxTick(state)
       case t: TransitionTimeoutTick[In, RawFeedback] => handleTransitionTimeout(state, t)
-      case s: RecoveryHookSettled[In, RawFeedback]   => handleRecoverySettled(s)
+      case s: RecoveryHookSettled[In, RawFeedback]   => handleRecoverySettled(state, s)
       case _                                         => Effect.none
     }
 
@@ -168,6 +176,7 @@ object EquipmentHost {
       val target = CommandFencingTarget(cmd.workOrderId, cmd.lotId, areaId, equipmentId, activeStartGen = None)
       val validation = for {
         _       <- requireCapability(LifecycleCommandKind.Prepare)
+        _       <- requireNotPassivating()
         _       <- state.occupancy.requireAvailableFor(state.executionState)
         _       <- FencingValidator.validateAtHostFinal(
                      cmd.token,
@@ -202,7 +211,8 @@ object EquipmentHost {
             enteredAtMillis = now.toEpochMilli
           )
           Effect.persist(ev).thenRun { _ =>
-            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Preparing, cmd.replyTo)
+            activeHookTransitionEpoch = transEpoch
+            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Preparing, Some(cmd.replyTo))
             pipeHook(behavior.prepare(cmd.input), EquipmentHostRejectCodes.PrepareHookException) { res =>
               PrepareHookSettled(taskEpoch, transEpoch, res, cmd.replyTo)
             }
@@ -229,7 +239,8 @@ object EquipmentHost {
           val ev         = StartRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
           val reportFn   = buildReportCallback(task.equipmentAreaBatchId, taskEpoch)
           Effect.persist(ev).thenRun { _ =>
-            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Starting, cmd.replyTo)
+            activeHookTransitionEpoch = transEpoch
+            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Starting, Some(cmd.replyTo))
             pipeHook(behavior.start(decoded, reportFn), EquipmentHostRejectCodes.StartHookException) { res =>
               StartHookSettled(taskEpoch, transEpoch, res, cmd.replyTo)
             }
@@ -254,8 +265,9 @@ object EquipmentHost {
           val transEpoch = state.nextTransitionEpoch
           val ev         = PauseRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
           Effect.persist(ev).thenRun { _ =>
+            activeHookTransitionEpoch = transEpoch
             cancelHeartbeatTimer()
-            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Pausing, cmd.replyTo)
+            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Pausing, Some(cmd.replyTo))
             pipeHook(behavior.pause(), EquipmentHostRejectCodes.PauseHookException) { res =>
               PauseHookSettled(taskEpoch, transEpoch, res, cmd.replyTo)
             }
@@ -280,7 +292,8 @@ object EquipmentHost {
           val transEpoch = state.nextTransitionEpoch
           val ev         = ResumeRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
           Effect.persist(ev).thenRun { _ =>
-            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Resuming, cmd.replyTo)
+            activeHookTransitionEpoch = transEpoch
+            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Resuming, Some(cmd.replyTo))
             pipeHook(behavior.resume(), EquipmentHostRejectCodes.ResumeHookException) { res =>
               ResumeHookSettled(taskEpoch, transEpoch, res, cmd.replyTo)
             }
@@ -305,8 +318,9 @@ object EquipmentHost {
           val transEpoch = state.nextTransitionEpoch
           val ev         = GracefulStopRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
           Effect.persist(ev).thenRun { _ =>
+            activeHookTransitionEpoch = transEpoch
             cancelHeartbeatTimer()
-            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Stopping, cmd.replyTo)
+            scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Stopping, Some(cmd.replyTo))
             pipeHook(behavior.gracefulStop(), EquipmentHostRejectCodes.GracefulStopHookException) { res =>
               GracefulStopHookSettled(taskEpoch, transEpoch, res, cmd.replyTo)
             }
@@ -341,20 +355,30 @@ object EquipmentHost {
     ): HostEf = validation match {
       case Left(reject) =>
         Effect.reply(replyTo)(HostCommandReply.Rejected(reject, state.executionState))
-      case Right(_) if state.executionState == EquipmentState.Aborting =>
+      case Right(_) if state.executionState == EquipmentState.Aborting && hasActiveHookFor(state) =>
         Effect.reply(replyTo)(HostCommandReply.AlreadyApplied(EquipmentState.Aborting))
       case Right(task) =>
-        val taskEpoch  = state.occupancy.taskRunEpoch
-        val transEpoch = state.nextTransitionEpoch
-        val ev         = AbortRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
-        Effect.persist(ev).thenRun { _ =>
-          cancelHeartbeatTimer()
-          cancelTransitionTimeout()
-          scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Aborting, replyTo)
-          pipeHook(behavior.abort(), EquipmentHostRejectCodes.AbortHookException) { res =>
-            AbortHookSettled(taskEpoch, transEpoch, res, replyTo)
-          }
+        dispatchAbort(state, task, Some(replyTo), now)
+    }
+
+    private def dispatchAbort(
+        state: EquipmentHostState,
+        task: HostActiveTaskContext,
+        replyTo: Option[ActorRef[HostCommandReply]],
+        now: Instant
+    ): HostEf = {
+      val taskEpoch  = state.occupancy.taskRunEpoch
+      val transEpoch = state.nextTransitionEpoch
+      val ev         = AbortRequested(task.equipmentAreaBatchId, taskEpoch, transEpoch, now.toEpochMilli)
+      Effect.persist(ev).thenRun { _ =>
+        activeHookTransitionEpoch = transEpoch
+        cancelHeartbeatTimer()
+        cancelTransitionTimeout()
+        scheduleTransitionTimeout(taskEpoch, transEpoch, EquipmentState.Aborting, replyTo)
+        pipeHook(behavior.abort(), EquipmentHostRejectCodes.AbortHookException) { res =>
+          AbortHookSettled(taskEpoch, transEpoch, res, replyTo)
         }
+      }
     }
 
     // ---- Async Hook Settlement Handlers (guarded by transitionEpoch) ----
@@ -415,6 +439,9 @@ object EquipmentHost {
             )
             val ev = StartFailed(task.equipmentAreaBatchId, settled.taskRunEpoch, settled.transitionEpoch, code, outboxEntry, now)
             Effect.persist(ev).thenRun { s =>
+              if (code.disposition == RejectDisposition.DangerousKeepAlive) {
+                callbacks.onDangerousKeepAliveAlert(equipmentId, code)
+              }
               deliverOutboxAndEnsureTimer(outboxEntry)
               settled.replyTo ! HostCommandReply.Rejected(code, s.executionState)
             }
@@ -497,15 +524,10 @@ object EquipmentHost {
               settled.replyTo ! HostCommandReply.TransitionCompleted(s.executionState)
             }
           case Left(code) =>
-            persistProcessingCompleted(
-              task = task,
-              taskRunEpoch = settled.taskRunEpoch,
-              transitionEpoch = settled.transitionEpoch,
-              kind = HostCompletionKind.UncertainFault,
-              rawFeedback = None,
-              uncertainReason = Some(code.businessCode),
-              nowMillis = now
-            ) { s =>
+            val verify = code.disposition == RejectDisposition.DangerousKeepAlive
+            val ev     = GracefulStopFailed(task.equipmentAreaBatchId, settled.taskRunEpoch, state.nextTransitionEpoch, code, verify, now)
+            Effect.persist(ev).thenRun { s =>
+              if (verify) callbacks.onDangerousKeepAliveAlert(equipmentId, code)
               settled.replyTo ! HostCommandReply.Rejected(code, s.executionState)
             }
         }
@@ -521,23 +543,27 @@ object EquipmentHost {
         cancelTransitionTimeout()
         val task = state.activeTask.get
         val now  = clock().toEpochMilli
-        val reason = settled.result match {
-          case Right(())  => EquipmentHostRejectCodes.AbortedOutcomeReason
-          case Left(code) => s"${EquipmentHostRejectCodes.AbortedOutcomeReason}:${code.businessCode}"
-        }
-        persistProcessingCompleted(
-          task = task,
-          taskRunEpoch = settled.taskRunEpoch,
-          transitionEpoch = settled.transitionEpoch,
-          kind = HostCompletionKind.Aborted,
-          rawFeedback = None,
-          uncertainReason = Some(reason),
-          nowMillis = now
-        ) { s =>
-          settled.result match {
-            case Right(())  => settled.replyTo ! HostCommandReply.TransitionCompleted(s.executionState)
-            case Left(code) => settled.replyTo ! HostCommandReply.Rejected(code, s.executionState)
-          }
+        settled.result match {
+          case Right(()) =>
+            persistProcessingCompleted(
+              task = task,
+              taskRunEpoch = settled.taskRunEpoch,
+              transitionEpoch = settled.transitionEpoch,
+              kind = HostCompletionKind.Aborted,
+              rawFeedback = None,
+              uncertainReason = Some(EquipmentHostRejectCodes.AbortedOutcomeReason),
+              nowMillis = now
+            ) { s =>
+              settled.replyTo.foreach(_ ! HostCommandReply.TransitionCompleted(s.executionState))
+            }
+          case Left(code) =>
+            val ev = AbortFailed(task.equipmentAreaBatchId, settled.taskRunEpoch, state.nextTransitionEpoch, code, now)
+            Effect.persist(ev).thenRun { s =>
+              if (code.disposition == RejectDisposition.DangerousKeepAlive) {
+                callbacks.onDangerousKeepAliveAlert(equipmentId, code)
+              }
+              settled.replyTo.foreach(_ ! HostCommandReply.Rejected(code, s.executionState))
+            }
         }
       }
 
@@ -595,73 +621,80 @@ object EquipmentHost {
     private def handleMaterialDeparted(
         state: EquipmentHostState,
         msg: ReportMaterialDeparted[In, RawFeedback]
-    ): HostEf =
-      if (msg.event.equipmentId != equipmentId) {
-        val code = CoreRejectCodes.harmless(
-          s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:${msg.event.equipmentId.value}"
-        )
-        Effect.reply(msg.replyTo)(Left(code))
-      } else {
-        state.occupancy.onMaterialDeparted(msg.event) match {
-          case Left(reject) =>
-            Effect.reply(msg.replyTo)(Left(reject))
-          case Right(reply: OccupancyTransitionReply.AlreadyApplied) =>
-            Effect.reply(msg.replyTo)(Right(reply))
-          case Right(reply: OccupancyTransitionReply.Applied) =>
-            val ev = MaterialDepartedRecorded(
-              equipmentId = equipmentId,
-              areaId = areaId,
-              equipmentAreaBatchId = msg.event.areaBatchId,
-              taskRunEpoch = msg.event.taskRunEpoch,
-              needsPostConditioning = msg.event.needsPostConditioning,
-              departedAtMillis = msg.event.atMillis
-            )
-            Effect.persist(ev).thenRun { _ =>
-              if (reply.capacityReleased) {
-                callbacks.onCapacityReleased(equipmentId, msg.event.areaBatchId, msg.event.taskRunEpoch)
-              }
-              msg.replyTo ! Right(reply)
+    ): HostEf = {
+      val validated = for {
+        _     <- requireEquipmentMatch(msg.event.equipmentId)
+        reply <- state.occupancy.onMaterialDeparted(msg.event)
+        _     <- reply match {
+                   case _: OccupancyTransitionReply.Applied => validateDepartedTimestamp(state, msg.event.atMillis)
+                   case _: OccupancyTransitionReply.AlreadyApplied => Right(())
+                 }
+      } yield reply
+
+      validated match {
+        case Left(reject) =>
+          Effect.reply(msg.replyTo)(Left(reject))
+        case Right(reply: OccupancyTransitionReply.AlreadyApplied) =>
+          Effect.reply(msg.replyTo)(Right(reply))
+        case Right(reply: OccupancyTransitionReply.Applied) =>
+          val ev = MaterialDepartedRecorded(
+            equipmentId = equipmentId,
+            areaId = areaId,
+            equipmentAreaBatchId = msg.event.areaBatchId,
+            taskRunEpoch = msg.event.taskRunEpoch,
+            needsPostConditioning = msg.event.needsPostConditioning,
+            departedAtMillis = msg.event.atMillis
+          )
+          Effect.persist(ev).thenRun { _ =>
+            if (reply.capacityReleased) {
+              callbacks.onCapacityReleased(equipmentId, msg.event.areaBatchId, msg.event.taskRunEpoch)
             }
-        }
+            msg.replyTo ! Right(reply)
+          }
       }
+    }
 
     private def handlePostConditioningCompleted(
         state: EquipmentHostState,
         msg: ReportPostConditioningCompleted[In, RawFeedback]
-    ): HostEf =
-      if (msg.event.equipmentId != equipmentId) {
-        val code = CoreRejectCodes.harmless(
-          s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:${msg.event.equipmentId.value}"
-        )
-        Effect.reply(msg.replyTo)(Left(code))
-      } else {
-        state.occupancy.onPostConditioningCompleted(msg.event) match {
-          case Left(reject) =>
-            Effect.reply(msg.replyTo)(Left(reject))
-          case Right(reply: OccupancyTransitionReply.AlreadyApplied) =>
-            Effect.reply(msg.replyTo)(Right(reply))
-          case Right(reply: OccupancyTransitionReply.Applied) =>
-            val ev = PostConditioningCompletedRecorded(
-              equipmentId = equipmentId,
-              areaId = areaId,
-              equipmentAreaBatchId = msg.event.areaBatchId,
-              taskRunEpoch = msg.event.taskRunEpoch,
-              completedAtMillis = msg.event.atMillis
-            )
-            Effect.persist(ev).thenRun { _ =>
-              callbacks.onCapacityReleased(equipmentId, msg.event.areaBatchId, msg.event.taskRunEpoch)
-              msg.replyTo ! Right(reply)
-            }
-        }
+    ): HostEf = {
+      val validated = for {
+        _     <- requireEquipmentMatch(msg.event.equipmentId)
+        reply <- state.occupancy.onPostConditioningCompleted(msg.event)
+      } yield reply
+
+      validated match {
+        case Left(reject) =>
+          Effect.reply(msg.replyTo)(Left(reject))
+        case Right(reply: OccupancyTransitionReply.AlreadyApplied) =>
+          Effect.reply(msg.replyTo)(Right(reply))
+        case Right(reply: OccupancyTransitionReply.Applied) =>
+          val ev = PostConditioningCompletedRecorded(
+            equipmentId = equipmentId,
+            areaId = areaId,
+            equipmentAreaBatchId = msg.event.areaBatchId,
+            taskRunEpoch = msg.event.taskRunEpoch,
+            completedAtMillis = msg.event.atMillis
+          )
+          Effect.persist(ev).thenRun { _ =>
+            callbacks.onCapacityReleased(equipmentId, msg.event.areaBatchId, msg.event.taskRunEpoch)
+            msg.replyTo ! Right(reply)
+          }
       }
+    }
 
     private def handleFeedbackAck(
         state: EquipmentHostState,
         msg: ReceiveFeedbackAck[In, RawFeedback]
-    ): HostEf =
-      if (!state.pendingOutbox.contains(msg.ack.feedbackId)) {
+    ): HostEf = state.pendingOutbox.get(msg.ack.feedbackId) match {
+      case None =>
         Effect.reply(msg.replyTo)(Right(()))
-      } else {
+      case Some(entry) if entry.processBatchId != msg.ack.processBatchId =>
+        val code = CoreRejectCodes.harmless(
+          s"${EquipmentHostRejectCodes.FeedbackProcessBatchMismatch}:expected=${entry.processBatchId.value}:actual=${msg.ack.processBatchId.value}"
+        )
+        Effect.reply(msg.replyTo)(Left(code))
+      case Some(_) =>
         val ev = FeedbackAcked(msg.ack.processBatchId, msg.ack.feedbackId, clock().toEpochMilli)
         Effect.persist(ev).thenRun { nextState =>
           if (nextState.pendingOutbox.isEmpty) {
@@ -669,24 +702,122 @@ object EquipmentHost {
           }
           msg.replyTo ! Right(())
         }
+    }
+
+    // ---- Verification Resolution (Unfreeze `(Idle, Occupied)` / failed stop / timeout) ----
+
+    private def handleResolveVerification(
+        state: EquipmentHostState,
+        cmd: ResolveVerificationCommand[In, RawFeedback]
+    ): HostEf = {
+      val now = clock()
+      val validation = for {
+        _    <- requireVerificationAudit(cmd.operatorId, cmd.reason)
+        task <- requireActiveTask(state)
+        _    <- requireVerificationEligible(state, task, cmd.resolution)
+        _    <- validateActiveToken(state, cmd.token, LifecycleCommandKind.Abort, now)
+      } yield task
+
+      validation match {
+        case Left(reject) =>
+          Effect.reply(cmd.replyTo)(HostCommandReply.Rejected(reject, state.executionState))
+        case Right(task) =>
+          val taskEpoch  = state.occupancy.taskRunEpoch
+          val transEpoch = state.nextTransitionEpoch
+          val nowMillis  = now.toEpochMilli
+          val outboxOpt  = buildVerificationOutboxIfNeeded(state, task, taskEpoch, cmd.resolution, cmd.reason.trim, nowMillis)
+          val ev = VerificationResolved(
+            equipmentId = equipmentId,
+            areaId = areaId,
+            equipmentAreaBatchId = task.equipmentAreaBatchId,
+            taskRunEpoch = taskEpoch,
+            transitionEpoch = transEpoch,
+            resolution = cmd.resolution,
+            operatorId = cmd.operatorId.trim,
+            reason = cmd.reason.trim,
+            atMillis = nowMillis,
+            outboxEntry = outboxOpt
+          )
+          Effect.persist(ev).thenRun { s =>
+            cancelHeartbeatTimer()
+            cancelTransitionTimeout()
+            outboxOpt.foreach(deliverOutboxAndEnsureTimer)
+            if (cmd.resolution == VerificationResolution.ConfirmedNotStarted) {
+              callbacks.onCapacityReleased(equipmentId, task.equipmentAreaBatchId, taskEpoch)
+            }
+            cmd.replyTo ! HostCommandReply.TransitionCompleted(s.executionState)
+          }
+      }
+    }
+
+    private def buildVerificationOutboxIfNeeded(
+        state: EquipmentHostState,
+        task: HostActiveTaskContext,
+        taskEpoch: Long,
+        resolution: VerificationResolution,
+        reason: String,
+        nowMillis: Long
+    ): Option[HostFeedbackEnvelope] =
+      if (resolution != VerificationResolution.ConfirmedStoppedAwaitingUnload) {
+        None
+      } else {
+        val fbId = EquipmentHostState.deterministicFeedbackId(
+          equipmentId,
+          task.equipmentAreaBatchId,
+          taskEpoch,
+          HostCompletionKind.UncertainFault
+        )
+        if (state.pendingOutbox.contains(fbId)) {
+          None
+        } else {
+          Some(
+            buildOutboxEntry(
+              task = task,
+              taskRunEpoch = taskEpoch,
+              kind = HostCompletionKind.UncertainFault,
+              rawFeedback = None,
+              uncertainReason = Some(s"VERIFICATION_RESOLVED:$reason"),
+              completedAtMillis = nowMillis
+            )
+          )
+        }
       }
 
-    // ---- Passivation (Idle && Available + 3-way disposition) ----
+    // ---- Passivation (Idle && Available + epoch guard + 3-way disposition) ----
 
     private def handleRequestPassivate(
         state: EquipmentHostState,
         cmd: RequestPassivate[In, RawFeedback]
-    ): HostEf =
-      state.occupancy.requireAvailableFor(state.executionState) match {
+    ): HostEf = {
+      val validation = for {
+        _ <- state.occupancy.requireAvailableFor(state.executionState)
+        _ <- requireNotPassivating()
+      } yield ()
+
+      validation match {
         case Left(reject) =>
           Effect.reply(cmd.replyTo)(HostCommandReply.Rejected(reject, state.executionState))
         case Right(()) =>
-          invokePassivate(attempt = 0, cmd.replyTo)
+          passivateEpochCounter += 1L
+          val epoch = passivateEpochCounter
+          activePassivateEpoch = Some(epoch)
+          invokePassivate(epoch, attempt = 0, cmd.replyTo)
+      }
+    }
+
+    private def handlePassivateRetryTick(
+        state: EquipmentHostState,
+        tick: PassivateRetryTick[In, RawFeedback]
+    ): HostEf =
+      if (!isCurrentPassivation(state, tick.passivateEpoch)) {
+        Effect.none
+      } else {
+        invokePassivate(tick.passivateEpoch, tick.attempt, tick.replyTo)
       }
 
-    private def invokePassivate(attempt: Int, replyTo: ActorRef[HostCommandReply]): HostEf = {
+    private def invokePassivate(epoch: Long, attempt: Int, replyTo: ActorRef[HostCommandReply]): HostEf = {
       pipeHook(behavior.onPassivate(), EquipmentHostRejectCodes.PassivateHookException) { res =>
-        PassivateHookSettled(attempt, res, replyTo)
+        PassivateHookSettled(epoch, attempt, res, replyTo)
       }
       Effect.none
     }
@@ -694,18 +825,23 @@ object EquipmentHost {
     private def handlePassivateSettled(
         state: EquipmentHostState,
         settled: PassivateHookSettled[In, RawFeedback]
-    ): HostEf = settled.result match {
-      case Right(()) =>
-        val ev = PassivationRecorded(equipmentId, areaId, RejectDisposition.Harmless, "PASSIVATED", keptAlive = false, clock().toEpochMilli)
-        Effect.persist(ev).thenRun((_: EquipmentHostState) =>
-          settled.replyTo ! HostCommandReply.TransitionCompleted(EquipmentState.Idle)
-        ).thenStop()
-      case Left(code) =>
-        handlePassivateFailure(state, settled.attempt, code, settled.replyTo)
-    }
+    ): HostEf =
+      if (!isCurrentPassivation(state, settled.passivateEpoch)) {
+        Effect.none
+      } else {
+        settled.result match {
+          case Right(()) =>
+            val ev = PassivationRecorded(equipmentId, areaId, RejectDisposition.Harmless, "PASSIVATED", keptAlive = false, clock().toEpochMilli)
+            Effect.persist(ev).thenRun((_: EquipmentHostState) =>
+              settled.replyTo ! HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+            ).thenStop()
+          case Left(code) =>
+            handlePassivateFailure(settled.passivateEpoch, settled.attempt, code, settled.replyTo)
+        }
+      }
 
     private def handlePassivateFailure(
-        state: EquipmentHostState,
+        epoch: Long,
         attempt: Int,
         code: RejectCode,
         replyTo: ActorRef[HostCommandReply]
@@ -713,7 +849,7 @@ object EquipmentHost {
       case RejectDisposition.Retryable if attempt < settings.passivateMaxRetries =>
         timers.startSingleTimer(
           PassivateRetryTimerKey,
-          PassivateRetryTick(attempt + 1, replyTo),
+          PassivateRetryTick(epoch, attempt + 1, replyTo),
           settings.passivateRetryBackoff
         )
         Effect.none
@@ -723,6 +859,7 @@ object EquipmentHost {
           replyTo ! HostCommandReply.TransitionCompleted(EquipmentState.Idle)
         ).thenStop()
       case RejectDisposition.DangerousKeepAlive =>
+        activePassivateEpoch = None
         val ev = PassivationRecorded(equipmentId, areaId, code.disposition, code.businessCode, keptAlive = true, clock().toEpochMilli)
         Effect.persist(ev).thenRun { s =>
           callbacks.onDangerousKeepAliveAlert(equipmentId, code)
@@ -773,14 +910,27 @@ object EquipmentHost {
       if (!isCurrentTransition(state, tick.expectedState, tick.taskRunEpoch, tick.transitionEpoch)) {
         Effect.none
       } else {
-        val code = CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.TransitionTimedOut}:${tick.expectedState}")
-        callbacks.onDangerousKeepAliveAlert(equipmentId, code)
-        tick.replyTo ! HostCommandReply.Rejected(code, state.executionState)
-        Effect.none
+        val task       = state.activeTask.get
+        val transEpoch = state.nextTransitionEpoch
+        val code       = CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.TransitionTimedOut}:${tick.expectedState}")
+        val ev = TransitionTimedOutRecorded(
+          equipmentId = equipmentId,
+          areaId = areaId,
+          equipmentAreaBatchId = task.equipmentAreaBatchId,
+          taskRunEpoch = tick.taskRunEpoch,
+          transitionEpoch = transEpoch,
+          timedOutState = tick.expectedState,
+          detailCode = code.businessCode,
+          atMillis = clock().toEpochMilli
+        )
+        Effect.persist(ev).thenRun { s =>
+          callbacks.onDangerousKeepAliveAlert(equipmentId, code)
+          tick.replyTo.foreach(_ ! HostCommandReply.Rejected(code, s.executionState))
+        }
       }
 
     private def invokeRecoveryHook(state: EquipmentHostState): Unit =
-      if (state.executionState == EquipmentState.Idle) {
+      if (state.executionState == EquipmentState.Idle && state.occupancy.phase != OccupancyPhase.Occupied) {
         val recoveryCtx = RecoveryContext[In](EquipmentState.Idle, None, None)
         pipeHook(behavior.onRecoveryCompleted(recoveryCtx), EquipmentHostRejectCodes.RecoveryHookFailed) { res =>
           RecoveryHookSettled(res)
@@ -802,11 +952,20 @@ object EquipmentHost {
         }
       }
 
-    private def handleRecoverySettled(settled: RecoveryHookSettled[In, RawFeedback]): HostEf = {
-      settled.result.left.foreach { code =>
+    private def handleRecoverySettled(
+        state: EquipmentHostState,
+        settled: RecoveryHookSettled[In, RawFeedback]
+    ): HostEf = settled.result match {
+      case Left(code) =>
         callbacks.onDangerousKeepAliveAlert(equipmentId, code)
-      }
-      Effect.none
+        Effect.none
+      case Right(()) if state.executionState == EquipmentState.Aborting && !hasActiveHookFor(state) =>
+        state.activeTask match {
+          case None       => Effect.none
+          case Some(task) => dispatchAbort(state, task, replyTo = None, clock())
+        }
+      case Right(()) =>
+        Effect.none
     }
 
     // ---- Shared Pure Helpers ----
@@ -888,7 +1047,7 @@ object EquipmentHost {
         taskRunEpoch: Long,
         transitionEpoch: Long,
         expectedState: EquipmentState,
-        replyTo: ActorRef[HostCommandReply]
+        replyTo: Option[ActorRef[HostCommandReply]]
     ): Unit =
       settings.transitionTimeout.foreach { d =>
         timers.startSingleTimer(
@@ -900,6 +1059,59 @@ object EquipmentHost {
 
     private def cancelTransitionTimeout(): Unit =
       timers.cancel(TransitionTimeoutTimerKey)
+
+    private def requireNotPassivating(): Either[RejectCode, Unit] =
+      if (activePassivateEpoch.isDefined) Left(CoreRejectCodes.retryable(EquipmentHostRejectCodes.PassivationInProgress))
+      else Right(())
+
+    private def isCurrentPassivation(state: EquipmentHostState, epoch: Long): Boolean =
+      activePassivateEpoch.contains(epoch) &&
+        state.occupancy.requireAvailableFor(state.executionState) == Right(())
+
+    private def requireEquipmentMatch(evEquipmentId: EquipmentId): Either[RejectCode, Unit] =
+      if (evEquipmentId == equipmentId) Right(())
+      else Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:${evEquipmentId.value}"))
+
+    private def validateDepartedTimestamp(state: EquipmentHostState, departedAtMillis: Long): Either[RejectCode, Unit] =
+      state.provenanceAnchor match {
+        case Some(anchor) if departedAtMillis < anchor.enteredAtMillis =>
+          Left(
+            CoreRejectCodes.harmless(
+              s"${EquipmentHostRejectCodes.InvalidProvenanceTimestamp}:departed=$departedAtMillis:entered=${anchor.enteredAtMillis}"
+            )
+          )
+        case _ =>
+          Right(())
+      }
+
+    private def requireVerificationAudit(operatorId: String, reason: String): Either[RejectCode, Unit] =
+      if (operatorId.trim.nonEmpty && reason.trim.nonEmpty) Right(())
+      else Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.VerificationAuditRequired))
+
+    private def requireVerificationEligible(
+        state: EquipmentHostState,
+        task: HostActiveTaskContext,
+        resolution: VerificationResolution
+    ): Either[RejectCode, Unit] = {
+      val eligible = resolution match {
+        case VerificationResolution.ConfirmedNotStarted =>
+          state.executionState == EquipmentState.Idle && state.occupancy.phase == OccupancyPhase.Occupied
+        case VerificationResolution.ConfirmedStoppedAwaitingUnload =>
+          state.occupancy.phase == OccupancyPhase.Occupied && (
+            state.executionState == EquipmentState.Idle ||
+            task.verificationRequired ||
+            task.heartbeatLost ||
+            (state.executionState.isTransitional && !hasActiveHookFor(state))
+          )
+      }
+      if (eligible) Right(())
+      else
+        Left(
+          CoreRejectCodes.harmless(
+            s"${EquipmentHostRejectCodes.HostNotInVerification}:${state.executionState}:${state.occupancy.phase}"
+          )
+        )
+    }
 
     private def requireCapability(kind: LifecycleCommandKind): Either[RejectCode, Unit] =
       if (behavior.capabilities.contains(kind)) Right(())

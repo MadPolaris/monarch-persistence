@@ -23,6 +23,11 @@ object EquipmentHostRejectCodes {
   val TransitionTimedOut: String             = "HOST_TRANSITION_TIMEOUT"
   val AbortedOutcomeReason: String           = "HOST_ABORTED"
   val StartFailedOutcomeReason: String       = "HOST_START_FAILED"
+  val PassivationInProgress: String          = "HOST_PASSIVATION_IN_PROGRESS"
+  val InvalidProvenanceTimestamp: String     = "HOST_INVALID_PROVENANCE_TIMESTAMP"
+  val FeedbackProcessBatchMismatch: String   = "HOST_FEEDBACK_PROCESS_BATCH_MISMATCH"
+  val VerificationAuditRequired: String      = "HOST_VERIFICATION_AUDIT_REQUIRED"
+  val HostNotInVerification: String          = "HOST_NOT_IN_VERIFICATION"
 }
 
 /** Validated, fully parameterized settings for `EquipmentHost` (zero hardcoded timeout or backoff defaults). */
@@ -126,6 +131,18 @@ final case class EquipmentHostCallbacks[RawFeedback](
     onDangerousKeepAliveAlert: (EquipmentId, RejectCode) => Unit = (_, _) => ()
 )
 
+/** Operator-verified resolution path unfreezing a unit held in verification (`(Idle, Occupied)` or failed stop/timeout). */
+sealed trait VerificationResolution
+
+object VerificationResolution {
+
+  /** Physical verification confirmed the unit never started processing: releases occupancy directly to `Available`. */
+  case object ConfirmedNotStarted extends VerificationResolution
+
+  /** Physical verification confirmed the unit has safely stopped with material present: moves to `StoppedAwaitingUnload`. */
+  case object ConfirmedStoppedAwaitingUnload extends VerificationResolution
+}
+
 /** Immutable read-only snapshot view returned by `GetHostSnapshot`. */
 final case class EquipmentHostView(
     equipmentId: EquipmentId,
@@ -142,6 +159,8 @@ final case class EquipmentHostView(
     provenanceAnchor: Option[EquipmentProvenanceAnchor],
     heartbeatLost: Boolean,
     heartbeatLostReason: Option[String],
+    verificationRequired: Boolean,
+    verificationReason: Option[String],
     pendingOutboxIds: Vector[FeedbackId],
     keepAliveAlert: Boolean
 )
@@ -225,6 +244,15 @@ object EquipmentHostCommand {
       replyTo: ActorRef[HostCommandReply]
   ) extends EquipmentHostCommand[In, RawFeedback]
 
+  /** Authenticated operator verification resolution unfreezing `(Idle, Occupied)` or failed-stop/timeout holds. */
+  final case class ResolveVerificationCommand[In, RawFeedback](
+      resolution: VerificationResolution,
+      token: FencingToken,
+      operatorId: String,
+      reason: String,
+      replyTo: ActorRef[HostCommandReply]
+  ) extends EquipmentHostCommand[In, RawFeedback]
+
   /** Read-only query returning the current `EquipmentHostView`. */
   final case class GetHostSnapshot[In, RawFeedback](
       replyTo: ActorRef[EquipmentHostView]
@@ -270,16 +298,18 @@ object EquipmentHostCommand {
       taskRunEpoch: Long,
       transitionEpoch: Long,
       result: Either[RejectCode, Unit],
-      replyTo: ActorRef[HostCommandReply]
+      replyTo: Option[ActorRef[HostCommandReply]]
   ) extends EquipmentHostCommand[In, RawFeedback]
 
   private[equipment] final case class PassivateHookSettled[In, RawFeedback](
+      passivateEpoch: Long,
       attempt: Int,
       result: Either[RejectCode, Unit],
       replyTo: ActorRef[HostCommandReply]
   ) extends EquipmentHostCommand[In, RawFeedback]
 
   private[equipment] final case class PassivateRetryTick[In, RawFeedback](
+      passivateEpoch: Long,
       attempt: Int,
       replyTo: ActorRef[HostCommandReply]
   ) extends EquipmentHostCommand[In, RawFeedback]
@@ -295,7 +325,7 @@ object EquipmentHostCommand {
       taskRunEpoch: Long,
       transitionEpoch: Long,
       expectedState: EquipmentState,
-      replyTo: ActorRef[HostCommandReply]
+      replyTo: Option[ActorRef[HostCommandReply]]
   ) extends EquipmentHostCommand[In, RawFeedback]
 
   private[equipment] final case class RecoveryHookSettled[In, RawFeedback](

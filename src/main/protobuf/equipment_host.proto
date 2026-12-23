@@ -75,6 +75,8 @@ message HostActiveTaskPO {
   optional string external_ticket_ref = 8;
   bool heartbeat_lost = 9;
   optional string heartbeat_lost_reason = 10;
+  bool verification_required = 11;
+  optional string verification_reason = 12;
 }
 
 message HostAuthoritativeGenerationUpdatedPO {
@@ -251,6 +253,49 @@ message HostPassivationRecordedPO {
   int64 at_millis = 6;
 }
 
+message HostGracefulStopFailedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  bool enter_verification = 5;
+  int64 at_millis = 6;
+}
+
+message HostAbortFailedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  int64 at_millis = 5;
+}
+
+message HostTransitionTimedOutPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  int64 transition_epoch = 5;
+  // 1..10 EquipmentState code
+  uint32 timed_out_state = 6;
+  string detail_code = 7;
+  int64 at_millis = 8;
+}
+
+message HostVerificationResolvedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  int64 transition_epoch = 5;
+  // 1 = ConfirmedNotStarted, 2 = ConfirmedStoppedAwaitingUnload
+  uint32 resolution = 6;
+  string operator_id = 7;
+  string reason = 8;
+  int64 at_millis = 9;
+  optional HostOutboxEntryPO outbox_entry = 10;
+}
+
 message EquipmentHostEventPO {
   uint32 schema_version = 1;
   oneof event {
@@ -275,6 +320,10 @@ message EquipmentHostEventPO {
     HostPostConditioningCompletedPO post_conditioning_completed = 20;
     HostFeedbackAckedPO feedback_acked = 21;
     HostPassivationRecordedPO passivation_recorded = 22;
+    HostGracefulStopFailedPO graceful_stop_failed = 23;
+    HostAbortFailedPO abort_failed = 24;
+    HostTransitionTimedOutPO transition_timed_out = 25;
+    HostVerificationResolvedPO verification_resolved = 26;
   }
 }
 

@@ -137,6 +137,17 @@ run_z3_invariants() {
   check_z3_signature "${z3_dir}/02-conwip-diagram-gap.smt2" "sat"
   check_z3_signature "${z3_dir}/03-fencing.smt2" "unsat,unsat,unsat,sat"
   check_z3_signature "${z3_dir}/04-occupancy-and-hold.smt2" "unsat,unsat,unsat"
+  check_z3_signature "${z3_dir}/05-host-liveness-and-crash.smt2" "unsat,sat,sat,unsat,sat,unsat,sat,unsat,sat"
+}
+
+run_p0_contract_gate() {
+  local p0_doc="${REPO_ROOT}/../knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md"
+  if [[ ! -f "${p0_doc}" ]]; then
+    echo "SKIP [p0-contract]: ${p0_doc} not present"
+    return 0
+  fi
+  echo "=== Tier 0: P0 Contract & Event-Registry Alignment (< 0.2s) ==="
+  node scripts/verify-p0-contract.mjs
 }
 
 run_tier0() {
@@ -185,6 +196,7 @@ run_tier0() {
   fi
 
   run_z3_invariants
+  run_p0_contract_gate
 }
 
 run_tier1() {
