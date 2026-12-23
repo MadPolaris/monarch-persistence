@@ -23,7 +23,6 @@ object EquipmentHostRejectCodes {
   val TransitionTimedOut: String             = "HOST_TRANSITION_TIMEOUT"
   val AbortedOutcomeReason: String           = "HOST_ABORTED"
   val StartFailedOutcomeReason: String       = "HOST_START_FAILED"
-  val FeedbackNotActive: String              = "HOST_FEEDBACK_NOT_ACTIVE"
 }
 
 /** Validated, fully parameterized settings for `EquipmentHost` (zero hardcoded timeout or backoff defaults). */

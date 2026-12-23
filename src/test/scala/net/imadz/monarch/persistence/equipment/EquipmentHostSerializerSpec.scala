@@ -5,7 +5,13 @@ import akka.serialization.SerializationExtension
 import com.typesafe.config.ConfigFactory
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.equipment.EquipmentHostEvent._
-import net.imadz.monarch.persistence.equipment.proto.{EquipmentHostEventPO, EquipmentHostStatePO}
+import net.imadz.monarch.persistence.equipment.proto.{
+  EquipmentHostEventPO,
+  EquipmentHostStatePO,
+  HostAuthoritativeGenerationUpdatedPO,
+  HostPrepareRequestedPO,
+  HostRotationScopePO
+}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -76,6 +82,24 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         )
       } finally {
         brokenKit.shutdownTestKit()
+      }
+
+      val wrongSerConfig = ConfigFactory.parseString(
+        """akka.actor.serialization-bindings {
+          |  "net.imadz.monarch.persistence.equipment.EquipmentHostEvent" = jackson-json
+          |}""".stripMargin
+      ).withFallback(ConfigFactory.load())
+      val wrongSerKit = ActorTestKit("EquipmentHostSerializerWrongSpec", wrongSerConfig)
+      try {
+        val result = EquipmentHostSerialization.validate(wrongSerKit.system)
+        result shouldBe Left(
+          RejectCode(
+            RejectDisposition.Harmless,
+            s"${EquipmentHostRejectCodes.SerializationBindingMissing}:EquipmentHostEvent:akka.serialization.jackson.JacksonJsonSerializer"
+          )
+        )
+      } finally {
+        wrongSerKit.shutdownTestKit()
       }
     }
 
@@ -194,8 +218,8 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
           activeAreaBatchId = Some(eabId),
           taskRunEpoch = 3L,
           epochValid = true,
-          appliedDepartures = Set((EquipmentAreaBatchId("eab-0"), 1L)),
-          appliedConditionings = Set((EquipmentAreaBatchId("eab-0"), 1L))
+          appliedDepartures = Set((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L)),
+          appliedConditionings = Set((EquipmentAreaBatchId("eab-0"), 2L), (EquipmentAreaBatchId("eab-0"), 1L))
         ),
         transitionEpoch = 9L,
         authoritative = AuthoritativeGenerations(
@@ -268,6 +292,35 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         EquipmentHostProtoConverters.stateFromProto(EquipmentHostStatePO(schemaVersion = 2))
       }
       badStateSchema.getMessage shouldBe "unsupported equipment host schema_version: 2"
+
+      val missingRequiredField = intercept[IllegalArgumentException] {
+        EquipmentHostProtoConverters.eventFromProto(
+          EquipmentHostEventPO(
+            schemaVersion = 1,
+            event = EquipmentHostEventPO.Event.PrepareRequested(HostPrepareRequestedPO(equipmentId = eqId.value))
+          )
+        )
+      }
+      missingRequiredField.getMessage shouldBe "missing required field: start_gen"
+
+      val unknownExecState = intercept[IllegalArgumentException] {
+        EquipmentHostProtoConverters.stateFromProto(
+          EquipmentHostStatePO(schemaVersion = 1, equipmentId = eqId.value, areaId = areaId.value, executionState = 99, occupancyPhase = 1)
+        )
+      }
+      unknownExecState.getMessage shouldBe "unknown execution_state code: 99"
+
+      val unknownScopeKind = intercept[IllegalArgumentException] {
+        EquipmentHostProtoConverters.eventFromProto(
+          EquipmentHostEventPO(
+            schemaVersion = 1,
+            event = EquipmentHostEventPO.Event.AuthGenerationUpdated(
+              HostAuthoritativeGenerationUpdatedPO(scope = Some(HostRotationScopePO(kind = 99)), newGeneration = 2L, atMillis = 100L)
+            )
+          )
+        )
+      }
+      unknownScopeKind.getMessage shouldBe "unknown rotation scope kind: 99"
     }
   }
 }

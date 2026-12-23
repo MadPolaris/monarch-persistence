@@ -430,15 +430,23 @@ function generateMutants(relFile, src) {
       continue;
     }
     if (ch === "!" && next !== "=") {
-      addMutant("BOOLEAN_NEGATION", i, i + 1, "", "remove unary !");
-      const tail = src.slice(i + 1, Math.min(n, i + 80));
-      const beforeMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isBefore\(/);
-      if (beforeMatch) {
-        addMutant("TEMPORAL_BOUNDARY", i, i + 1 + beforeMatch[0].length, `${beforeMatch[1]}.isAfter(`, `!isBefore -> isAfter`);
-      }
-      const afterMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isAfter\(/);
-      if (afterMatch) {
-        addMutant("TEMPORAL_BOUNDARY", i, i + 1 + afterMatch[0].length, `${afterMatch[1]}.isBefore(`, `!isAfter -> isBefore`);
+      const isUnaryNegation =
+        next !== undefined &&
+        !/\s/.test(next) &&
+        !isIdentChar(prev) &&
+        prev !== ")" &&
+        prev !== "]";
+      if (isUnaryNegation) {
+        addMutant("BOOLEAN_NEGATION", i, i + 1, "", "remove unary !");
+        const tail = src.slice(i + 1, Math.min(n, i + 80));
+        const beforeMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isBefore\(/);
+        if (beforeMatch) {
+          addMutant("TEMPORAL_BOUNDARY", i, i + 1 + beforeMatch[0].length, `${beforeMatch[1]}.isAfter(`, `!isBefore -> isAfter`);
+        }
+        const afterMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isAfter\(/);
+        if (afterMatch) {
+          addMutant("TEMPORAL_BOUNDARY", i, i + 1 + afterMatch[0].length, `${afterMatch[1]}.isBefore(`, `!isAfter -> isBefore`);
+        }
       }
       continue;
     }

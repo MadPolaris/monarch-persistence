@@ -232,6 +232,16 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val tok1  = mintLotToken(cp, lot1)
       val reply = testKit.createTestProbe[HostCommandReply]()
 
+      // Initial Idle && Available state invariants
+      val initialView = querySnapshot(host)
+      initialView.executionState shouldBe EquipmentState.Idle
+      initialView.occupancyPhase shouldBe OccupancyPhase.Available
+      initialView.taskRunEpoch shouldBe 0L
+      initialView.epochValid shouldBe false
+      initialView.transitionEpoch shouldBe 0L
+      initialView.heartbeatLost shouldBe false
+      initialView.heartbeatLostReason shouldBe None
+
       // Idle -> Preparing -> Ready
       host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-1"), node1, EquipmentAreaBatchId("eab-1"), "in-1", tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
@@ -241,6 +251,9 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       afterPrepare.occupancyPhase shouldBe OccupancyPhase.Occupied
       afterPrepare.taskRunEpoch shouldBe 1L
       afterPrepare.epochValid shouldBe true
+      afterPrepare.transitionEpoch shouldBe 1L
+      afterPrepare.heartbeatLost shouldBe false
+      afterPrepare.heartbeatLostReason shouldBe None
       afterPrepare.activeStartGen shouldBe Some(TokenGenerations(1L, 1L, 1L, 1L))
       afterPrepare.provenanceAnchor shouldBe Some(
         EquipmentProvenanceAnchor(eqId, areaId, EquipmentAreaBatchId("eab-1"), baseTime.toEpochMilli, None)
@@ -249,7 +262,9 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       // Ready -> Starting -> Running (persists ExternalTicketRef)
       host ! StartCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
-      querySnapshot(host).externalTicketRef shouldBe Some(ExternalTicketRef("ext-ticket-1"))
+      val afterStart = querySnapshot(host)
+      afterStart.externalTicketRef shouldBe Some(ExternalTicketRef("ext-ticket-1"))
+      afterStart.transitionEpoch shouldBe 2L
 
       // ProgressReport stays Running and never enters journal
       val reportFn = behavior.capturedReport.get()
@@ -293,7 +308,10 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
         case other => fail(s"Expected Applied(PostConditioning), got $other")
       }
       rec.capacityReleases.asScala.toVector shouldBe Vector.empty
-      querySnapshot(host).provenanceAnchor shouldBe Some(
+      val afterDepart = querySnapshot(host)
+      afterDepart.heartbeatLost shouldBe false
+      afterDepart.activeStartGen shouldBe None
+      afterDepart.provenanceAnchor shouldBe Some(
         EquipmentProvenanceAnchor(eqId, areaId, EquipmentAreaBatchId("eab-1"), baseTime.toEpochMilli, Some(departAt))
       )
 
@@ -440,12 +458,18 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       behGate2.prepareHandler.set(_ => Future.successful(Left(CoreRejectCodes.retryable("TRANSIENT_IO"))))
       hostG2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-r"), node1, EquipmentAreaBatchId("eab-r"), "in", tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.retryable("TRANSIENT_IO"), EquipmentState.Idle)
-      querySnapshot(hostG2).occupancyPhase shouldBe OccupancyPhase.Available
+      val afterRetryPrep = querySnapshot(hostG2)
+      afterRetryPrep.occupancyPhase shouldBe OccupancyPhase.Available
+      afterRetryPrep.epochValid shouldBe false
+      afterRetryPrep.activeAreaBatchId shouldBe None
 
       behGate2.prepareHandler.set(_ => Future.successful(Left(CoreRejectCodes.harmless("BAD_PARAM"))))
       hostG2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-h"), node1, EquipmentAreaBatchId("eab-h"), "in", tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.harmless("BAD_PARAM"), EquipmentState.Idle)
-      querySnapshot(hostG2).occupancyPhase shouldBe OccupancyPhase.Available
+      val afterHarmlessPrep = querySnapshot(hostG2)
+      afterHarmlessPrep.occupancyPhase shouldBe OccupancyPhase.Available
+      afterHarmlessPrep.epochValid shouldBe false
+      afterHarmlessPrep.activeAreaBatchId shouldBe None
 
       behGate2.prepareHandler.set(_ => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("VALVE_STUCK"))))
       hostG2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-d"), node1, EquipmentAreaBatchId("eab-d"), "in", tok1, reply.ref)
@@ -508,6 +532,17 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       hostRetry ! RequestPassivate(reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
       behPassRetry.passivateCalls.get() shouldBe 3
+      val respawnRetry = spawnHost(eqPassRetry, new StubBehavior())
+      querySnapshot(respawnRetry).keepAliveAlert shouldBe false
+
+      val eqPassOk  = EquipmentId("eq-pass-ok")
+      val behPassOk = new StubBehavior()
+      val hostOk    = spawnHost(eqPassOk, behPassOk)
+      hostOk ! RequestPassivate(reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      behPassOk.passivateCalls.get() shouldBe 1
+      val respawnOk = spawnHost(eqPassOk, new StubBehavior())
+      querySnapshot(respawnOk).keepAliveAlert shouldBe false
     }
 
     "enforce StartFailed, PauseFailed/ResumeFailed, CapabilityNotSupported, Passivate precondition, and P4 RecoveryDecodeFailed" in {
@@ -575,7 +610,10 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       behPr.resumeHandler.set(() => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("INTERLOCK_OPEN"))))
       hostPr ! ResumeCommand(tok1, reply.ref)
       reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("INTERLOCK_OPEN"), EquipmentState.Paused)
-      querySnapshot(hostPr).keepAliveAlert shouldBe true
+      val prAfterResumeFail = querySnapshot(hostPr)
+      prAfterResumeFail.keepAliveAlert shouldBe true
+      prAfterResumeFail.heartbeatLost shouldBe true
+      prAfterResumeFail.heartbeatLostReason shouldBe Some("INTERLOCK_OPEN")
       recPr.keepAliveAlerts.asScala.toVector shouldBe Vector((eqPr, CoreRejectCodes.dangerousKeepAlive("INTERLOCK_OPEN")))
 
       // 3. P4 RecoveryDecodeFailed (codecTypeId mismatch on restart raises alert fail-closed)
@@ -836,7 +874,9 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       val expectedFbId = FeedbackId("fb-eq-probe-n11f-eab-n11f-1-e1-term")
       eventually(timeout(2.seconds)) {
         behavior3.recoveryContexts.asScala.toVector shouldBe Vector(RecoveryContext(EquipmentState.Idle, None, None))
-        rec3.deliveredOutbox.asScala.map(_.feedbackId).toVector should contain(expectedFbId)
+        val delivered = rec3.deliveredOutbox.asScala.map(_.feedbackId).toVector
+        delivered.nonEmpty shouldBe true
+        delivered.distinct shouldBe Vector(expectedFbId)
       }
 
       // MaterialDeparted(false) releases capacity -> batch 2 starts; stale epoch 1 rejected with STALE_TASK_RUN_EPOCH
@@ -861,6 +901,390 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       depProbe.receiveMessage() shouldBe Left(
         RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.StaleTaskRunEpoch}:expected=2:actual=1")
       )
+    }
+  }
+
+  "Step 3 Hardening: Edge Transitions, Multi-Outbox Redelivery, Stale Hook/Tick Isolation, and Hook Exceptions" should {
+
+    "schedule heartbeat timer on Running recovery and surface recovery hook Left via keepAliveAlert" in {
+      val cp    = ControlPlaneLedger()
+      val tok1  = mintLotToken(cp, lot1)
+      val reply = testKit.createTestProbe[HostCommandReply]()
+
+      val eqRecHb = EquipmentId("eq-rec-hb")
+      val host1   = spawnHost(eqRecHb, new StubBehavior(), settings = defaultSettings(heartbeatTimeout = 5.seconds))
+      host1 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-rh1"), node1, EquipmentAreaBatchId("eab-rh1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host1 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      testKit.stop(host1)
+
+      val beh2 = new StubBehavior()
+      beh2.recoveryHandler.set(_ => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("RECOVERY_VERIFY_ERR"))))
+      val rec2 = new RecordingCallbacks()
+      val host2 = spawnHost(
+        eqRecHb,
+        beh2,
+        settings = defaultSettings(heartbeatTimeout = 100.millis),
+        callbacks = rec2.toCallbacks
+      )
+      eventually(timeout(2.seconds)) {
+        rec2.heartbeatLosses.asScala.toVector shouldBe Vector(
+          (eqRecHb, EquipmentAreaBatchId("eab-rh1"), 1L, EquipmentHostRejectCodes.HeartbeatTimeout)
+        )
+        rec2.keepAliveAlerts.asScala.toVector shouldBe Vector(
+          (eqRecHb, CoreRejectCodes.dangerousKeepAlive("RECOVERY_VERIFY_ERR"))
+        )
+      }
+      querySnapshot(host2).heartbeatLost shouldBe true
+    }
+
+    "enforce ReportFromEquipment epoch/batch/state/codec guards and MaterialDeparted/PostConditioning error & idempotency paths" in {
+      val cp       = ControlPlaneLedger()
+      val tok1     = mintLotToken(cp, lot1)
+      val reply    = testKit.createTestProbe[HostCommandReply]()
+      val repProbe = testKit.createTestProbe[Either[RejectCode, Unit]]()
+      val depProbe = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
+
+      val tinyFbCodec = new StringPayloadCodec("host.tiny.fb", settings = PayloadCodecSettings.create(4).toOption.get)
+      val eqRep       = EquipmentId("eq-report-guards")
+      val beh         = new StubBehavior()
+      val host = testKit.spawn(
+        EquipmentHost[String, String](
+          equipmentId = eqRep,
+          areaId = areaId,
+          behavior = beh,
+          inputCodec = inputCodec,
+          rawFeedbackCodec = tinyFbCodec,
+          proofVerifier = verifier,
+          settings = defaultSettings(),
+          callbacks = EquipmentHostCallbacks[String](),
+          clock = () => baseTime
+        )
+      )
+
+      // Invalid state rejections before Prepare
+      host ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Idle}"),
+        EquipmentState.Idle
+      )
+
+      host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-rg1"), node1, EquipmentAreaBatchId("eab-rg1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+
+      host ! PauseCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Ready}"),
+        EquipmentState.Ready
+      )
+
+      host ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+
+      host ! ResumeCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Running}"),
+        EquipmentState.Running
+      )
+
+      // Abort with ops token lacking Abort action rejected
+      val pauseOnlyOps = mintOpsToken(cp, Set(LifecycleCommandKind.Pause))
+      host ! AbortCommand(pauseOnlyOps, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        RejectCode(RejectDisposition.Harmless, CoreRejectCodes.TokenAreaOpsActionForbidden),
+        EquipmentState.Running
+      )
+
+      // 1. Wrong taskRunEpoch with valid epochValid & matching batchId
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 99L, ProgressReport("x"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.StaleTaskRunEpoch}:expected=1:actual=99")
+      )
+
+      // 2. Wrong batchId with valid epochValid & matching taskRunEpoch
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-other"), 1L, ProgressReport("x"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.StaleTaskRunEpoch}:expected=1:actual=1")
+      )
+
+      // 3. Oversized TerminalReport rejected by rawFeedbackCodec without terminating Running
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 1L, TerminalReport("too-long-payload"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.PayloadTooLarge}:actual=16:max=4")
+      )
+      querySnapshot(host).executionState shouldBe EquipmentState.Running
+
+      // 4. Stale HeartbeatCheckTick (wrong epoch while Running) ignored
+      host ! HeartbeatCheckTick[String, String](99L)
+      querySnapshot(host).heartbeatLost shouldBe false
+
+      // 5. Pause -> ReportFromEquipment rejected with INVALID_STATE:Paused; HeartbeatCheckTick(currentEpoch) ignored while Paused
+      host ! PauseCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Paused)
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 1L, ProgressReport("x"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidState}:${EquipmentState.Paused}")
+      )
+      host ! HeartbeatCheckTick[String, String](1L)
+      querySnapshot(host).heartbeatLost shouldBe false
+
+      // MaterialDeparted equipment mismatch & invalid occupancy phase while Occupied
+      host ! ReportMaterialDeparted(
+        MaterialDeparted(EquipmentId("eq-wrong"), EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = false, 100L),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:eq-wrong")
+      )
+      host ! ReportMaterialDeparted(
+        MaterialDeparted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = false, 100L),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidOccupancyTransition}:material_departed_from_${OccupancyPhase.Occupied}")
+      )
+
+      // PostConditioningCompleted equipment mismatch
+      host ! ReportPostConditioningCompleted(
+        PostConditioningCompleted(EquipmentId("eq-wrong"), EquipmentAreaBatchId("eab-rg1"), 1L, 100L),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.InvalidOccupancyTransition}:equipment_mismatch:eq-wrong")
+      )
+
+      // Resume -> TerminalReport("ok") -> MaterialDeparted(true) -> PostConditioningCompleted x2 (idempotent AlreadyApplied)
+      host ! ResumeCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 1L, TerminalReport("ok"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Right(())
+
+      host ! ReportMaterialDeparted(
+        MaterialDeparted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, needsPostConditioning = true, baseTime.plusSeconds(10).toEpochMilli),
+        depProbe.ref
+      )
+      depProbe.receiveMessage() match {
+        case Right(OccupancyTransitionReply.Applied(lc, false)) => lc.phase shouldBe OccupancyPhase.PostConditioning
+        case other                                              => fail(s"Expected PostConditioning, got $other")
+      }
+
+      // ReportFromEquipment after MaterialDeparted (epochValid == false, same batchId & taskRunEpoch) -> STALE_TASK_RUN_EPOCH
+      host ! ReportFromEquipment(EquipmentAreaBatchId("eab-rg1"), 1L, ProgressReport("late"), repProbe.ref)
+      repProbe.receiveMessage() shouldBe Left(
+        RejectCode(RejectDisposition.Harmless, s"${CoreRejectCodes.StaleTaskRunEpoch}:expected=1:actual=1")
+      )
+
+      val condEv = PostConditioningCompleted(eqRep, EquipmentAreaBatchId("eab-rg1"), 1L, baseTime.plusSeconds(20).toEpochMilli)
+      host ! ReportPostConditioningCompleted(condEv, depProbe.ref)
+      depProbe.receiveMessage() match {
+        case Right(OccupancyTransitionReply.Applied(lc, true)) => lc.phase shouldBe OccupancyPhase.Available
+        case other                                             => fail(s"Expected Applied(Available), got $other")
+      }
+      host ! ReportPostConditioningCompleted(condEv, depProbe.ref)
+      depProbe.receiveMessage() match {
+        case Right(OccupancyTransitionReply.AlreadyApplied(lc, false)) => lc.phase shouldBe OccupancyPhase.Available
+        case other                                                     => fail(s"Expected AlreadyApplied, got $other")
+      }
+    }
+
+    "keep outbox timer active until the last pending FeedbackEnvelope is acknowledged and ignore redundant acks/ticks" in {
+      val eqOut = EquipmentId("eq-multi-outbox")
+      val beh   = new StubBehavior()
+      val rec   = new RecordingCallbacks()
+      val host = spawnHost(
+        eqOut,
+        beh,
+        settings = defaultSettings(feedbackAckRetryInterval = 60.millis),
+        callbacks = rec.toCallbacks
+      )
+      val cp       = ControlPlaneLedger()
+      val tok1     = mintLotToken(cp, lot1)
+      val tok2     = mintLotToken(cp, lot2)
+      val reply    = testKit.createTestProbe[HostCommandReply]()
+      val depProbe = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
+      val ackProbe = testKit.createTestProbe[Either[RejectCode, Unit]]()
+
+      // Batch 1 completes without ack
+      host ! PrepareCommand(woId, lot1, ProcessBatchId("pb-mo1"), node1, EquipmentAreaBatchId("eab-mo1"), "b1", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      beh.capturedReport.get()(TerminalReport("r1")).futureValue shouldBe Right(())
+      host ! ReportMaterialDeparted(
+        MaterialDeparted(eqOut, EquipmentAreaBatchId("eab-mo1"), 1L, needsPostConditioning = false, baseTime.plusSeconds(5).toEpochMilli),
+        depProbe.ref
+      )
+      depProbe.receiveMessage()
+
+      // Batch 2 completes without ack -> 2 entries in pendingOutbox (sorted order, timer already active)
+      host ! PrepareCommand(woId, lot2, ProcessBatchId("pb-mo2"), node1, EquipmentAreaBatchId("eab-mo2"), "b2", tok2, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      host ! StartCommand(tok2, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      beh.capturedReport.get()(TerminalReport("r2")).futureValue shouldBe Right(())
+
+      val fb1 = FeedbackId("fb-eq-multi-outbox-eab-mo1-e1-term")
+      val fb2 = FeedbackId("fb-eq-multi-outbox-eab-mo2-e2-term")
+      querySnapshot(host).pendingOutboxIds shouldBe Vector(fb1, fb2)
+
+      // Ack ONLY fb1 -> Outbox timer MUST remain active so fb2 continues to redeliver
+      host ! ReceiveFeedbackAck(FeedbackAck(ProcessBatchId("pb-mo1"), fb1), ackProbe.ref)
+      ackProbe.receiveMessage() shouldBe Right(())
+      rec.deliveredOutbox.clear()
+      eventually(timeout(2.seconds)) {
+        val ids = rec.deliveredOutbox.asScala.map(_.feedbackId).toVector
+        ids.size should be >= 2
+        ids.distinct shouldBe Vector(fb2)
+      }
+
+      // Duplicate ack for fb1 is idempotent Right(())
+      host ! ReceiveFeedbackAck(FeedbackAck(ProcessBatchId("pb-mo1"), fb1), ackProbe.ref)
+      ackProbe.receiveMessage() shouldBe Right(())
+
+      // Ack fb2 -> pendingOutbox becomes empty; extra OutboxRedeliverTick cancels cleanly with no deliveries
+      host ! ReceiveFeedbackAck(FeedbackAck(ProcessBatchId("pb-mo2"), fb2), ackProbe.ref)
+      ackProbe.receiveMessage() shouldBe Right(())
+      rec.deliveredOutbox.clear()
+      host ! OutboxRedeliverTick[String, String]()
+      querySnapshot(host).pendingOutboxIds shouldBe Vector.empty
+      rec.deliveredOutbox.asScala.toVector shouldBe Vector.empty
+    }
+
+    "enforce transitionTimeout, isolate stale cross-batch and cross-transition hooks, and normalize hook exceptions and failed stops" in {
+      val cp       = ControlPlaneLedger()
+      val tok1     = mintLotToken(cp, lot1)
+      val tok2     = mintLotToken(cp, lot2)
+      val reply    = testKit.createTestProbe[HostCommandReply]()
+      val depProbe = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
+
+      // 1. transitionTimeout fires when hook stalls, and stale TransitionTimeoutTick after completion is ignored
+      val eqTo  = EquipmentId("eq-trans-timeout")
+      val behTo = new StubBehavior()
+      val recTo = new RecordingCallbacks()
+      val prep1 = Promise[Either[RejectCode, Unit]]()
+      behTo.prepareHandler.set(_ => prep1.future)
+      val hostTo = spawnHost(
+        eqTo,
+        behTo,
+        settings = defaultSettings(transitionTimeout = Some(250.millis)),
+        callbacks = recTo.toCallbacks
+      )
+      hostTo ! PrepareCommand(woId, lot1, ProcessBatchId("pb-to1"), node1, EquipmentAreaBatchId("eab-to1"), "in", tok1, reply.ref)
+      val expectedTimeoutCode = CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.TransitionTimedOut}:${EquipmentState.Preparing}")
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(expectedTimeoutCode, EquipmentState.Preparing)
+      recTo.keepAliveAlerts.asScala.toVector shouldBe Vector((eqTo, expectedTimeoutCode))
+
+      // Preempt batch 1 Preparing via Abort, depart batch 1, start batch 2 Preparing (same expectedState=Preparing, different taskRunEpoch=2)
+      val abortReply = testKit.createTestProbe[HostCommandReply]()
+      hostTo ! AbortCommand(tok1, abortReply.ref)
+      abortReply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Idle)
+      hostTo ! ReportMaterialDeparted(
+        MaterialDeparted(eqTo, EquipmentAreaBatchId("eab-to1"), 1L, needsPostConditioning = false, baseTime.plusSeconds(5).toEpochMilli),
+        depProbe.ref
+      )
+      depProbe.receiveMessage()
+
+      val prep2 = Promise[Either[RejectCode, Unit]]()
+      behTo.prepareHandler.set(_ => prep2.future)
+      val reply2 = testKit.createTestProbe[HostCommandReply]()
+      hostTo ! PrepareCommand(woId, lot2, ProcessBatchId("pb-to2"), node1, EquipmentAreaBatchId("eab-to2"), "in2", tok2, reply2.ref)
+      eventually {
+        querySnapshot(hostTo).executionState shouldBe EquipmentState.Preparing
+      }
+
+      // Stale prep1 completion (taskRunEpoch=1, expectedState=Preparing) MUST NOT corrupt batch 2 Preparing!
+      prep1.success(Right(()))
+      querySnapshot(hostTo).executionState shouldBe EquipmentState.Preparing
+      querySnapshot(hostTo).taskRunEpoch shouldBe 2L
+      // Stale TransitionTimeoutTick from batch 1 MUST NOT alert or reply
+      val staleToProbe = testKit.createTestProbe[HostCommandReply]()
+      hostTo ! TransitionTimeoutTick[String, String](1L, 1L, EquipmentState.Preparing, staleToProbe.ref)
+      recTo.keepAliveAlerts.asScala.toVector shouldBe Vector((eqTo, expectedTimeoutCode))
+
+      prep2.success(Right(()))
+      reply2.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+
+      // 2. Same taskRunEpoch=2, stale PauseHookSettled with older transitionEpoch MUST NOT corrupt current Pausing
+      hostTo ! StartCommand(tok2, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Running)
+      val pause2 = Promise[Either[RejectCode, Unit]]()
+      behTo.pauseHandler.set(() => pause2.future)
+      val pauseReply = testKit.createTestProbe[HostCommandReply]()
+      hostTo ! PauseCommand(tok2, pauseReply.ref)
+      eventually {
+        querySnapshot(hostTo).executionState shouldBe EquipmentState.Pausing
+      }
+      val curTrans = querySnapshot(hostTo).transitionEpoch
+      val staleProbe = testKit.createTestProbe[HostCommandReply]()
+      hostTo ! PauseHookSettled[String, String](2L, curTrans - 1L, Right(()), staleProbe.ref)
+      querySnapshot(hostTo).executionState shouldBe EquipmentState.Pausing
+      pause2.success(Right(()))
+      pauseReply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Paused)
+
+      // 3. GracefulStop hook returning Left(code) emits UncertainFault outbox & Rejects caller
+      behTo.gracefulStopHandler.set(() => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"))))
+      hostTo ! GracefulStopCommand(tok2, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("GSTOP_ERR"), EquipmentState.Idle)
+      recTo.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.UncertainFault)
+      recTo.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some("GSTOP_ERR")
+
+      // 4. Synchronous exception in prepare, failed Future in start, and failed abort hook
+      val eqEx  = EquipmentId("eq-hook-ex")
+      val behEx = new StubBehavior()
+      val recEx = new RecordingCallbacks()
+      val hostEx = spawnHost(eqEx, behEx, callbacks = recEx.toCallbacks)
+
+      behEx.prepareHandler.set(_ => throw new IllegalStateException("sync-boom"))
+      hostEx ! PrepareCommand(woId, lot1, ProcessBatchId("pb-ex1"), node1, EquipmentAreaBatchId("eab-ex1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.PrepareHookException}:IllegalStateException"),
+        EquipmentState.Idle
+      )
+      querySnapshot(hostEx).occupancyPhase shouldBe OccupancyPhase.Occupied
+
+      val eqEx2   = EquipmentId("eq-hook-ex-start")
+      val behEx2  = new StubBehavior()
+      val hostEx2 = spawnHost(eqEx2, behEx2)
+      behEx2.startHandler.set((_, _) => Future.failed(new RuntimeException("async-boom")))
+      hostEx2 ! PrepareCommand(woId, lot1, ProcessBatchId("pb-ex2"), node1, EquipmentAreaBatchId("eab-ex2"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      hostEx2 ! StartCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.dangerousKeepAlive(s"${EquipmentHostRejectCodes.StartHookException}:RuntimeException"),
+        EquipmentState.Idle
+      )
+
+      // Failed abort hook emits Aborted outbox with composite reason and rejects caller
+      val eqAbFail  = EquipmentId("eq-abort-fail")
+      val behAbFail = new StubBehavior()
+      val recAbFail = new RecordingCallbacks()
+      behAbFail.abortHandler.set(() => Future.successful(Left(CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK"))))
+      val hostAbFail = spawnHost(eqAbFail, behAbFail, callbacks = recAbFail.toCallbacks)
+      hostAbFail ! PrepareCommand(woId, lot1, ProcessBatchId("pb-af1"), node1, EquipmentAreaBatchId("eab-af1"), "in", tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
+      hostAbFail ! AbortCommand(tok1, reply.ref)
+      reply.receiveMessage() shouldBe HostCommandReply.Rejected(CoreRejectCodes.dangerousKeepAlive("ABORT_STUCK"), EquipmentState.Idle)
+      recAbFail.deliveredOutbox.asScala.lastOption.map(_.completionKind) shouldBe Some(HostCompletionKind.Aborted)
+      recAbFail.deliveredOutbox.asScala.lastOption.flatMap(_.uncertainReason) shouldBe Some(
+        s"${EquipmentHostRejectCodes.AbortedOutcomeReason}:ABORT_STUCK"
+      )
+
+      // Stale settled signals for Start/Resume/GracefulStop/Abort are ignored cleanly
+      hostAbFail ! StartHookSettled[String, String](1L, 99L, Right(None), staleProbe.ref)
+      hostAbFail ! ResumeHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
+      hostAbFail ! GracefulStopHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
+      hostAbFail ! AbortHookSettled[String, String](1L, 99L, Right(()), staleProbe.ref)
+      querySnapshot(hostAbFail).executionState shouldBe EquipmentState.Idle
+
+      // Pure EquipmentHostState defensive replay guard on out-of-phase departure/conditioning events
+      val emptyHostState = EquipmentHostState.empty(eqAbFail, areaId)
+      emptyHostState.applyEvent(
+        EquipmentHostEvent.MaterialDepartedRecorded(eqAbFail, areaId, EquipmentAreaBatchId("eab-none"), 1L, needsPostConditioning = false, 100L)
+      ).occupancy shouldBe emptyHostState.occupancy
+      emptyHostState.applyEvent(
+        EquipmentHostEvent.PostConditioningCompletedRecorded(eqAbFail, areaId, EquipmentAreaBatchId("eab-none"), 1L, 100L)
+      ).occupancy shouldBe emptyHostState.occupancy
     }
   }
 }
