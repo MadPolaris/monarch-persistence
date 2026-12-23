@@ -1,0 +1,304 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.equipment.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Schema 1 for EquipmentHost[In] (Wave 2a1).
+// Field/oneof numbers are durable journal identities; never reuse removed numbers.
+// ActorRefs, private keys, and raw high-frequency progress telemetry are deliberately absent.
+
+message HostRotationScopePO {
+  // 1 = System, 2 = WorkOrder, 3 = Lot, 4 = Area
+  uint32 kind = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  string area_id = 4;
+}
+
+message HostTokenGenerationsPO {
+  int64 system = 1;
+  int64 work_order = 2;
+  int64 lot = 3;
+  int64 area = 4;
+}
+
+message HostEncodedPayloadPO {
+  string codec_type_id = 1;
+  int32 schema_version = 2;
+  bytes payload = 3;
+}
+
+message HostRejectCodePO {
+  // 1 = Retryable, 2 = Harmless, 3 = DangerousKeepAlive
+  uint32 disposition = 1;
+  string business_code = 2;
+}
+
+message HostProvenanceAnchorPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 entered_at_millis = 4;
+  optional int64 departed_at_millis = 5;
+}
+
+message HostOutboxEntryPO {
+  string feedback_id = 1;
+  string equipment_id = 2;
+  string area_id = 3;
+  string equipment_area_batch_id = 4;
+  string process_batch_id = 5;
+  string work_order_id = 6;
+  string lot_id = 7;
+  string node_id = 8;
+  int64 task_run_epoch = 9;
+  // 1 = TerminalReport, 2 = GracefulStopped, 3 = Aborted, 4 = UncertainFault
+  uint32 completion_kind = 10;
+  optional HostEncodedPayloadPO raw_feedback = 11;
+  optional string uncertain_reason = 12;
+  int64 completed_at_millis = 13;
+}
+
+message HostMomentKeyPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+}
+
+message HostActiveTaskPO {
+  string work_order_id = 1;
+  string lot_id = 2;
+  string process_batch_id = 3;
+  string node_id = 4;
+  string equipment_area_batch_id = 5;
+  HostTokenGenerationsPO start_gen = 6;
+  HostEncodedPayloadPO frozen_payload = 7;
+  optional string external_ticket_ref = 8;
+  bool heartbeat_lost = 9;
+  optional string heartbeat_lost_reason = 10;
+}
+
+message HostAuthoritativeGenerationUpdatedPO {
+  HostRotationScopePO scope = 1;
+  int64 new_generation = 2;
+  int64 at_millis = 3;
+}
+
+message HostPrepareRequestedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  string work_order_id = 4;
+  string lot_id = 5;
+  string process_batch_id = 6;
+  string node_id = 7;
+  int64 task_run_epoch = 8;
+  int64 transition_epoch = 9;
+  HostTokenGenerationsPO start_gen = 10;
+  HostEncodedPayloadPO frozen_payload = 11;
+  int64 entered_at_millis = 12;
+}
+
+message HostPrepareSucceededPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostPrepareRejectedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  // 1 = RetrySameStep, 2 = ConfigFixRequired, 3 = HoldForVerification
+  uint32 failure_disposition = 5;
+  int64 at_millis = 6;
+}
+
+message HostStartRequestedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostStartedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  optional string external_ticket_ref = 4;
+  int64 at_millis = 5;
+}
+
+message HostStartFailedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  HostOutboxEntryPO outbox_entry = 5;
+  int64 at_millis = 6;
+}
+
+message HostPauseRequestedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostPausedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostPauseFailedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  bool enter_verification = 5;
+  int64 at_millis = 6;
+}
+
+message HostResumeRequestedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostResumedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostResumeFailedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  HostRejectCodePO code = 4;
+  bool enter_verification = 5;
+  int64 at_millis = 6;
+}
+
+message HostGracefulStopRequestedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostAbortRequestedPO {
+  string equipment_area_batch_id = 1;
+  int64 task_run_epoch = 2;
+  int64 transition_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message HostProcessingCompletedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  int64 transition_epoch = 5;
+  HostOutboxEntryPO outbox_entry = 6;
+  int64 completed_at_millis = 7;
+}
+
+message HostHeartbeatLostPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  string reason = 5;
+  int64 detected_at_millis = 6;
+}
+
+message HostMaterialDepartedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  bool needs_post_conditioning = 5;
+  int64 departed_at_millis = 6;
+}
+
+message HostPostConditioningCompletedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  string equipment_area_batch_id = 3;
+  int64 task_run_epoch = 4;
+  int64 completed_at_millis = 5;
+}
+
+message HostFeedbackAckedPO {
+  string process_batch_id = 1;
+  string feedback_id = 2;
+  int64 acked_at_millis = 3;
+}
+
+message HostPassivationRecordedPO {
+  string equipment_id = 1;
+  string area_id = 2;
+  // 1 = Retryable, 2 = Harmless, 3 = DangerousKeepAlive
+  uint32 disposition = 3;
+  string detail_code = 4;
+  bool kept_alive = 5;
+  int64 at_millis = 6;
+}
+
+message EquipmentHostEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    HostAuthoritativeGenerationUpdatedPO auth_generation_updated = 2;
+    HostPrepareRequestedPO prepare_requested = 3;
+    HostPrepareSucceededPO prepare_succeeded = 4;
+    HostPrepareRejectedPO prepare_rejected = 5;
+    HostStartRequestedPO start_requested = 6;
+    HostStartedPO started = 7;
+    HostStartFailedPO start_failed = 8;
+    HostPauseRequestedPO pause_requested = 9;
+    HostPausedPO paused = 10;
+    HostPauseFailedPO pause_failed = 11;
+    HostResumeRequestedPO resume_requested = 12;
+    HostResumedPO resumed = 13;
+    HostResumeFailedPO resume_failed = 14;
+    HostGracefulStopRequestedPO graceful_stop_requested = 15;
+    HostAbortRequestedPO abort_requested = 16;
+    HostProcessingCompletedPO processing_completed = 17;
+    HostHeartbeatLostPO heartbeat_lost = 18;
+    HostMaterialDepartedPO material_departed = 19;
+    HostPostConditioningCompletedPO post_conditioning_completed = 20;
+    HostFeedbackAckedPO feedback_acked = 21;
+    HostPassivationRecordedPO passivation_recorded = 22;
+  }
+}
+
+message EquipmentHostStatePO {
+  uint32 schema_version = 1;
+  string equipment_id = 2;
+  string area_id = 3;
+  // 1=Idle, 2=Preparing, 3=Ready, 4=Starting, 5=Running,
+  // 6=Pausing, 7=Paused, 8=Resuming, 9=Stopping, 10=Aborting
+  uint32 execution_state = 4;
+  // 1=Available, 2=Occupied, 3=StoppedAwaitingUnload, 4=PostConditioning
+  uint32 occupancy_phase = 5;
+  optional string active_area_batch_id = 6;
+  int64 task_run_epoch = 7;
+  bool epoch_valid = 8;
+  int64 transition_epoch = 9;
+  int64 system_gen = 10;
+  map<string, int64> work_order_gens = 11;
+  map<string, int64> lot_gens = 12;
+  map<string, int64> area_gens = 13;
+  optional HostActiveTaskPO active_task = 14;
+  optional HostProvenanceAnchorPO provenance_anchor = 15;
+  repeated HostMomentKeyPO applied_departures = 16;
+  repeated HostMomentKeyPO applied_conditionings = 17;
+  repeated HostOutboxEntryPO pending_outbox = 18;
+  bool keep_alive_alert = 19;
+}
