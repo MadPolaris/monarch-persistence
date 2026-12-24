@@ -84,7 +84,7 @@ function render(d){
  html+='<h2>git 工作区</h2><pre>'+(d.git.join('\\n')||'干净')+'</pre>';
  // per-slice stats from audit
  html+='<h2>每切片统计（audit 汇总）</h2><table><tr><th>切片</th><th>状态</th><th>worker 次</th><th>reviewer 次</th><th>gate 次/过</th><th>耗时 min</th><th>未缓存输入</th><th>缓存读</th><th>输出</th><th>超时/配额</th></tr>';
- for(const s of d.slices){const ev=d.audit.filter(a=>a.slice_id===s.id);
+ for(const s of d.slices){const ev=d.audit.filter(a=>a.slice_id===s.id&&a.event!=='start');
   const sum=(f)=>ev.reduce((x,a)=>x+(f(a)||0),0);
   html+='<tr><td>'+s.id+'</td><td>'+s.status+'</td><td>'+ev.filter(a=>a.phase==='worker').length+'</td><td>'+ev.filter(a=>a.phase==='reviewer').length+'</td><td>'+ev.filter(a=>a.phase==='gate').length+'/'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'</td><td>'+min(sum(a=>a.elapsed_sec))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td>'+ev.filter(a=>a.rc===124).length+'/'+ev.filter(a=>a.rc===3).length+'</td></tr>'}
  html+='</table><div class=dim>注：audit 只保留最近 80 条汇总，早期切片可能低估。</div>';

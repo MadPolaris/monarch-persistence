@@ -662,7 +662,7 @@ def load_round_feedback(slice_id: str) -> list[dict[str, Any]]:
     return items
 
 
-def load_slice_audit(slice_id: str) -> list[dict[str, Any]]:
+def load_slice_audit(slice_id: str, include_start: bool = False) -> list[dict[str, Any]]:
     if not AUDIT_LOG_FILE.exists():
         return []
     rows: list[dict[str, Any]] = []
@@ -672,6 +672,8 @@ def load_slice_audit(slice_id: str) -> list[dict[str, Any]]:
         try:
             obj = json.loads(line)
             if obj.get("slice_id") == slice_id:
+                if not include_start and obj.get("event") == "start":
+                    continue
                 rows.append(obj)
         except json.JSONDecodeError:
             continue
@@ -1812,6 +1814,7 @@ def run_agent(
             append_audit(
                 {
                     "phase": "auth_failover",
+                    "event": "done",
                     "log_tag": log_tag,
                     "from_slot": slot["slot_id"],
                     "from_fp": slot["fingerprint"],
@@ -1932,6 +1935,19 @@ def run_stage(
         all_ok = True
         pre_summaries: list[str] = []
         for g in gates:
+            _, pre_rendered_gate, _ = expand_gate_template(g, slice_obj, stage_name)
+            append_audit(
+                {
+                    "slice_id": slice_obj["id"],
+                    "profile": profile_name,
+                    "stage": stage_name,
+                    "phase": "pre_gate_baseline",
+                    "attempt": 0,
+                    "event": "start",
+                    "gate": pre_rendered_gate,
+                },
+                dry_run=dry_run,
+            )
             ok, g_out, g_elapsed, rendered_gate = run_gate(
                 g, slice_obj, stage_name, gate_timeout, dry_run
             )
@@ -1942,6 +1958,7 @@ def run_stage(
                     "stage": stage_name,
                     "phase": "pre_gate_baseline",
                     "attempt": 0,
+                    "event": "done",
                     "gate": rendered_gate,
                     "ok": ok,
                     "elapsed_sec": round(g_elapsed, 2),
@@ -2011,6 +2028,19 @@ def run_stage(
                 full_worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
 
             protected_before = {} if dry_run else snapshot_protected_files(stage_name)
+            append_audit(
+                {
+                    "slice_id": slice_obj["id"],
+                    "profile": profile_name,
+                    "stage": stage_name,
+                    "phase": "worker",
+                    "attempt": attempt,
+                    "event": "start",
+                    "model": model,
+                    "resumed": bool(active_conv_id),
+                },
+                dry_run=dry_run,
+            )
             rc, worker_out, w_elapsed, w_meta = run_agent(
                 config=config,
                 model=model,
@@ -2038,6 +2068,7 @@ def run_stage(
                 "stage": stage_name,
                 "phase": "worker",
                 "attempt": attempt,
+                "event": "done",
                 "model": model,
                 "resumed": bool(active_conv_id),
                 "conversation_id": w_meta.get("conversation_id"),
@@ -2093,6 +2124,19 @@ def run_stage(
         gate_summaries: list[str] = list(pre_gate_passed_summaries) if skip_gate_run and pre_gate_passed_summaries else []
         if not skip_gate_run:
             for g in gates:
+                _, gate_start_label, _ = expand_gate_template(g, slice_obj, stage_name)
+                append_audit(
+                    {
+                        "slice_id": slice_obj["id"],
+                        "profile": profile_name,
+                        "stage": stage_name,
+                        "phase": "gate",
+                        "attempt": attempt,
+                        "event": "start",
+                        "gate": gate_start_label,
+                    },
+                    dry_run=dry_run,
+                )
                 ok, g_out, g_elapsed, rendered_gate = run_gate(
                     g, slice_obj, stage_name, gate_timeout, dry_run
                 )
@@ -2103,6 +2147,7 @@ def run_stage(
                         "stage": stage_name,
                         "phase": "gate",
                         "attempt": attempt,
+                        "event": "done",
                         "gate": rendered_gate,
                         "ok": ok,
                         "elapsed_sec": round(g_elapsed, 2),
@@ -2155,6 +2200,18 @@ def run_stage(
                     "abandoned refactors, or missing edge-case coverage.",
                 ),
             )
+        append_audit(
+            {
+                "slice_id": slice_obj["id"],
+                "profile": profile_name,
+                "stage": stage_name,
+                "phase": "reviewer",
+                "attempt": attempt,
+                "event": "start",
+                "model": reviewer_model,
+            },
+            dry_run=dry_run,
+        )
         r_rc, review_out, r_elapsed, r_meta = run_agent(
             config=config,
             model=reviewer_model,
@@ -2176,6 +2233,7 @@ def run_stage(
             "stage": stage_name,
             "phase": "reviewer",
             "attempt": attempt,
+            "event": "done",
             "model": reviewer_model,
             "conversation_id": r_meta.get("conversation_id"),
             "rc": r_rc,
@@ -2286,6 +2344,18 @@ def run_ring5_retrospective(
         f"({model}, accumulated_feedback={len(feedback_items)})...",
         "STAGE",
     )
+    append_audit(
+        {
+            "slice_id": slice_obj["id"],
+            "profile": profile_name,
+            "stage": "ring5_retro",
+            "phase": "retrospective",
+            "attempt": 1,
+            "event": "start",
+            "model": model,
+        },
+        dry_run=dry_run,
+    )
     rc, retro_out, elapsed, retro_meta = run_agent(
         config=config,
         model=model,
@@ -2308,6 +2378,7 @@ def run_ring5_retrospective(
         "stage": "ring5_retro",
         "phase": "retrospective",
         "attempt": 1,
+        "event": "done",
         "model": model,
         "conversation_id": retro_meta.get("conversation_id"),
         "rc": rc,
@@ -2655,6 +2726,7 @@ def cmd_approve(args: argparse.Namespace) -> None:
                 "slice_id": args.slice_id,
                 "stage": gate,
                 "phase": "human_approve",
+                "event": "done",
                 "note": args.note or "",
                 "new_status": target["status"],
             },

@@ -195,6 +195,143 @@ class TestMonarchPipelineHardening(unittest.TestCase):
                 self.assertTrue(cfg_p.exists())
                 self.assertFalse((td_path / "config.json.gateway").exists())
 
+    def test_audit_start_and_done_events_and_stats_parity(self) -> None:
+        """Acceptance probe: start event lands on disk before phase finishes; stats parity holds."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            audit_file = td_path / "audit.jsonl"
+            feedback_file = td_path / "feedback.md"
+            cfg_file = td_path / "pipeline_config.json"
+            guardrail_file = td_path / "AGENTS.md"
+            prompt_file = td_path / "prompt.md"
+            cfg_file.write_text("{}", encoding="utf-8")
+            guardrail_file.write_text("# Guardrails\n", encoding="utf-8")
+            prompt_file.write_text("# Prompt\n", encoding="utf-8")
+
+            observed_before_finish: list[tuple[str, list[dict]]] = []
+
+            def read_audit_rows() -> list[dict]:
+                if not audit_file.exists():
+                    return []
+                return [
+                    json.loads(line)
+                    for line in audit_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+
+            def fake_run_agent(*args, **kwargs):
+                is_reviewer = kwargs.get("is_reviewer", False)
+                phase = "reviewer" if is_reviewer else "worker"
+                rows = read_audit_rows()
+                observed_before_finish.append((phase, rows))
+                # Verify start event for this phase is ALREADY on disk before completion
+                self.assertTrue(rows, f"Expected start event on disk before {phase} finished")
+                self.assertEqual(rows[-1]["phase"], phase)
+                self.assertEqual(rows[-1]["event"], "start")
+                self.assertNotIn("elapsed_sec", rows[-1])
+                if is_reviewer:
+                    return 0, "VERDICT: APPROVE\n", 12.5, {"conversation_id": "rev-1"}
+                return 0, "worker done", 34.5, {"conversation_id": "wrk-1"}
+
+            def fake_run_gate(gate_spec, slice_obj, stage_name, timeout_sec, dry_run):
+                rows = read_audit_rows()
+                observed_before_finish.append((rows[-1]["phase"], rows))
+                self.assertEqual(rows[-1]["event"], "start")
+                self.assertNotIn("elapsed_sec", rows[-1])
+                if rows[-1]["phase"] == "pre_gate_baseline":
+                    return False, "baseline gap", 5.2, "echo gate"
+                return True, "ok", 8.3, "echo gate"
+
+            slice_obj = {"id": "W-TEST-01", "title": "Probe", "slice_spec": "ProbeSpec"}
+            profile_cfg = {
+                "stages": {
+                    "harden": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "guardrails_files": [str(guardrail_file)],
+                        "worker_models": ["gemini-4-neon-high"],
+                        "reviewer_model": "gemini-4-neon-high",
+                        "max_retries": 1,
+                        "gate_timeout_sec": 60,
+                        "pre_gate_baseline": True,
+                        "gates": ["echo gate"],
+                    }
+                }
+            }
+            config = {"agent": {"resume_worker_sessions": False}, "git": {"auto_commit": False}}
+
+            with mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file), mock.patch.object(
+                mp, "FEEDBACK_FILE", feedback_file
+            ), mock.patch.object(mp, "CONFIG_FILE", cfg_file), mock.patch.object(
+                mp, "snapshot_protected_files", return_value={}
+            ), mock.patch.object(
+                mp, "collect_cross_repo_diff", return_value="diff"
+            ), mock.patch.object(
+                mp, "run_agent", side_effect=fake_run_agent
+            ), mock.patch.object(
+                mp, "run_gate", side_effect=fake_run_gate
+            ):
+                outcome, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    profile_cfg=profile_cfg,
+                    stage_name="harden",
+                    config=config,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+                self.assertEqual(outcome, "ok", err)
+
+                all_rows = read_audit_rows()
+                # 4 phases (pre_gate_baseline, worker, gate, reviewer) x (start + done) = 8 rows
+                self.assertEqual(len(all_rows), 8)
+                self.assertEqual(
+                    [(r["phase"], r["event"]) for r in all_rows],
+                    [
+                        ("pre_gate_baseline", "start"),
+                        ("pre_gate_baseline", "done"),
+                        ("worker", "start"),
+                        ("worker", "done"),
+                        ("gate", "start"),
+                        ("gate", "done"),
+                        ("reviewer", "start"),
+                        ("reviewer", "done"),
+                    ],
+                )
+                for r in all_rows:
+                    self.assertIn("ts", r)
+                    self.assertEqual(r["slice_id"], "W-TEST-01")
+                    self.assertEqual(r["stage"], "harden")
+                    if r["event"] == "start":
+                        self.assertNotIn("elapsed_sec", r)
+                    else:
+                        self.assertIn("elapsed_sec", r)
+
+                # Default load_slice_audit excludes start rows; include_start=True returns all 8
+                done_only = mp.load_slice_audit("W-TEST-01")
+                self.assertEqual(len(done_only), 4)
+                self.assertEqual(len(mp.load_slice_audit("W-TEST-01", include_start=True)), 8)
+
+                # Replay stats parity: new audit (start+done, filtered by event!='start') == legacy (done-only without event)
+                legacy_rows = [{k: v for k, v in r.items() if k != "event"} for r in done_only]
+
+                def compute_stats(rows: list[dict]) -> dict:
+                    ev = [a for a in rows if a.get("slice_id") == "W-TEST-01" and a.get("event") != "start"]
+                    return {
+                        "workerRuns": sum(1 for a in ev if a.get("phase") == "worker"),
+                        "reviewerRuns": sum(1 for a in ev if a.get("phase") == "reviewer"),
+                        "gateRuns": sum(1 for a in ev if a.get("phase") == "gate"),
+                        "gatePass": sum(1 for a in ev if a.get("phase") == "gate" and a.get("ok")),
+                        "elapsed": round(sum(a.get("elapsed_sec") or 0 for a in ev), 2),
+                    }
+
+                self.assertEqual(compute_stats(all_rows), compute_stats(legacy_rows))
+                self.assertEqual(
+                    compute_stats(all_rows),
+                    {"workerRuns": 1, "reviewerRuns": 1, "gateRuns": 1, "gatePass": 1, "elapsed": 60.5},
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
