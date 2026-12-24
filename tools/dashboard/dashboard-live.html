@@ -614,8 +614,10 @@ async function upd(){try{const d=await(await fetch('/api')).json();
      if(l.startsWith('== ')){n.style.fontWeight='700';l=l.slice(3)} if(leaf.length>1){const parts=l.split(/\s{2,}/);leaf.forEach((e,i)=>e.textContent=i<leaf.length-1?(parts[i]||''):parts.slice(i).join('  '))}else if(leaf.length)leaf[0].textContent=l;else n.textContent=l;
      box.appendChild(n)})};
   panel('Running processes',(d.procs||[]).map(l=>{const p=l.trim().split(/\s+/);return 'pid '+p[1]+'  '+p.slice(10).join(' ')}));
-  panel('Recently changed',(d.recent||[]).map(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);return m?m[2]+'  '+m[1]:l}));
-  panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)));
+  {const tm={};(d.recent||[]).forEach(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);if(m)tm[m[2]]=m[1]});
+   panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)+'  '+(tm[l.slice(3)]||'—')).sort((a,b)=>(b.split('  ')[2]||'').localeCompare(a.split('  ')[2]||'')));
+   const rh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recently changed'));
+   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c)c.style.display='none'}}
   panel('Skills',d.skills||[]);
   {const els=[...document.querySelectorAll('h2')].filter(e=>e.textContent.trim()==='Toolchain commits');
    if(els.length){let card=els[0];let hops=0;while(card&&hops<8&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
