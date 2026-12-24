@@ -299,6 +299,16 @@ function main() {
   if (fs.existsSync(TYPES_PATH)) {
     const typesJson = JSON.parse(fs.readFileSync(TYPES_PATH, "utf8"));
     for (const [aggName, aggDef] of Object.entries(typesJson.aggregates ?? {})) {
+      if (aggDef && (aggDef.role === "readside" || aggDef.role === "ui")) {
+        const forbiddenEvents = aggDef.events ?? [];
+        if (forbiddenEvents.length > 0) {
+          fail(
+            "READSIDE_FORBIDDEN_JOURNAL_EVENT",
+            `monarch_types.json (${aggName}, role=${aggDef.role}) MUST NOT emit journal events (found: ${forbiddenEvents.join(", ")}).`
+          );
+        }
+        continue;
+      }
       const prefix = AGGREGATE_PREFIX[aggName];
       if (!prefix) {
         fail("TYPES_UNKNOWN_AGGREGATE", `monarch_types.json declares unknown aggregate '${aggName}'.`);

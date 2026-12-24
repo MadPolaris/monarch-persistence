@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 
-const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
+const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice", "readside"];
 
 function discoverProductionTargets(cwd) {
   const results = [];

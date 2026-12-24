@@ -112,7 +112,7 @@ fail_if_grep_matches() {
 collect_v4_main_files() {
   local files=()
   shopt -s nullglob
-  for d in equipment controlplane workorder lot slice; do
+  for d in equipment controlplane workorder lot slice readside; do
     if [[ -d "src/main/scala/net/imadz/monarch/persistence/${d}" ]]; then
       while IFS= read -r f; do
         files+=("$f")
@@ -127,7 +127,7 @@ collect_v4_main_files() {
 
 collect_v4_test_dirs() {
   local dirs=()
-  for d in equipment controlplane workorder lot slice; do
+  for d in equipment controlplane workorder lot slice readside e2e; do
     if [[ -d "src/test/scala/net/imadz/monarch/persistence/${d}" ]]; then
       dirs+=("src/test/scala/net/imadz/monarch/persistence/${d}")
     fi
@@ -351,7 +351,7 @@ run_tier1() {
 
 collect_v4_test_patterns() {
   local scope_pkgs="$1" # optional space-separated list of v4 subpackages
-  local dirs=(equipment controlplane workorder lot slice)
+  local dirs=(equipment controlplane workorder lot slice readside e2e)
   if [[ -n "${scope_pkgs}" ]]; then
     read -r -a dirs <<< "${scope_pkgs}"
   fi
@@ -371,7 +371,7 @@ discover_changed_v4_packages() {
   local pkgs=()
   local changed_files
   changed_files="$({ git diff --name-only "${base_ref}" 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u)"
-  for d in equipment controlplane workorder lot slice; do
+  for d in equipment controlplane workorder lot slice readside e2e; do
     if printf '%s\n' "${changed_files}" | grep -qE "^src/(main|test)/scala/net/imadz/monarch/persistence/${d}/"; then
       pkgs+=("${d}")
     fi

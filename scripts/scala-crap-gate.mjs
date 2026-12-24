@@ -20,6 +20,7 @@ const V4_EXACT_DIRS = [
   "src/main/scala/net/imadz/monarch/persistence/workorder",
   "src/main/scala/net/imadz/monarch/persistence/lot",
   "src/main/scala/net/imadz/monarch/persistence/slice",
+  "src/main/scala/net/imadz/monarch/persistence/readside",
 ];
 
 function discoverV4Targets(cwd) {

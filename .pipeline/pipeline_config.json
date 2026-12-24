@@ -74,6 +74,10 @@
     "commit_prefix": "pipeline",
     "extra_diff_repos": [
       {
+        "label": "knowledge_base/monarch/slice_specs/wave_2b2 (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/wave_2b2"
+      },
+      {
         "label": "knowledge_base/monarch/slice_specs/wave_2b1 (parent repo, read-only diff — never auto-committed)",
         "path": "../knowledge_base/monarch/slice_specs/wave_2b1"
       },

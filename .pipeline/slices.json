@@ -318,5 +318,285 @@
       "harden": 1
     },
     "worker_session_usage": {}
+  },
+  {
+    "id": "W2b2-00",
+    "slice_kind": "spec",
+    "profile": "readside-backend",
+    "stages": [
+      "specify"
+    ],
+    "title": "Wave 2b2 Stage 1 Spec Lock (monarch-readside Projection, I-1..I-10, 10+1 Read-Only API/SSE & Monitor UI Mode State Machine)",
+    "status": "pending",
+    "depends_on": [
+      "W2b1-03"
+    ],
+    "slice_spec": "ReadSide*EarsContractSpec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.1",
+      "REQ-3.2",
+      "REQ-3.3",
+      "REQ-3.4",
+      "REQ-3.6",
+      "REQ-3.8",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.3",
+      "REQ-5.1",
+      "REQ-5.4",
+      "REQ-6.2",
+      "REQ-6.3"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-01",
+      "R-02",
+      "R-10",
+      "R-12",
+      "R-13",
+      "R-14",
+      "R-15",
+      "R-16",
+      "R-17",
+      "R-18",
+      "R-19"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "../knowledge_base/monarch/slice_specs/monarch_types.json",
+      "../knowledge_base/monarch/slice_specs/wave_2b2/*.ears",
+      "src/test/scala/net/imadz/monarch/persistence/readside/*EarsContractSpec.scala"
+    ],
+    "ears_focus": "Wave 2b2 Stage 1 EARS (130-180 rules): declare readside/ui aggregates in monarch_types.json with role='readside'|'ui' and events=[] (strictly read-only, zero journal writes); model ReadSideProjection (ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE/SEQUENCE_GAP fail-closed halt, 4 read tables + 2 cross-cutting + split-merge edge fold, I-1..I-10 invariant halt, SQLite WAL SPI blue-green rebuild), ReadSideApi (10+1 read-only endpoints, router zero-write 405, MonitorReadOnly token isolation, SSE lastSeenSeq/SNAPSHOT_REQUIRED/slow-client fallback, timeline mandatory filter), and MonitorUi (LIVE|REPLAY mutual exclusion, ReadOnly|Control authz, 6 mandatory fixes, 15m/60m escalation never auto-release); commit knowledge_base/monarch before emitting locked 4-step Contract TCKs (R-16); populate ears_files in .pipeline/slices.json across W2b2-00/01/02/04 (W2b2-03 slice_kind='e2e' keeps ears_files=[]).",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b2-01",
+    "slice_kind": "rules",
+    "profile": "readside-backend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "monarch-readside Projection Engine, I-1..I-10 Invariant Validator & SQLite WAL Store SPI (W2b2-T2 Core)",
+    "status": "pending",
+    "depends_on": [
+      "W2b2-00"
+    ],
+    "slice_spec": "ReadSideProjection*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSideProjection",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.4",
+      "REQ-3.6",
+      "REQ-3.8",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.3",
+      "REQ-5.4",
+      "REQ-6.2",
+      "REQ-6.3"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-01",
+      "R-02",
+      "R-10",
+      "R-14",
+      "R-15",
+      "R-17",
+      "R-18"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/readside/ProjectionEnvelope.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/InvariantValidator.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideStoreSpi.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/SqliteReadSideStore.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/JournalEnvelopeAdapter.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideProjectionSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/SqliteReadSideStoreSpec.scala"
+    ],
+    "ears_focus": "ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE & SEQUENCE_GAP fail-closed halt, 63-event pure fold into 4 read tables + TimelineView(30d configurable) + InvariantViolationView + SplitMergeEdge/BranchView, independent I-1..I-10 validator, SQLite WAL SPI with atomic blue-green file switch rebuild.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b2-02",
+    "slice_kind": "infra",
+    "profile": "readside-backend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "monarch-readside 10+1 Read-Only REST & SSE Observable API + Authz/Bootstrap Isolation (W2b2-T2 Protocol)",
+    "status": "pending",
+    "depends_on": [
+      "W2b2-01"
+    ],
+    "slice_spec": "ReadSideHttp*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-5.1",
+      "REQ-5.4"
+    ],
+    "anti_regression": [
+      "R-10",
+      "R-15",
+      "R-17",
+      "R-19"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideSseHub.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideServer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutesSpec.scala"
+    ],
+    "ears_focus": "10+1 strictly read-only HTTP/SSE endpoints (zero write routes), MonitorReadOnly token authz isolation, SSE full-row patch + lastSeenSeq catch-up + snapshot-required gap + slow-client fallback without stalling projection, mandatory timeline filter, R-19 bounded HTTP executor & maxBodyBytes, co-located/standalone server bootstrap.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b2-03",
+    "slice_kind": "e2e",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Dual-Scenario Real Akka Persistence E2E (Bank 6-Area + Fab Etch) & Backend Positive/Negative Acceptance Probes (W2b2-T1 + Backend T4)",
+    "status": "pending",
+    "depends_on": [
+      "W2b2-02"
+    ],
+    "slice_spec": "Wave2b2E2e*Spec",
+    "tier2_extra_args": "--allow-empty",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.1",
+      "REQ-3.4",
+      "REQ-3.8",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.3",
+      "REQ-5.4",
+      "REQ-6.2",
+      "REQ-6.3"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-01",
+      "R-02",
+      "R-10",
+      "R-14",
+      "R-15",
+      "R-17",
+      "R-18",
+      "R-19"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/test/scala/net/imadz/monarch/persistence/e2e/Wave2b2BankSixAreaE2eSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/e2e/Wave2b2FabEtchE2eSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/e2e/Wave2b2ReadSideProbesSpec.scala"
+    ],
+    "ears_focus": "Real Akka Persistence E2E strictly via PipelineFlowFacade (Bank 6-Area) & ConstrainedFlowFacade (Fab Etch), 63-event P0 alignment & 5 provenance anchors, exact full-value positive/negative probes (replay==incremental, kill-process resume, 60s lastSeenSeq catch-up, conservation/unknown-event/gap halt, BREAKPOINT_HOLD_NOT_FOUND, zero-item PB reject, slow SSE client fallback) + isomorphic REPLAY fixture export.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b2-04",
+    "slice_kind": "ui",
+    "profile": "monitor-frontend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "4K Monitoring & Control Unified Frontend (Segments A+B) + L0/L1 Split-Merge Timeline & UI Probes (W2b2-T3 + UI T4)",
+    "status": "pending",
+    "depends_on": [
+      "W2b2-03"
+    ],
+    "slice_spec": "monitor-ui",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-5.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-10",
+      "R-19"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "monitor-ui/package.json",
+      "monitor-ui/src/App.tsx",
+      "monitor-ui/src/state/monitorStore.ts",
+      "monitor-ui/src/components/TopConservationBar.tsx",
+      "monitor-ui/src/components/WorkOrderPanel.tsx",
+      "monitor-ui/src/components/RouteAndControlPanel.tsx",
+      "monitor-ui/src/components/EquipmentAreasPanel.tsx",
+      "monitor-ui/src/components/SplitMergeDrawer.tsx",
+      "monitor-ui/src/components/TimelineDrawer.tsx"
+    ],
+    "ears_focus": "Vite+TS+React+Tailwind+Vitest+Playwright 4K single-screen 4-module UI (segments A+B), 6 mandatory fixes (live I-1 d, LIVE|REPLAY mutual exclusion, DEV single-source, BATCH QTY > 0, CONWIP with pendingBreakpoint, HistorySummary same-source timestamps), 5 missing items (search/filter/pagination, projection honesty UI, InvariantViolationView, FDC placeholder, ReadOnly<->Control mode switch with separate authz & audit), L0 sparkline + L1 EVENT-ORDER/ITEMS split-merge drawer, zero business words scan = 0.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
   }
 ]

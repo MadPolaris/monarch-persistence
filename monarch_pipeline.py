@@ -811,6 +811,11 @@ def validate_slices_schema(slices: Any, source_label: str = ".pipeline/slices.js
             for x in ef:
                 if x.startswith("/") or ".." in pathlib.Path(x).parts or x.endswith(".zh.ears"):
                     raise ValueError(f"{source_label}[{idx}] ({sid}): invalid ears_files entry {x!r}")
+        valid_kinds = {"spec", "rules", "infra", "e2e", "ui"}
+        if "slice_kind" in s and s["slice_kind"] is not None:
+            if s["slice_kind"] not in valid_kinds:
+                raise ValueError(f"{source_label}[{idx}] ({sid}): invalid 'slice_kind' {s['slice_kind']!r}")
+        s.setdefault("slice_kind", None)
         s.setdefault("ears_files", [])
         s.setdefault("profile", None)
         s.setdefault("slice_spec", "")
@@ -896,8 +901,11 @@ def validate_slice_ears_files(
 ) -> list[str]:
     """Fail-closed validation of a slice's explicit ears_files manifest against disk, R-16 git HEAD, and locked TCK headers."""
     sid = slice_obj.get("id", "<unknown>")
+    slice_kind = slice_obj.get("slice_kind")
     ears_files = slice_obj.get("ears_files")
     errors: list[str] = []
+    if slice_kind == "e2e" and (not ears_files):
+        return errors
     if not isinstance(ears_files, list) or len(ears_files) == 0:
         errors.append(f"[{sid}] EARS_FILES_EMPTY: slice must declare a non-empty 'ears_files' list in .pipeline/slices.json.")
         return errors
