@@ -41,7 +41,32 @@
     ],
     "pass_assembled_via_stdin": true,
     "timeout_sec": 1200,
-    "env": {}
+    "env": {},
+    "auth_failover": {
+      "$comment": "Zero-restart, zero-exposure Personal-first -> Tenant 5-Key automatic quota failover. Secrets are NEVER stored here or in logs/state; keys are loaded in-memory from keys_file / zshrc_fallback and injected only into child subprocess env.",
+      "enabled": true,
+      "primary_mode": "personal",
+      "use_no_server": true,
+      "personal_settings": {
+        "modelProvider": ""
+      },
+      "personal_unset_env": [
+        "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_MODEL"
+      ],
+      "tenant_settings": {
+        "modelProvider": "gemini"
+      },
+      "target_env_var": "GEMINI_API_KEY",
+      "extra_env_from_zshrc": [
+        "GOOGLE_GEMINI_BASE_URL"
+      ],
+      "keys_file": "~/.config/monarch_pipeline/gemini_keys.env",
+      "zshrc_fallback": "~/.zshrc",
+      "default_cooldown_sec": 3600,
+      "insufficient_quota_cooldown_sec": 21600
+    }
   },
   "git": {
     "require_clean_worktree": true,

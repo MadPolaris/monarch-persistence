@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -62,8 +63,14 @@ FEEDBACK_FILE = PIPELINE_DIR / "feedback.md"
 ROUND_FEEDBACK_DIR = PIPELINE_DIR / "round_feedback"
 RETRO_DIR = PIPELINE_DIR / "retro"
 RUNTIME_DIR = PIPELINE_DIR / "runtime"
+KEY_POOL_STATE_FILE = RUNTIME_DIR / "key_pool_state.json"
 LOGS_DIR = PIPELINE_DIR / "logs"
 AUDIT_LOG_FILE = LOGS_DIR / "audit.jsonl"
+
+GEMINI_CONFIG_FILE = pathlib.Path.home() / ".gemini" / "config" / "config.json"
+GEMINI_SETTINGS_FILE = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+
+_ACTIVE_SECRET_VALUES: set[str] = set()
 
 STAGES_ORDER = ("specify", "code", "harden")
 VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(APPROVE|REJECT)\s*$", re.IGNORECASE)
@@ -113,6 +120,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pass_assembled_via_stdin": True,
         "timeout_sec": 900,
         "env": {},
+        "auth_failover": {
+            "enabled": True,
+            "primary_mode": "personal",
+            "use_no_server": True,
+            "personal_settings": {"modelProvider": ""},
+            "personal_unset_env": ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GEMINI_MODEL"],
+            "tenant_settings": {"modelProvider": "gemini"},
+            "target_env_var": "GEMINI_API_KEY",
+            "extra_env_from_zshrc": ["GOOGLE_GEMINI_BASE_URL"],
+            "keys_file": "~/.config/monarch_pipeline/gemini_keys.env",
+            "zshrc_fallback": "~/.zshrc",
+            "default_cooldown_sec": 3600,
+            "insufficient_quota_cooldown_sec": 21600,
+        },
     },
     "git": {
         "require_clean_worktree": True,
@@ -422,7 +443,41 @@ def use_color() -> bool:
     return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 
+def register_secrets(values: list[str]) -> None:
+    for v in values:
+        if v and len(v) >= 8:
+            _ACTIVE_SECRET_VALUES.add(v)
+
+
+def redact_secrets(text: str, extra_secrets: Optional[list[str]] = None) -> str:
+    if not text:
+        return text
+    secrets = set(_ACTIVE_SECRET_VALUES)
+    if extra_secrets:
+        for s in extra_secrets:
+            if s and len(s) >= 8:
+                secrets.add(s)
+    if not secrets:
+        return text
+    redacted = text
+    for sec in sorted(secrets, key=len, reverse=True):
+        if sec in redacted:
+            redacted = redacted.replace(sec, "[REDACTED_API_KEY]")
+    return redacted
+
+
+def _redact_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        return [_redact_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v) for k, v in obj.items()}
+    return obj
+
+
 def log(msg: str, level: str = "INFO") -> None:
+    msg = redact_secrets(str(msg))
     ts = dt.datetime.now().strftime("%H:%M:%S")
     prefix = f"[{ts}] [{level}]"
     if use_color():
@@ -460,7 +515,7 @@ def atomic_write_json(path: pathlib.Path, data: Any) -> None:
 
 def append_jsonl(path: pathlib.Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(), **record}
+    payload = _redact_obj({"ts": dt.datetime.now(dt.timezone.utc).isoformat(), **record})
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
@@ -599,9 +654,13 @@ def run_subprocess(
     timeout_sec: int,
     stdin_text: Optional[str] = None,
     extra_env: Optional[dict[str, str]] = None,
+    unset_env: Optional[list[str]] = None,
 ) -> tuple[int, str, str, float]:
     """Run subprocess in its own process group with clean timeout kill."""
     env = os.environ.copy()
+    if unset_env:
+        for k in unset_env:
+            env.pop(k, None)
     if extra_env:
         env.update(extra_env)
 
@@ -892,6 +951,264 @@ def run_gate(
 
 
 # =============================================================================
+# Zero-Restart, Zero-Exposure Auth Failover (Personal Primary -> Tenant Key Pool)
+# =============================================================================
+
+QUOTA_ERROR_PATTERNS = (
+    re.compile(r"insufficient_user_quota", re.IGNORECASE),
+    re.compile(r"pre-consume quota failed", re.IGNORECASE),
+    re.compile(r"RESOURCE_EXHAUSTED", re.IGNORECASE),
+    re.compile(r"Individual quota reached", re.IGNORECASE),
+    re.compile(r"\bquota\s+exceeded\b", re.IGNORECASE),
+    re.compile(r"\brate\s*limit(?:ed|s)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:HTTP|Error|Status|code)\s*[:=]?\s*429\b", re.IGNORECASE),
+    re.compile(r"Too Many Requests", re.IGNORECASE),
+)
+RESET_DURATION_RE = re.compile(
+    r"Resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
+    re.IGNORECASE,
+)
+RETRY_AFTER_RE = re.compile(r"retry[-_\s]?after\s*[:=]?\s*(\d+)\s*s?", re.IGNORECASE)
+
+
+def secret_fingerprint(val: str) -> str:
+    if not val:
+        return "none"
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()[:8]
+
+
+def detect_gemini_config_mode() -> tuple[str, dict[str, Any]]:
+    """Detect whether ~/.gemini/config/config.json is currently in 'gateway' or 'personal' mode."""
+    info: dict[str, Any] = {
+        "config_exists": GEMINI_CONFIG_FILE.exists(),
+        "settings_exists": GEMINI_SETTINGS_FILE.exists(),
+        "config_personal_backup": (GEMINI_CONFIG_FILE.parent / "config.json.personal").exists(),
+        "config_gateway_backup": (GEMINI_CONFIG_FILE.parent / "config.json.gateway").exists(),
+        "settings_personal_backup": (GEMINI_SETTINGS_FILE.parent / "settings.json.personal").exists(),
+        "settings_gateway_backup": (GEMINI_SETTINGS_FILE.parent / "settings.json.gateway").exists(),
+        "gateway_enabled": False,
+        "settings_model_provider": None,
+    }
+    if GEMINI_CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(GEMINI_CONFIG_FILE.read_text(encoding="utf-8"))
+            gw = cfg.get("gateway") or {}
+            info["gateway_enabled"] = bool(gw.get("enabled", False))
+        except Exception:
+            pass
+    if GEMINI_SETTINGS_FILE.exists():
+        try:
+            st = json.loads(GEMINI_SETTINGS_FILE.read_text(encoding="utf-8"))
+            info["settings_model_provider"] = st.get("modelProvider")
+        except Exception:
+            pass
+    mode = "gateway" if info["gateway_enabled"] else "personal"
+    return mode, info
+
+
+def _parse_env_assignments_from_file(
+    path: pathlib.Path,
+    target_var: str,
+    extra_vars: list[str],
+    include_commented_target: bool = True,
+) -> tuple[list[tuple[str, bool, str]], dict[str, str]]:
+    """Parse (value, is_active, source_label) for target_var and active values for extra_vars."""
+    found_keys: list[tuple[str, bool, str]] = []
+    extra_found: dict[str, str] = {}
+    if not path.exists():
+        return found_keys, extra_found
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return found_keys, extra_found
+
+    all_vars = [target_var] + list(extra_vars)
+    var_pat = "|".join(re.escape(v) for v in all_vars)
+    line_re = re.compile(rf"^\s*(#?)\s*(?:export\s+)?({var_pat})\s*=\s*(.+)$")
+    for lineno, line in enumerate(lines, 1):
+        m = line_re.match(line)
+        if not m:
+            continue
+        commented = bool(m.group(1))
+        var_name = m.group(2)
+        raw_val = m.group(3).strip()
+        # Strip inline shell comments only if unquoted
+        if not ((raw_val.startswith('"') and raw_val.endswith('"')) or (raw_val.startswith("'") and raw_val.endswith("'"))):
+            raw_val = raw_val.split(" #", 1)[0].strip()
+        val = raw_val.strip().strip('"').strip("'")
+        if not val:
+            continue
+        if var_name == target_var:
+            if commented and not include_commented_target:
+                continue
+            found_keys.append((val, not commented, f"{path.name}:L{lineno}"))
+        elif var_name in extra_vars and not commented and var_name not in extra_found:
+            extra_found[var_name] = val
+    return found_keys, extra_found
+
+
+def load_auth_pool(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str], str]:
+    """Load in-memory auth slots (slot 0 personal if eligible, followed by tenant keys).
+
+    Secrets remain strictly in memory and are immediately registered for log/audit redaction.
+    """
+    af_cfg = config.get("agent", {}).get("auth_failover") or {}
+    disk_mode, _ = detect_gemini_config_mode()
+    if not af_cfg.get("enabled", False):
+        return [], {}, disk_mode
+
+    target_var = str(af_cfg.get("target_env_var", "GEMINI_API_KEY"))
+    extra_var_names = list(af_cfg.get("extra_env_from_zshrc") or ["GOOGLE_GEMINI_BASE_URL"])
+    extra_env: dict[str, str] = {}
+    for ev in extra_var_names:
+        if os.environ.get(ev):
+            extra_env[ev] = os.environ[ev]
+
+    raw_candidates: list[tuple[str, bool, str]] = []
+
+    keys_file_raw = af_cfg.get("keys_file")
+    if keys_file_raw:
+        kf = pathlib.Path(os.path.expanduser(str(keys_file_raw)))
+        k_items, e_items = _parse_env_assignments_from_file(kf, target_var, extra_var_names, include_commented_target=False)
+        raw_candidates.extend(k_items)
+        for k, v in e_items.items():
+            extra_env.setdefault(k, v)
+
+    zshrc_raw = af_cfg.get("zshrc_fallback")
+    if zshrc_raw:
+        zf = pathlib.Path(os.path.expanduser(str(zshrc_raw)))
+        k_items, e_items = _parse_env_assignments_from_file(zf, target_var, extra_var_names, include_commented_target=True)
+        raw_candidates.extend(k_items)
+        for k, v in e_items.items():
+            extra_env.setdefault(k, v)
+
+    # Also include active process env key if not already present
+    env_key = os.environ.get(target_var, "").strip()
+    if env_key:
+        raw_candidates.append((env_key, True, f"env:{target_var}"))
+
+    # Deduplicate while preserving priority: active (uncommented / env) keys first, then commented keys in order
+    dedup: dict[str, tuple[bool, str]] = {}
+    ordered_keys: list[str] = []
+    for val, is_active, src in raw_candidates:
+        if val not in dedup:
+            dedup[val] = (is_active, src)
+            ordered_keys.append(val)
+        elif is_active and not dedup[val][0]:
+            dedup[val] = (True, src)
+
+    active_first = [k for k in ordered_keys if dedup[k][0]] + [k for k in ordered_keys if not dedup[k][0]]
+    register_secrets(active_first)
+
+    slots: list[dict[str, Any]] = []
+    primary_mode = str(af_cfg.get("primary_mode", "personal"))
+    if primary_mode == "personal":
+        slots.append(
+            {
+                "slot_id": "personal",
+                "kind": "personal",
+                "fingerprint": "oauth",
+                "active_in_source": disk_mode == "personal",
+                "eligible": disk_mode == "personal",
+                "ineligible_reason": (
+                    None
+                    if disk_mode == "personal"
+                    else "config.json has gateway.enabled=true; run `auth-mode personal` to enable personal OAuth primary"
+                ),
+                "secret": None,
+                "source": "~/.gemini/config/config.json",
+                "settings": af_cfg.get("personal_settings", {"modelProvider": ""}),
+                "unset_env": list(af_cfg.get("personal_unset_env") or ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GEMINI_MODEL"]),
+                "extra_env": {},
+            }
+        )
+
+    tenant_settings = af_cfg.get("tenant_settings", {"modelProvider": "gemini"})
+    for idx, key_val in enumerate(active_first, 1):
+        is_active, src = dedup[key_val]
+        slot_env = dict(extra_env)
+        slot_env[target_var] = key_val
+        slots.append(
+            {
+                "slot_id": f"tenant#{idx}",
+                "kind": "tenant",
+                "fingerprint": secret_fingerprint(key_val),
+                "active_in_source": is_active,
+                "eligible": True,
+                "ineligible_reason": None,
+                "secret": key_val,
+                "source": src,
+                "settings": tenant_settings,
+                "unset_env": [],
+                "extra_env": slot_env,
+            }
+        )
+
+    return slots, extra_env, disk_mode
+
+
+def load_key_pool_state() -> dict[str, dict[str, Any]]:
+    if not KEY_POOL_STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(KEY_POOL_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("slots"), dict):
+            return data["slots"]
+    except Exception:
+        pass
+    return {}
+
+
+def save_key_pool_state(slots_state: dict[str, dict[str, Any]]) -> None:
+    safe_slots: dict[str, dict[str, Any]] = {}
+    for fp_key, entry in slots_state.items():
+        safe_slots[fp_key] = {
+            "slot_id": entry.get("slot_id"),
+            "kind": entry.get("kind"),
+            "fingerprint": entry.get("fingerprint"),
+            "cooldown_until": entry.get("cooldown_until", 0),
+            "last_error": redact_secrets(str(entry.get("last_error", "")))[:300],
+            "updated_at": entry.get("updated_at"),
+        }
+    atomic_write_json(KEY_POOL_STATE_FILE, {"slots": safe_slots})
+
+
+def is_quota_error(rc: int, text: str, stderr: str, meta: dict[str, Any]) -> bool:
+    if rc == 0:
+        return False
+    combined = "\n".join(
+        [
+            text or "",
+            stderr or "",
+            str(meta.get("error") or ""),
+            str(meta.get("finished_reason") or ""),
+        ]
+    )
+    if "print_timeout" in combined or "DEADLINE_EXCEEDED" in combined:
+        return False
+    return any(pat.search(combined) for pat in QUOTA_ERROR_PATTERNS)
+
+
+def parse_cooldown_seconds(text: str, af_cfg: dict[str, Any]) -> int:
+    m = RESET_DURATION_RE.search(text or "")
+    if m and any(m.groups()):
+        h = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        s = int(m.group(3) or 0)
+        total = h * 3600 + mins * 60 + s
+        if total > 0:
+            return total + 30
+    m2 = RETRY_AFTER_RE.search(text or "")
+    if m2:
+        val = int(m2.group(1))
+        if val > 0:
+            return val + 15
+    if re.search(r"insufficient_user_quota|pre-consume quota failed", text or "", re.IGNORECASE):
+        return int(af_cfg.get("insufficient_quota_cooldown_sec", 21600))
+    return int(af_cfg.get("default_cooldown_sec", 3600))
+
+
+# =============================================================================
 # Agent Invocation & Verdict Parsing
 # =============================================================================
 
@@ -963,33 +1280,11 @@ def run_agent(
     log_tag: str = "agent",
     is_reviewer: bool = False,
     resume_conversation_id: Optional[str] = None,
+    fallback_extra_sections: Optional[list[tuple[str, str]]] = None,
     dry_run: bool = False,
 ) -> tuple[int, str, float, dict[str, Any]]:
     # Reviewers MUST NEVER resume a prior conversation (guarantees zero author blind spots).
     effective_resume_id = None if is_reviewer else resume_conversation_id
-
-    if effective_resume_id:
-        parts = [
-            "# Incremental Fix Turn (Resumed Persistent Stage Worker Session)\n"
-            "You already hold the full role rules, Slice Packet, and single-source guardrails in this conversation.\n"
-            "Address ONLY the new gate/review feedback below cleanly, preserve all previous fixes, and verify the stage gate."
-        ]
-        if extra_sections:
-            for label, body in extra_sections:
-                if body.strip():
-                    parts.append(f"\n---\n## {label}\n\n{body.strip()}")
-        full_text = "\n\n".join(parts) + "\n"
-        assembled_path = RUNTIME_DIR / "assembled_prompt.md"
-        if not dry_run:
-            atomic_write_text(assembled_path, full_text)
-    else:
-        assembled_path, full_text = assemble_prompt(
-            role_prompt_path,
-            context_files,
-            extra_sections,
-            dry_run=dry_run,
-        )
-
     agent_cfg = config["agent"]
     timeout_sec = int(agent_cfg.get("timeout_sec", 1200))
     if is_reviewer and "reviewer_command_template" in agent_cfg:
@@ -998,27 +1293,101 @@ def run_agent(
         template = agent_cfg["worker_command_template"]
     else:
         template = agent_cfg["command_template"]
-
-    cmd = [
-        arg.format(
-            model=model,
-            assembled_prompt_file=str(assembled_path),
-            role_prompt_file=str(role_prompt_path),
-            timeout_sec=timeout_sec,
-        )
-        for arg in template
-    ]
-    if effective_resume_id and cmd:
-        cmd = [cmd[0], "--resume", effective_resume_id] + cmd[1:]
-
     use_stdin = bool(agent_cfg.get("pass_assembled_via_stdin", True))
-    stdin_text = full_text if use_stdin else None
+
+    def build_prompt_and_cmd(
+        resume_id: Optional[str],
+        slot: Optional[dict[str, Any]],
+    ) -> tuple[pathlib.Path, str, list[str]]:
+        if resume_id:
+            parts = [
+                "# Incremental Fix Turn (Resumed Persistent Stage Worker Session)\n"
+                "You already hold the full role rules, Slice Packet, and single-source guardrails in this conversation.\n"
+                "Address ONLY the new gate/review feedback below cleanly, preserve all previous fixes, and verify the stage gate."
+            ]
+            if extra_sections:
+                for label, body in extra_sections:
+                    if body.strip():
+                        parts.append(f"\n---\n## {label}\n\n{body.strip()}")
+            prompt_text = "\n\n".join(parts) + "\n"
+            prompt_path = RUNTIME_DIR / "assembled_prompt.md"
+            if not dry_run:
+                atomic_write_text(prompt_path, prompt_text)
+        else:
+            full_extras = (
+                fallback_extra_sections
+                if (fallback_extra_sections is not None and resume_conversation_id is not None)
+                else extra_sections
+            )
+            prompt_path, prompt_text = assemble_prompt(
+                role_prompt_path,
+                context_files,
+                full_extras,
+                dry_run=dry_run,
+            )
+
+        cmd_list = [
+            arg.format(
+                model=model,
+                assembled_prompt_file=str(prompt_path),
+                role_prompt_file=str(role_prompt_path),
+                timeout_sec=timeout_sec,
+            )
+            for arg in template
+        ]
+        if slot is not None and cmd_list:
+            af_cfg = agent_cfg.get("auth_failover") or {}
+            extra_flags: list[str] = []
+            if af_cfg.get("use_no_server", True) and "--no-server" not in cmd_list:
+                extra_flags.append("--no-server")
+            if slot.get("settings") is not None and "--settings" not in cmd_list:
+                extra_flags.extend(["--settings", json.dumps(slot["settings"], separators=(",", ":"))])
+            cmd_list = [cmd_list[0]] + extra_flags + cmd_list[1:]
+        if resume_id and cmd_list:
+            cmd_list = [cmd_list[0], "--resume", resume_id] + cmd_list[1:]
+        return prompt_path, prompt_text, cmd_list
+
+    af_cfg = agent_cfg.get("auth_failover") or {}
+    all_slots, _, _ = load_auth_pool(config) if af_cfg.get("enabled", False) else ([], {}, "unknown")
+    pool_state = load_key_pool_state() if all_slots else {}
+    now_ts = time.time()
+
+    eligible_slots: list[dict[str, Any]] = []
+    earliest_reset: Optional[float] = None
+    if all_slots:
+        for sl in all_slots:
+            if not sl.get("eligible", True):
+                continue
+            state_key = sl["fingerprint"] if sl["kind"] == "tenant" else "personal"
+            cooldown_until = float(pool_state.get(state_key, {}).get("cooldown_until", 0) or 0)
+            if cooldown_until > now_ts:
+                if earliest_reset is None or cooldown_until < earliest_reset:
+                    earliest_reset = cooldown_until
+                continue
+            eligible_slots.append(sl)
+        if not eligible_slots:
+            reset_str = (
+                dt.datetime.fromtimestamp(earliest_reset).strftime("%Y-%m-%d %H:%M:%S")
+                if earliest_reset
+                else "unknown"
+            )
+            err_msg = (
+                f"[AUTH-FAILOVER] All eligible auth slots are currently in cooldown. "
+                f"Earliest reset: {reset_str}. Run `python3 -B monarch_pipeline.py key-status` for details."
+            )
+            log(err_msg, "ERROR")
+            return 3, err_msg, 0.0, {"error": err_msg, "all_slots_exhausted": True}
+    else:
+        eligible_slots = [None]  # type: ignore[list-item]
 
     if dry_run:
+        first_slot = eligible_slots[0]
+        assembled_path, full_text, cmd = build_prompt_and_cmd(effective_resume_id, first_slot)
         mode_hint = "stdin=assembled_prompt" if use_stdin else f"file={assembled_path}"
         role_kind = "Reviewer/Fresh" if is_reviewer else (f"Worker/Resume:{effective_resume_id[:8]}" if effective_resume_id else "Worker/New")
+        slot_hint = f", slot={first_slot['slot_id']}:{first_slot['fingerprint']}" if first_slot else ""
         log(
-            f"[DRY-RUN] Agent [{role_kind}] ({model}, {mode_hint}, {len(full_text)} chars): "
+            f"[DRY-RUN] Agent [{role_kind}] ({model}{slot_hint}, {mode_hint}, {len(full_text)} chars): "
             f"{' '.join(shlex.quote(c) for c in cmd)}",
             "INFO",
         )
@@ -1026,40 +1395,106 @@ def run_agent(
             return 0, "[DRY-RUN]\nVERDICT: APPROVE\n", 0.0, {"conversation_id": "dry-run-reviewer-conv"}
         return 0, "[DRY-RUN] worker completed\n", 0.0, {"conversation_id": effective_resume_id or "dry-run-worker-conv"}
 
-    rc, stdout, stderr, elapsed = run_subprocess(
-        cmd,
-        timeout_sec=timeout_sec,
-        stdin_text=stdin_text,
-        extra_env=agent_cfg.get("env") or None,
-    )
-    expect_json = agent_cfg.get("output_format") == "json" or "--output-format" in cmd and "json" in cmd
-    parsed_text, meta = parse_agy_json_output(stdout) if expect_json else (stdout, {})
-    final_text = parsed_text if parsed_text.strip() else (stdout if stdout.strip() else stderr)
+    total_elapsed = 0.0
+    current_resume_id = effective_resume_id
+    last_result: tuple[int, str, float, dict[str, Any]] = (3, "No auth slot executed", 0.0, {})
 
-    # Fail closed on headless permission denials or explicit JSON ERROR payloads even if agy exited 0
-    denied_actions = meta.get("denied_actions") or []
-    if rc == 0 and (denied_actions or meta.get("status") == "ERROR"):
-        rc = 2
-        reason = (
-            f"denied_actions={json.dumps(denied_actions, ensure_ascii=False)}"
-            if denied_actions
-            else f"status=ERROR error={meta.get('error', '')}"
+    for slot_idx, slot in enumerate(eligible_slots):
+        if slot_idx > 0 and current_resume_id:
+            # Switching auth slot: cannot resume conversation owned by a different key/account
+            current_resume_id = None
+        assembled_path, full_text, cmd = build_prompt_and_cmd(current_resume_id, slot)
+        stdin_text = full_text if use_stdin else None
+
+        merged_env = dict(agent_cfg.get("env") or {})
+        unset_vars: list[str] = []
+        if slot is not None:
+            merged_env.update(slot.get("extra_env") or {})
+            unset_vars = list(slot.get("unset_env") or [])
+
+        rc, stdout, stderr, elapsed = run_subprocess(
+            cmd,
+            timeout_sec=timeout_sec,
+            stdin_text=stdin_text,
+            extra_env=merged_env or None,
+            unset_env=unset_vars or None,
         )
-        log(f"[FAIL-CLOSED] Agent '{log_tag}' exited rc=0 but aborted ({reason}); overriding rc -> 2.", "ERR")
-        final_text = f"[AGENT_ABORTED_FAIL_CLOSED: {reason}]\n{final_text}\n{stderr}".strip()
+        total_elapsed += elapsed
+        stdout_safe = redact_secrets(stdout)
+        stderr_safe = redact_secrets(stderr)
 
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
-    log_file = LOGS_DIR / f"{ts}_{log_tag}_{safe_model}.log"
-    usage_line = json.dumps(meta.get("usage")) if meta.get("usage") else "N/A"
-    atomic_write_text(
-        log_file,
-        f"CMD: {cmd}\nSTDIN: {use_stdin} ({len(full_text)} chars)\n"
-        f"CONVERSATION_ID: {meta.get('conversation_id', 'N/A')} (resumed={effective_resume_id or 'none'}, turns={meta.get('num_turns', 'N/A')})\n"
-        f"USAGE: {usage_line}\nRC: {rc}\nELAPSED: {elapsed:.2f}s\n\n"
-        f"=== RESPONSE ===\n{final_text}\n\n=== STDERR ===\n{stderr}\n",
-    )
-    return rc, final_text, elapsed, meta
+        expect_json = agent_cfg.get("output_format") == "json" or ("--output-format" in cmd and "json" in cmd)
+        parsed_text, meta = parse_agy_json_output(stdout_safe) if expect_json else (stdout_safe, {})
+        final_text = redact_secrets(parsed_text if parsed_text.strip() else (stdout_safe if stdout_safe.strip() else stderr_safe))
+        if slot is not None:
+            meta["auth_slot"] = slot["slot_id"]
+            meta["auth_fingerprint"] = slot["fingerprint"]
+
+        # Fail closed on headless permission denials or explicit JSON ERROR payloads even if agy exited 0
+        denied_actions = meta.get("denied_actions") or []
+        if rc == 0 and (denied_actions or meta.get("status") == "ERROR"):
+            rc = 2
+            reason = (
+                f"denied_actions={json.dumps(denied_actions, ensure_ascii=False)}"
+                if denied_actions
+                else f"status=ERROR error={meta.get('error', '')}"
+            )
+            log(f"[FAIL-CLOSED] Agent '{log_tag}' exited rc=0 but aborted ({reason}); overriding rc -> 2.", "ERROR")
+            final_text = redact_secrets(f"[AGENT_ABORTED_FAIL_CLOSED: {reason}]\n{final_text}\n{stderr_safe}".strip())
+
+        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
+        slot_suffix = f"_{re.sub(r'[^A-Za-z0-9_.-]+', '_', slot['slot_id'])}" if slot is not None and slot_idx > 0 else ""
+        log_file = LOGS_DIR / f"{ts}_{log_tag}{slot_suffix}_{safe_model}.log"
+        usage_line = json.dumps(meta.get("usage")) if meta.get("usage") else "N/A"
+        slot_line = f"{slot['slot_id']} (fp={slot['fingerprint']})" if slot is not None else "default"
+        atomic_write_text(
+            log_file,
+            redact_secrets(
+                f"CMD: {cmd}\nAUTH_SLOT: {slot_line}\nSTDIN: {use_stdin} ({len(full_text)} chars)\n"
+                f"CONVERSATION_ID: {meta.get('conversation_id', 'N/A')} (resumed={current_resume_id or 'none'}, turns={meta.get('num_turns', 'N/A')})\n"
+                f"USAGE: {usage_line}\nRC: {rc}\nELAPSED: {elapsed:.2f}s\n\n"
+                f"=== RESPONSE ===\n{final_text}\n\n=== STDERR ===\n{stderr_safe}\n"
+            ),
+        )
+        last_result = (rc, final_text, total_elapsed, meta)
+
+        if slot is not None and is_quota_error(rc, final_text, stderr_safe, meta):
+            cooldown_sec = parse_cooldown_seconds(final_text + "\n" + stderr_safe, af_cfg)
+            state_key = slot["fingerprint"] if slot["kind"] == "tenant" else "personal"
+            pool_state[state_key] = {
+                "slot_id": slot["slot_id"],
+                "kind": slot["kind"],
+                "fingerprint": slot["fingerprint"],
+                "cooldown_until": time.time() + cooldown_sec,
+                "last_error": (meta.get("error") or final_text or stderr_safe)[:240],
+                "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+            save_key_pool_state(pool_state)
+            has_next = slot_idx + 1 < len(eligible_slots)
+            next_label = eligible_slots[slot_idx + 1]["slot_id"] if has_next else "NONE"
+            log(
+                f"[AUTH-FAILOVER] Slot {slot['slot_id']} (fp={slot['fingerprint']}) hit quota exhaustion (rc={rc}); "
+                f"cooling {cooldown_sec}s -> rotating to {next_label} without consuming stage retries.",
+                "WARN",
+            )
+            append_audit(
+                {
+                    "phase": "auth_failover",
+                    "log_tag": log_tag,
+                    "from_slot": slot["slot_id"],
+                    "from_fp": slot["fingerprint"],
+                    "to_slot": next_label,
+                    "cooldown_sec": cooldown_sec,
+                    "rc": rc,
+                },
+                dry_run=dry_run,
+            )
+            if has_next:
+                continue
+        return last_result
+
+    return last_result
 
 
 def parse_verdict(output: str) -> tuple[bool, str]:
@@ -1147,14 +1582,17 @@ def run_stage(
             log(f"[{slice_obj['id']}:{stage_name}] Attempt {attempt}/{max_retries} — Worker ({model}{resume_label})", "STAGE")
 
             worker_extra: list[tuple[str, str]] = []
+            full_worker_extra: list[tuple[str, str]] = [("Slice Packet", slice_packet_text)]
             if not active_conv_id:
                 worker_extra.append(("Slice Packet", slice_packet_text))
             if not dry_run and FEEDBACK_FILE.exists():
                 fb_text = FEEDBACK_FILE.read_text(encoding="utf-8").strip()
                 if fb_text:
                     worker_extra.append(("Previous Gate/Review Feedback", fb_text))
+                    full_worker_extra.append(("Previous Gate/Review Feedback", fb_text))
             elif dry_run and seed_feedback_text:
                 worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
+                full_worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
 
             rc, worker_out, w_elapsed, w_meta = run_agent(
                 config=config,
@@ -1162,6 +1600,7 @@ def run_stage(
                 role_prompt_path=worker_prompt,
                 context_files=guardrail_contexts,
                 extra_sections=worker_extra,
+                fallback_extra_sections=full_worker_extra,
                 log_tag=f"{slice_obj['id']}_{stage_name}_worker_a{attempt}",
                 is_reviewer=False,
                 resume_conversation_id=active_conv_id,
@@ -1186,6 +1625,9 @@ def run_stage(
             }
             if w_meta.get("usage"):
                 audit_rec["usage"] = w_meta["usage"]
+            if w_meta.get("auth_slot"):
+                audit_rec["auth_slot"] = w_meta["auth_slot"]
+                audit_rec["auth_fingerprint"] = w_meta.get("auth_fingerprint")
             append_audit(audit_rec, dry_run=dry_run)
 
             if rc == 124:
@@ -1287,6 +1729,9 @@ def run_stage(
         }
         if r_meta.get("usage"):
             r_audit["usage"] = r_meta["usage"]
+        if r_meta.get("auth_slot"):
+            r_audit["auth_slot"] = r_meta["auth_slot"]
+            r_audit["auth_fingerprint"] = r_meta.get("auth_fingerprint")
         append_audit(r_audit, dry_run=dry_run)
 
         if approved:
@@ -1393,6 +1838,9 @@ def run_ring5_retrospective(
     }
     if retro_meta.get("usage"):
         retro_audit["usage"] = retro_meta["usage"]
+    if retro_meta.get("auth_slot"):
+        retro_audit["auth_slot"] = retro_meta["auth_slot"]
+        retro_audit["auth_fingerprint"] = retro_meta.get("auth_fingerprint")
     append_audit(retro_audit, dry_run=dry_run)
     if rc != 0:
         return False, None, len(feedback_items), f"Ring 5 retrospective failed (rc={rc}): {retro_out[-1000:]}"
@@ -1506,6 +1954,95 @@ def cmd_slice(args: argparse.Namespace) -> None:
     atomic_write_json(SLICES_FILE, parsed)
     log(f"Generated {len(parsed)} slices in {SLICES_FILE} ({elapsed:.1f}s).", "OK")
     log("HUMAN GATE: Review & approve .pipeline/slices.json before running `run`.", "GATE")
+
+
+def cmd_key_status(args: argparse.Namespace) -> None:
+    config = load_config()
+    if args.reset_cooldown:
+        if KEY_POOL_STATE_FILE.exists():
+            KEY_POOL_STATE_FILE.unlink()
+        log("Cleared all auth slot cooldown states.", "OK")
+
+    slots, extra_env, disk_mode = load_auth_pool(config)
+    pool_state = load_key_pool_state()
+    now_ts = time.time()
+
+    print(f"\nAuth Failover Pool Status (disk_mode={disk_mode}, base_url_set={'GOOGLE_GEMINI_BASE_URL' in extra_env})")
+    print(f"{'SLOT':<12} {'KIND':<10} {'FP':<10} {'ACTIVE':<8} {'STATE':<28} {'SOURCE'}")
+    print("-" * 96)
+    for sl in slots:
+        state_key = sl["fingerprint"] if sl["kind"] == "tenant" else "personal"
+        st = pool_state.get(state_key, {})
+        cooldown_until = float(st.get("cooldown_until", 0) or 0)
+        if not sl.get("eligible", True):
+            state_str = "SKIPPED (gateway disk mode)"
+        elif cooldown_until > now_ts:
+            rem = int(cooldown_until - now_ts)
+            until_str = dt.datetime.fromtimestamp(cooldown_until).strftime("%H:%M:%S")
+            state_str = f"COOLDOWN ({rem}s -> {until_str})"
+        else:
+            state_str = "READY"
+        active_str = "yes" if sl.get("active_in_source") else "no"
+        print(f"{sl['slot_id']:<12} {sl['kind']:<10} {sl['fingerprint']:<10} {active_str:<8} {state_str:<28} {sl['source']}")
+        if sl.get("ineligible_reason"):
+            print(f"             └─ {sl['ineligible_reason']}")
+        elif cooldown_until > now_ts and st.get("last_error"):
+            print(f"             └─ last_error: {redact_secrets(str(st['last_error']))[:120]}")
+    print()
+
+
+def _swap_config_pair(active_path: pathlib.Path, target_suffix: str, backup_suffix: str) -> None:
+    src_target = active_path.parent / f"{active_path.name}.{target_suffix}"
+    dst_backup = active_path.parent / f"{active_path.name}.{backup_suffix}"
+    if not src_target.exists():
+        raise FileNotFoundError(f"Missing target profile file: {src_target}")
+    if dst_backup.exists():
+        raise FileExistsError(f"Backup file already exists (refusing to overwrite): {dst_backup}")
+    if active_path.exists():
+        os.replace(active_path, dst_backup)
+    os.replace(src_target, active_path)
+
+
+def cmd_auth_mode(args: argparse.Namespace) -> None:
+    mode, info = detect_gemini_config_mode()
+    action = args.mode
+    if action == "status":
+        print(f"\nGemini CLI Disk Auth Mode: {mode}")
+        print(f"  ~/.gemini/config/config.json:             exists={info['config_exists']} gateway.enabled={info['gateway_enabled']}")
+        print(f"    backups: .personal={info['config_personal_backup']} .gateway={info['config_gateway_backup']}")
+        print(f"  ~/.gemini/antigravity-cli/settings.json:  exists={info['settings_exists']} modelProvider={info['settings_model_provider']!r}")
+        print(f"    backups: .personal={info['settings_personal_backup']} .gateway={info['settings_gateway_backup']}")
+        print()
+        return
+
+    if action == mode:
+        log(f"Already in '{mode}' disk mode; no files changed.", "OK")
+        return
+
+    if action == "personal":
+        target_suffix, backup_suffix = "personal", "gateway"
+    else:
+        target_suffix, backup_suffix = "gateway", "personal"
+
+    # Pre-validate BOTH pairs before touching either file (all-or-nothing)
+    for active_path in (GEMINI_CONFIG_FILE, GEMINI_SETTINGS_FILE):
+        src_target = active_path.parent / f"{active_path.name}.{target_suffix}"
+        dst_backup = active_path.parent / f"{active_path.name}.{backup_suffix}"
+        if not src_target.exists():
+            log(f"Cannot switch to '{action}': missing {src_target}", "ERROR")
+            sys.exit(2)
+        if dst_backup.exists():
+            log(f"Cannot switch to '{action}': backup {dst_backup} already exists (clean up manually first).", "ERROR")
+            sys.exit(2)
+
+    _swap_config_pair(GEMINI_CONFIG_FILE, target_suffix, backup_suffix)
+    _swap_config_pair(GEMINI_SETTINGS_FILE, target_suffix, backup_suffix)
+    new_mode, _ = detect_gemini_config_mode()
+    log(
+        f"Switched Gemini CLI disk auth mode: {mode} -> {new_mode} "
+        f"(swapped config.json & settings.json; backups saved as .{backup_suffix}).",
+        "OK",
+    )
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
@@ -1876,6 +2413,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show backlog slice statuses, base SHAs, pending human gates, and Ring 5 reports")
 
+    p_ks = sub.add_parser("key-status", help="Show Personal + Tenant 5-Key failover pool status (fingerprints only, zero secrets)")
+    p_ks.add_argument("--reset-cooldown", action="store_true", help="Clear all recorded slot cooldown timers")
+
+    p_am = sub.add_parser("auth-mode", help="Inspect or atomically switch ~/.gemini personal vs gateway config pairs")
+    p_am.add_argument("mode", nargs="?", default="status", choices=("status", "personal", "gateway"), help="Target mode or 'status'")
+
     p_approve = sub.add_parser("approve", help="Approve a paused stage Human Gate or Ring 5 Attribution Gate")
     p_approve.add_argument("slice_id", help="Slice ID to approve (e.g. W2b1-01)")
     p_approve.add_argument("--note", default="", help="Human sign-off note / hardening decision summary")
@@ -1928,6 +2471,8 @@ def main() -> None:
         "init": cmd_init,
         "slice": cmd_slice,
         "status": cmd_status,
+        "key-status": cmd_key_status,
+        "auth-mode": cmd_auth_mode,
         "approve": cmd_approve,
         "unblock": cmd_unblock,
         "retro": cmd_retro,
