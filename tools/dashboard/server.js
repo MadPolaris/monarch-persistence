@@ -58,9 +58,10 @@ function data(){
  if(!newestSrc){try{newestSrc=cp.execSync(`find src -type f -exec stat -f '%m %N' {} + | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}}
  let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
 const sliceEars=slices.map(sl=>({id:sl.id,files:(sl.ears_files||[]).map(f=>{let rules=0,ax=0,pred=0,rej=0,emit=0;try{const txt=read(path.join(EARS,f),"");for(const l of txt.split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith("AX-"))ax++;else rules++}if(/^\s+\w+\s+=.+\bas\b/.test(l))pred++;if(/SHALL\s+reject/.test(l))rej++;if(/\bemit\b/i.test(l))emit++}}catch{}return{file:f,rules,axioms:ax,pred,rej,emit}})}));
+const sliceScale=slices.map(sl=>{const targets=(sl.target_files||[]).filter(f=>!f.includes('*')&&!f.startsWith('..'));let files=0,loc=0;for(const tf of targets){const p=path.join(REPO,tf);try{if(fs.existsSync(p)&&fs.statSync(p).isFile()){files++;loc+=read(p,'').split('\n').length}}catch{}}return{id:sl.id,kind:sl.slice_kind||(sl.id.endsWith('-00')?'spec':'rules'),targetCount:(sl.target_files||[]).length,files,loc}});
  return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),feedback,logs,lock,commits,skills,coverage,
   ears:earsStats(),git:gitStatus(),recent:recentFiles(),procs:procs(),
-  sliceEars,improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
+  sliceEars,sliceScale,improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
 const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipeline</title>
 <style>body{font:14px/1.5 -apple-system,sans-serif;background:#0d1420;color:#dbe4f0;margin:20px;max-width:1200px}
 h1{font-size:20px}h2{font-size:16px;margin-top:28px;color:#8fd0ff}table{border-collapse:collapse;width:100%}
