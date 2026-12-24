@@ -84,9 +84,42 @@ private[workorder] object WorkOrderContractTckHarness {
       identity
     )
 
-    if (seed.phase != "Uninitialized" && seed.dispatchedItems == 0L && seed.activeWipBytes > 0L) {
+    val hasZeroItemNonZeroWip =
+      seed.dispatchedItems == 0L &&
+        (seed.activeWipBytes > 0L ||
+          seed.inFlightAmountMinor > 0L ||
+          seed.uncertainHeldAmountMinor > 0L ||
+          seed.pendingBreakpointAmountMinor > 0L)
+
+    if (seed.phase != "Uninitialized" && hasZeroItemNonZeroWip) {
       val nowMs = clockMs.get()
       val (actRecOpt, tombOpt) = seed.phase match {
+        case "Active" =>
+          (
+            Some(
+              ActivationRecord(
+                activationKey = OriginalActivationKey,
+                workOrderId = woId,
+                paramFingerprint = OriginalFingerprint,
+                phase = WorkOrderPhase.Active("running"),
+                parentActivationKey = None
+              )
+            ),
+            None
+          )
+        case "Held" =>
+          (
+            Some(
+              ActivationRecord(
+                activationKey = OriginalActivationKey,
+                workOrderId = woId,
+                paramFingerprint = OriginalFingerprint,
+                phase = WorkOrderPhase.Held("operator-hold"),
+                parentActivationKey = None
+              )
+            ),
+            None
+          )
         case "Terminal" =>
           (
             Some(
@@ -116,12 +149,17 @@ private[workorder] object WorkOrderContractTckHarness {
         case other =>
           throw new IllegalStateException(s"Unexpected snapshot-seeded phase: $other")
       }
+      val blockedBy = seed.feederBlockedBy match {
+        case "Conwip"        => FeederBlockedBy.Conwip
+        case "FirstAreaFull" => FeederBlockedBy.FirstAreaFull
+        case _               => FeederBlockedBy.None
+      }
       val snapshotState = WorkOrderState(
         workOrderId = woId,
         activationRecord = actRecOpt,
         tombstone = tombOpt,
         conwipLimit = limit,
-        feederBlockedBy = FeederBlockedBy.None,
+        feederBlockedBy = blockedBy,
         totalRegisteredItems = seed.totalRegisteredItems,
         totalRegisteredAmountMinor = seed.totalRegisteredAmountMinor,
         scannedItems = seed.scannedItems,
@@ -542,20 +580,25 @@ final class WorkOrderTransitionPhaseContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      inFlightAmountMinor = v.inFlightAmountMinor,
       inFlightItems = v.inFlightItems,
       maxInFlightItems = v.conwipLimit.maxInFlightItems,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       pendingBreakpointItems = v.pendingBreakpointItems,
       phase = v.phase,
       recordExists = v.recordExists,
       tombstoned = v.tombstoned,
       tombstoneTimerActive = v.tombstoneTimerActive,
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor,
       uncertainHeldItems = v.uncertainHeldItems
     )
 
   override protected def driveTransitionPhase(w: Witness): ExecutionResult = {
-    val s = w.state
+    val s         = w.state
+    val activeAmt = s.inFlightAmountMinor + s.uncertainHeldAmountMinor + s.pendingBreakpointAmountMinor
     val seeded = seedEntity(
       testKit,
       SeedSpec(
@@ -566,11 +609,17 @@ final class WorkOrderTransitionPhaseContractDriverSpec
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = s.maxInFlightItems,
         inFlightItems = s.inFlightItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
         uncertainHeldItems = s.uncertainHeldItems,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
         pendingBreakpointItems = s.pendingBreakpointItems,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         dispatchedItems = s.activeWipItems,
+        dispatchedAmountMinor = activeAmt,
         scannedItems = s.activeWipItems,
-        activeWipItems = s.activeWipItems
+        scannedAmountMinor = activeAmt,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))
@@ -611,16 +660,21 @@ final class WorkOrderCompactTombstoneContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      inFlightAmountMinor = v.inFlightAmountMinor,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       phase = v.phase,
       recordExists = v.recordExists,
       tombstoned = v.tombstoned,
-      tombstoneTimerActive = v.tombstoneTimerActive
+      tombstoneTimerActive = v.tombstoneTimerActive,
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor
     )
 
   override protected def driveCompactTombstone(w: Witness): ExecutionResult = {
-    val s = w.state
+    val s         = w.state
+    val activeAmt = s.inFlightAmountMinor + s.uncertainHeldAmountMinor + s.pendingBreakpointAmountMinor
     val seeded = seedEntity(
       testKit,
       SeedSpec(
@@ -631,9 +685,15 @@ final class WorkOrderCompactTombstoneContractDriverSpec
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = math.max(1L, s.activeWipItems),
         inFlightItems = s.activeWipItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         dispatchedItems = s.activeWipItems,
+        dispatchedAmountMinor = activeAmt,
         scannedItems = s.activeWipItems,
-        activeWipItems = s.activeWipItems
+        scannedAmountMinor = activeAmt,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))
@@ -914,16 +974,21 @@ final class WorkOrderTombstoneTimerTickContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      inFlightAmountMinor = v.inFlightAmountMinor,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       phase = v.phase,
       recordExists = v.recordExists,
       tombstoned = v.tombstoned,
-      tombstoneTimerActive = v.tombstoneTimerActive
+      tombstoneTimerActive = v.tombstoneTimerActive,
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor
     )
 
   override protected def driveTombstoneTimerTick(w: Witness): ExecutionResult = {
-    val s = w.state
+    val s         = w.state
+    val activeAmt = s.inFlightAmountMinor + s.uncertainHeldAmountMinor + s.pendingBreakpointAmountMinor
     val seeded = seedEntity(
       testKit,
       SeedSpec(
@@ -934,9 +999,15 @@ final class WorkOrderTombstoneTimerTickContractDriverSpec
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = math.max(1L, s.activeWipItems),
         inFlightItems = s.activeWipItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         dispatchedItems = s.activeWipItems,
+        dispatchedAmountMinor = activeAmt,
         scannedItems = s.activeWipItems,
-        activeWipItems = s.activeWipItems
+        scannedAmountMinor = activeAmt,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))
@@ -968,16 +1039,21 @@ final class WorkOrderOnRecoveryCompletedContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      inFlightAmountMinor = v.inFlightAmountMinor,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       phase = v.phase,
       recordExists = v.recordExists,
       tombstoned = v.tombstoned,
-      tombstoneTimerActive = v.tombstoneTimerActive
+      tombstoneTimerActive = v.tombstoneTimerActive,
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor
     )
 
   override protected def driveOnRecoveryCompleted(w: Witness): ExecutionResult = {
-    val s = w.state
+    val s         = w.state
+    val activeAmt = s.inFlightAmountMinor + s.uncertainHeldAmountMinor + s.pendingBreakpointAmountMinor
     val seeded = seedEntity(
       testKit,
       SeedSpec(
@@ -988,9 +1064,15 @@ final class WorkOrderOnRecoveryCompletedContractDriverSpec
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = math.max(1L, s.activeWipItems),
         inFlightItems = s.activeWipItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         dispatchedItems = s.activeWipItems,
+        dispatchedAmountMinor = activeAmt,
         scannedItems = s.activeWipItems,
-        activeWipItems = s.activeWipItems
+        scannedAmountMinor = activeAmt,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))

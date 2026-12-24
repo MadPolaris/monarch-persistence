@@ -188,7 +188,12 @@ object WorkOrderEntity {
           Effect.reply(cmd.replyTo)(Right(WorkOrderMutationReply(None, state.toView(tombstoneTimerActive))))
         case (_: WorkOrderPhase.Held, _: WorkOrderPhaseTarget.ToHeld) =>
           Effect.reply(cmd.replyTo)(Right(WorkOrderMutationReply(None, state.toView(tombstoneTimerActive))))
-        case (_, _: WorkOrderPhaseTarget.ToTerminal) if state.activeWipItems != 0L =>
+        case (_, _: WorkOrderPhaseTarget.ToTerminal)
+            if state.activeWipItems != 0L ||
+              state.activeWipBytes != 0L ||
+              state.inFlightAmountMinor != 0L ||
+              state.uncertainHeldAmountMinor != 0L ||
+              state.pendingBreakpointAmountMinor != 0L =>
           Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(WorkOrderRejectCodes.ActiveWipNonZero)))
         case (_, WorkOrderPhaseTarget.ToActive(stage)) =>
           persistPhaseChange(WorkOrderPhase.Active(stage), cmd.replyTo)

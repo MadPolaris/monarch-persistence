@@ -1,0 +1,271 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.lot.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 LotEntity (S2 conservation, multi-hold,
+// breakpoint dispatch gate, disposition & topology edges).
+// Serializer ID: 77102176, manifests: "LE1" (events), "LS1" (snapshots).
+
+message LotIssuerProofPO {
+  string issuer_id = 1;
+  string key_id = 2;
+  string algorithm = 3;
+  string signature_base64 = 4;
+}
+
+message LotTokenGenerationsPO {
+  int64 system = 1;
+  int64 work_order = 2;
+  int64 lot = 3;
+  int64 area = 4;
+}
+
+message LotTokenScopePO {
+  // 1 = LotTokenScope, 2 = AreaOpsTokenScope
+  uint32 kind = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  optional string area_id = 4;
+  string purpose = 5;
+  repeated string allowed_actions = 6;
+  int64 max_ttl_millis = 7;
+}
+
+message LotFencingTokenPO {
+  LotTokenScopePO scope = 1;
+  LotTokenGenerationsPO generations = 2;
+  int64 expires_at_millis = 3;
+  LotIssuerProofPO proof = 4;
+}
+
+message LotJudgeAttributionPO {
+  string judge_id = 1;
+  string rule_version = 2;
+  string reason_code = 3;
+}
+
+message LotHoldRecordPO {
+  string hold_id = 1;
+  string reason_code = 2;
+  LotJudgeAttributionPO attribution = 3;
+  int64 created_at_millis = 4;
+  bool is_decision_timeout_hold = 5;
+}
+
+message LotInFlightBatchPO {
+  string process_batch_id = 1;
+  string node_id = 2;
+  string execution_token_id = 3;
+  int64 item_count = 4;
+  int64 amount_minor = 5;
+  bool is_decision_point = 6;
+  int64 dispatched_at_millis = 7;
+}
+
+message LotPendingDispatchPO {
+  string primary_hold_id = 1;
+  repeated string associated_hold_ids = 2;
+  repeated string rule_ids = 3;
+  string source_node = 4;
+  string target_node = 5;
+  string execution_token_id = 6;
+  int64 item_count = 7;
+  int64 amount_minor = 8;
+  optional string source_process_batch_id = 9;
+  optional string source_feedback_id = 10;
+  bool counts_toward_conservation = 11;
+  int64 parked_at_millis = 12;
+  bool is_decision_point = 13;
+}
+
+message LotNodeSummaryPO {
+  string node_id = 1;
+  uint32 visit_count = 2;
+  string last_category_name = 3;
+  // 1 = Succeeded, 2 = Failed, 3 = Uncertain
+  uint32 last_settlement_class = 4;
+  int64 total_succeeded = 5;
+  int64 total_failed = 6;
+  int64 total_uncertain = 7;
+  int64 first_entered_at_millis = 8;
+  int64 last_exited_at_millis = 9;
+}
+
+message LotInitializedPO {
+  string original_lot_id = 1;
+  string lot_id = 2;
+  string work_order_id = 3;
+  int64 total_items = 4;
+  int64 total_amount_minor = 5;
+  string entry_node_id = 6;
+  string root_execution_token_id = 7;
+  LotFencingTokenPO token = 8;
+  int64 envelope_max_bytes = 9;
+  uint32 idempotency_window_size = 10;
+  int64 initialized_at_millis = 11;
+}
+
+message LotProcessBatchDispatchedPO {
+  string process_batch_id = 1;
+  string node_id = 2;
+  string execution_token_id = 3;
+  int64 item_count = 4;
+  int64 amount_minor = 5;
+  bool is_decision_point = 6;
+  bool counts_toward_conservation = 7;
+  int64 dispatched_at_millis = 8;
+}
+
+message LotFeedbackSettledPO {
+  string feedback_id = 1;
+  optional string process_batch_id = 2;
+  string node_id = 3;
+  // 1 = Succeeded, 2 = Failed, 3 = Uncertain
+  uint32 settlement_class = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+  bool from_manual_disposition = 7;
+  bool clears_decision_tracking = 8;
+  bool closes_lot_terminal = 9;
+  int64 settled_at_millis = 10;
+}
+
+message LotHeldPO {
+  LotHoldRecordPO hold = 1;
+  bool marks_decision_timed_out = 2;
+  int64 held_at_millis = 3;
+}
+
+message LotHoldReleasedPO {
+  string hold_id = 1;
+  bool is_breakpoint_release = 2;
+  bool arm_step_to_next_outcome = 3;
+  bool closes_lot_terminal = 4;
+  int64 released_at_millis = 5;
+}
+
+message LotBreakpointDispatchParkedPO {
+  LotPendingDispatchPO pending = 1;
+  repeated LotHoldRecordPO breakpoint_holds = 2;
+  bool disarms_step_to_next_outcome = 3;
+  bool from_uncertain_rework = 4;
+  int64 parked_at_millis = 5;
+}
+
+message LotBreakpointDispatchReleasedPO {
+  repeated string released_primary_hold_ids = 1;
+  int64 released_items = 2;
+  int64 released_amount_minor = 3;
+  int64 released_at_millis = 4;
+}
+
+message LotBreakpointDispositionAppliedPO {
+  string hold_id = 1;
+  repeated string cleared_hold_ids = 2;
+  bool counts_toward_conservation = 3;
+  bool is_terminal_outcome = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+  bool closes_lot_terminal = 7;
+  LotJudgeAttributionPO attribution = 8;
+  int64 applied_at_millis = 9;
+  optional string target_node_id = 10;
+}
+
+message LotTokenAwaitingMarkedPO {
+  int64 marked_at_millis = 1;
+}
+
+message LotTokenUpdatedPO {
+  LotFencingTokenPO token = 1;
+  bool closes_lot_terminal = 2;
+  int64 updated_at_millis = 3;
+}
+
+message LotSplitPO {
+  string parent_branch_id = 1;
+  repeated string child_branch_ids = 2;
+  string fork_id = 3;
+  int64 item_count = 4;
+  int64 amount_minor = 5;
+  bool counts_toward_conservation = 6;
+  int64 added_branches = 7;
+  int64 occurred_at_millis = 8;
+}
+
+message LotJoinWaitRecordedPO {
+  string fork_id = 1;
+  repeated string waiting_branch_ids = 2;
+  int64 entered_wait_at_millis = 3;
+}
+
+message LotJoinedPO {
+  repeated string source_branch_ids = 1;
+  string target_branch_id = 2;
+  int64 conserved_items = 3;
+  int64 conserved_amount_minor = 4;
+  bool closes_lot_terminal = 5;
+  int64 joined_at_millis = 6;
+}
+
+message LotReworkLoopedPO {
+  string from_node_id = 1;
+  string to_node_id = 2;
+  uint32 attempt_no = 3;
+  int64 item_count = 4;
+  int64 amount_minor = 5;
+  int64 occurred_at_millis = 6;
+}
+
+message LotEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    LotInitializedPO lot_initialized = 2;
+    LotProcessBatchDispatchedPO process_batch_dispatched = 3;
+    LotFeedbackSettledPO feedback_settled = 4;
+    LotHeldPO lot_held = 5;
+    LotHoldReleasedPO lot_hold_released = 6;
+    LotBreakpointDispatchParkedPO breakpoint_dispatch_parked = 7;
+    LotBreakpointDispatchReleasedPO breakpoint_dispatch_released = 8;
+    LotBreakpointDispositionAppliedPO breakpoint_disposition_applied = 9;
+    LotTokenAwaitingMarkedPO lot_token_awaiting_marked = 10;
+    LotTokenUpdatedPO lot_token_updated = 11;
+    LotSplitPO lot_split = 12;
+    LotJoinedPO lot_joined = 13;
+    LotJoinWaitRecordedPO lot_join_wait_recorded = 14;
+    LotReworkLoopedPO lot_rework_looped = 15;
+  }
+}
+
+message LotStatePO {
+  uint32 schema_version = 1;
+  string original_lot_id = 2;
+  string lot_id = 3;
+  string work_order_id = 4;
+  // 1 = Uninitialized, 2 = Active, 3 = Terminal
+  uint32 lot_phase = 5;
+  int64 total_items = 6;
+  int64 total_amount_minor = 7;
+  int64 completed_items = 8;
+  int64 completed_amount_minor = 9;
+  int64 failed_items = 10;
+  int64 failed_amount_minor = 11;
+  int64 uncertain_items = 12;
+  int64 uncertain_amount_minor = 13;
+  repeated LotInFlightBatchPO in_flight_batches = 14;
+  repeated string active_execution_token_ids = 15;
+  optional LotFencingTokenPO token = 16;
+  bool awaiting_token = 17;
+  repeated LotHoldRecordPO active_holds = 18;
+  repeated LotPendingDispatchPO pending_dispatches = 19;
+  repeated LotNodeSummaryPO history_entries = 20;
+  repeated string settled_feedback_ids = 21;
+  uint32 idempotency_window_size = 22;
+  int64 envelope_max_bytes = 23;
+  bool decision_timed_out = 24;
+  bool step_to_next_outcome_armed = 25;
+  int64 active_branch_count = 26;
+  int64 waiting_join_count = 27;
+  int64 updated_at_millis = 28;
+}
