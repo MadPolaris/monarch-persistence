@@ -122,7 +122,7 @@
 </div>
 <div class="hidden xl:flex items-center gap-2 pl-3 border-l border-outline-variant min-w-0">
 <span class="px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/40 text-primary font-label-md text-label-md tabular-nums shrink-0">W2b1-02</span>
-<span class="text-body-md font-body-md text-on-surface-variant truncate">Implement deterministic EARS rule validator &amp; wave_2b1 emit</span>
+<span class="text-body-md font-body-md text-on-surface-variant truncate">LotEntity hardening — live</span>
 </div>
 <nav class="hidden md:flex items-center gap-5 ml-4">
 <a class="border-b-2 border-primary text-primary font-label-lg text-label-lg pb-1 dark:border-primary dark:text-primary transition-colors duration-150" href="#">Overview</a>
@@ -603,7 +603,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   const panel=(title,lines)=>{
    const els=[...document.querySelectorAll('div,span,h2,h3')].filter(e=>e.children.length===0&&e.textContent.trim().toLowerCase().startsWith(title.toLowerCase()));
    if(!els.length)return;let card=els[0];
-   let hops=0;while(card&&hops<6&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++} if(card&&card.querySelector('table'))return;
+   let hops=0;while(card&&hops<6&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
    if(!card)return;
    let box=card.querySelector('.live-lines');
    if(!box){card.innerHTML='<div style="font-weight:600;margin-bottom:6px">'+title+'</div>';
