@@ -134,7 +134,7 @@
 <div class="flex items-center gap-3 shrink-0">
 <div class="flex items-center gap-1.5 text-on-surface-variant font-label-md text-label-md tabular-nums">
 <span class="material-symbols-outlined text-on-surface-variant" data-icon="schedule">schedule</span>
-<span id="live-clock">2025-05-14 14:32:08 UTC</span>
+<span id="live-clock">--</span>
 </div>
 <div class="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-secondary">
 <span class="relative flex h-2 w-2">
@@ -563,7 +563,7 @@
 
       function updateClock() {
         const now = new Date();
-        const iso = now.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+        const iso = now.toLocaleString('sv-SE',{hour12:false});
         if (clockEl) clockEl.textContent = iso;
       }
 
@@ -619,7 +619,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
     if(!t){t=document.createElement('table');card.appendChild(t)}
     t.innerHTML='<tr><th>skill</th><th>modified</th></tr>'+(d.skills||[]).map(s=>{const i=s.lastIndexOf('  ');return '<tr><td>'+s.slice(0,i)+'</td><td>'+s.slice(i+2)+'</td></tr>'}).join('')}}
   panel('Toolchain commits',Object.entries(d.commits||{}).flatMap(([r,cs])=>['== '+r,...cs.slice(0,8)]));
-  panel('Recent events',d.audit.slice(-12).map(a=>a.ts.slice(11,19)+' '+a.slice_id+' '+a.stage+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.verdict||('rc='+a.rc))+' '+(a.elapsed_sec?Math.round(a.elapsed_sec)+'s':'')));
+  panel('Recent events',d.audit.slice(-12).map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+' '+a.slice_id+' '+a.stage+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.verdict||('rc='+a.rc))+' '+(a.elapsed_sec?Math.round(a.elapsed_sec)+'s':'')));
 }catch(e){}}
 upd();setInterval(upd,5000);
 </script>

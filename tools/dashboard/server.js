@@ -29,7 +29,7 @@ function data(){
  const coverage=[];try{for(const f of fs.readdirSync(path.join(EARS,'wave_2b1')).filter(f=>f.endsWith('.ears')&&!f.endsWith('.zh.ears')).sort()){
   const t=read(path.join(EARS,'wave_2b1',f),'').toLowerCase();
   coverage.push({file:f,items:(t.match(/items/g)||[]).length,amount:(t.match(/amount/g)||[]).length})}}catch{}
- let skills=[];try{skills=fs.readdirSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills')).filter(s=>!s.startsWith('.')).map(s=>s+'  '+fs.statSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills',s)).mtime.toISOString().slice(0,16).replace('T',' '))}catch{}
+ let skills=[];try{skills=fs.readdirSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills')).filter(s=>!s.startsWith('.')).map(s=>s+'  '+fs.statSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills',s)).mtime.toLocaleString('sv-SE',{hour12:false}).slice(0,16))}catch{}
  let newestSrc=null;try{newestSrc=cp.execSync(`find src -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}
  if(!newestSrc){try{newestSrc=cp.execSync(`find src -type f -exec stat -f '%m %N' {} + | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}}
  let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
