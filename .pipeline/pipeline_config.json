@@ -131,7 +131,7 @@
           "gate_timeout_sec": 900,
           "human_gate": false,
           "gates": [
-            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\""
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\" {tier2_extra_args}"
           ]
         },
         "harden": {
@@ -196,7 +196,7 @@
           "gate_timeout_sec": 900,
           "human_gate": false,
           "gates": [
-            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\""
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\" {tier2_extra_args}"
           ]
         },
         "harden": {

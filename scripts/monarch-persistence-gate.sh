@@ -19,6 +19,7 @@ CHANGED_SINCE=""
 JOBS=""
 ALLOW_EMPTY="false"
 SPEC_LOCK="false"
+TCK_SCOPE=""
 EXTRA_MUTATION_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -48,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       SPEC_LOCK="true"
       shift
       ;;
+    --tck-scope)
+      TCK_SCOPE="$2"
+      shift 2
+      ;;
     --cold-jvm|--verbose)
       EXTRA_MUTATION_ARGS+=("$1")
       shift
@@ -70,6 +75,11 @@ fi
 
 if [[ "${SPEC_LOCK}" == "true" && "${MODE}" != "--tier0" ]]; then
   echo "ERROR: --spec-lock is ONLY permitted with --tier0 during Stage 1 specification lock." >&2
+  exit 2
+fi
+
+if [[ -n "${TCK_SCOPE}" && "${MODE}" == "--tier3" ]]; then
+  echo "ERROR: --tck-scope is forbidden on --tier3 (final merge requires 100% full-wave Contract TCK wiring)." >&2
   exit 2
 fi
 
@@ -183,11 +193,13 @@ run_ears_slice_gate() {
     fi
   done
   echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
+  local trace_args=()
   if [[ "${SPEC_LOCK}" == "true" ]]; then
-    node "${slice_dir}/verify-slice-traceability.mjs" --spec-lock
-  else
-    node "${slice_dir}/verify-slice-traceability.mjs"
+    trace_args+=(--spec-lock)
+  elif [[ -n "${TCK_SCOPE}" ]]; then
+    trace_args+=(--tck-scope "${TCK_SCOPE}")
   fi
+  node "${slice_dir}/verify-slice-traceability.mjs" "${trace_args[@]}"
 }
 
 run_p0_contract_gate() {

@@ -82,7 +82,7 @@
       "W2b1-00"
     ],
     "slice_spec": "WorkOrder*Spec",
-    "tier2_extra_args": "",
+    "tier2_extra_args": "--tck-scope WorkOrder",
     "reqs": [
       "REQ-3.1",
       "REQ-3.2",
@@ -128,7 +128,7 @@
       "W2b1-01"
     ],
     "slice_spec": "Lot*Spec",
-    "tier2_extra_args": "",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot",
     "reqs": [
       "REQ-3.3",
       "REQ-3.9",
