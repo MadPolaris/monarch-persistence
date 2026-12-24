@@ -593,7 +593,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
  const h=document.querySelector('header')||document.body;
  let bar=document.getElementById('livebar');
  if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:10px 18px;font:500 13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ffc266;background:#0d1626;border-bottom:1px solid rgba(255,255,255,.08);letter-spacing:.01em';h.after(bar)}
- bar.textContent='LIVE '+(cur?cur.id+' '+cur.title:'')+' · last: '+(le.stage||le.log_tag||')+'/'+le.phase+' attempt '+(le.attempt??'-\)+' '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · procs: '+d.procs.length+' · dirty: '+d.git.length;
+ const ago=Math.round((Date.now()-new Date(le.ts))/60000);bar.innerHTML='<span style="font-size:17px;font-weight:700;color:#fff">NOW · '+(cur?cur.id:')+' '+(le.stage||le.log_tag||')+'/'+le.phase+' attempt '+(le.attempt??'-\)+'</span>  上一事件 '+ago+' 分钟前 · '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · 进程 '+d.procs.length+' · dirty '+d.git.length;bar.textContent+='';//LIVE '+(cur?cur.id+' '+cur.title:'')+' · last: '+(le.stage||le.log_tag||')+'/'+le.phase+' attempt '+(le.attempt??'-\)+' '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · procs: '+d.procs.length+' · dirty: '+d.git.length;
  const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
  const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
  bar.textContent+=' · specify per rule: '+(sm/rules).toFixed(2)+' min, '+F(su/rules)+' uncached tok';
