@@ -1913,7 +1913,9 @@ def run_stage(
         "guardrails": {str(p): sha256_file(p)[:12] for p in guardrail_paths},
     }
     resume_enabled = bool(config.get("agent", {}).get("resume_worker_sessions", True))
+    max_worker_resumes = int(config.get("agent", {}).get("max_worker_resumes", 1))
     worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
+    worker_resume_counts: dict[str, int] = slice_obj.setdefault("worker_resume_counts", {})
 
     if not dry_run:
         atomic_write_text(FEEDBACK_FILE, seed_feedback_text or "")
@@ -1981,7 +1983,17 @@ def run_stage(
             )
         else:
             model = select_model(worker_models, attempt)
-            active_conv_id = worker_sessions.get(stage_name) if resume_enabled else None
+            prior_resumes = int(worker_resume_counts.get(stage_name, 0))
+            can_resume = resume_enabled and prior_resumes < max_worker_resumes
+            active_conv_id = worker_sessions.get(stage_name) if can_resume else None
+            if resume_enabled and worker_sessions.get(stage_name) and not can_resume:
+                log(
+                    f"[{slice_obj['id']}:{stage_name}] Resetting worker session after {prior_resumes} resume(s) "
+                    f"(max_worker_resumes={max_worker_resumes}) to prevent context snowballing.",
+                    "INFO",
+                )
+                worker_sessions.pop(stage_name, None)
+                worker_resume_counts[stage_name] = 0
             resume_label = f", resume={active_conv_id[:8]}" if active_conv_id else ", new-session"
             log(f"[{slice_obj['id']}:{stage_name}] Attempt {attempt}/{max_retries} — Worker ({model}{resume_label})", "STAGE")
 
@@ -2013,6 +2025,10 @@ def run_stage(
             )
             if resume_enabled and w_meta.get("conversation_id"):
                 worker_sessions[stage_name] = w_meta["conversation_id"]
+                if active_conv_id:
+                    worker_resume_counts[stage_name] = prior_resumes + 1
+                else:
+                    worker_resume_counts[stage_name] = 0
                 if persist_cb and not dry_run:
                     persist_cb()
 
@@ -2232,9 +2248,25 @@ def run_ring5_retrospective(
         else collect_cross_repo_diff(config, base_ref=base_sha)
     )
 
-    feedback_json = json.dumps(feedback_items[-20:], indent=2, ensure_ascii=False)
+    def _compact_feedback_items(items: list[dict[str, Any]], per_item_excerpt_cap: int = 2500) -> list[dict[str, Any]]:
+        compacted: list[dict[str, Any]] = []
+        for item in items[-20:]:
+            entry = dict(item)
+            excerpt = entry.get("excerpt")
+            if isinstance(excerpt, str) and len(excerpt) > per_item_excerpt_cap:
+                entry["excerpt"] = (
+                    excerpt[: per_item_excerpt_cap // 2]
+                    + f"\n... [EXCERPT TRUNCATED: {len(excerpt)} chars -> {per_item_excerpt_cap}] ...\n"
+                    + excerpt[-(per_item_excerpt_cap // 2) :]
+                )
+            compacted.append(entry)
+        return compacted
+
+    compact_fb = _compact_feedback_items(feedback_items)
+    feedback_json = json.dumps(compact_fb, indent=2, ensure_ascii=False)
     if len(feedback_json) > 36_000:
-        feedback_json = feedback_json[-36_000:] + "\n... [TRUNCATED TO 36000 CHARS]"
+        compact_fb = _compact_feedback_items(feedback_items, per_item_excerpt_cap=1000)
+        feedback_json = json.dumps(compact_fb, indent=2, ensure_ascii=False)
     feedback_markdown = (
         feedback_json
         if feedback_items

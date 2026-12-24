@@ -268,10 +268,33 @@ run_tier0() {
     fail_if_grep_matches "v4-no-in-memory-state-stores" \
       -nE "class\s+InMemory[A-Za-z0-9_]*|extends\s+.*TestOnly[A-Za-z0-9_]*|with\s+TestOnly[A-Za-z0-9_]*" \
       "${v4_main_files[@]}"
+    fail_if_grep_matches "v4-no-conservation-clamp" \
+      -nE "math\.max\(\s*0L?\s*,.*(uncertain|inFlight|pendingBreakpoint|activeWip|completed|failed)" \
+      "${v4_main_files[@]}"
+    fail_if_grep_matches "v4-no-fail-open-map-exists-reject" \
+      -nE "if\s*\(\s*state\.(pendingDispatches|inFlightBatches|activeHolds)\.get\([^)]+\)\.exists\(" \
+      "${v4_main_files[@]}"
+    local v4_pure_files=()
+    local pf
+    for pf in "${v4_main_files[@]}"; do
+      case "${pf}" in
+        *State.scala|*Protocol.scala|*Serializer.scala) v4_pure_files+=("${pf}") ;;
+      esac
+    done
+    if [[ ${#v4_pure_files[@]} -gt 0 ]]; then
+      fail_if_grep_matches "v4-no-mutable-state-vars" \
+        -nE "\bvar\b" \
+        "${v4_pure_files[@]}"
+    else
+      echo "PASS [v4-no-mutable-state-vars]: 0 hits (0 v0.4 state/protocol/serializer files yet)"
+    fi
   else
     echo "PASS [v4-forbidden-business-words]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-private-key-leak]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-in-memory-state-stores]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-conservation-clamp]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-fail-open-map-exists-reject]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-mutable-state-vars]: 0 hits (0 v0.4 production files yet)"
   fi
 
   local v4_test_dirs=()

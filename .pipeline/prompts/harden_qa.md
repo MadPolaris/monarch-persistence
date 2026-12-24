@@ -14,4 +14,5 @@ Reference the Slice Packet's `ears_files` manifest as the single authoritative E
    - Single-Field Perturbation Table (`R-14`) on `>= 3`-field parallel guards, and zero non-ES in-memory state stores in `src/main/scala/` (`R-15`).
 3. Kill surviving mutants by adding exact-value assertions or deleting genuinely unreachable dead code.
 4. NEVER weaken production guards, NEVER relax gate thresholds, and NEVER introduce weak assertions or zero-value serializer tests (`R-11`).
-5. Keep `git diff` clean, minimal, and free of debug artifacts.
+5. **Protected File Red-Line & `GATE_BUG` Circuit Breaker**: `scripts/`, `*EarsContractSpec.scala`, `monarch_types.json`, `monarch_pipeline.py`, and `.pipeline/` are STRICTLY READ-ONLY. Modifying any protected file triggers immediate `WORKER_PROTECTED_FILE_TAMPER` failure. If you suspect a bug in a gate script itself, **STOP immediately** without editing it and output `GATE_BUG: <exact file, symptom, and root cause>`.
+6. Keep `git diff` clean, minimal, and free of debug artifacts.
