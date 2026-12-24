@@ -250,13 +250,28 @@ final class LotSerializerSpec extends AnyFunSuite with BeforeAndAfterAll {
         ProcessBatchId("pb-st-4") -> LotInFlightBatch(
           ProcessBatchId("pb-st-4"), NodeId("node-st-5"), ExecutionTokenId("exec-st-6"),
           60L, 12000L, isDecisionPoint = true, dispatchedAtMillis = 1700000101010L
+        ),
+        ProcessBatchId("pb-st-4b") -> LotInFlightBatch(
+          ProcessBatchId("pb-st-4b"), NodeId("node-st-5b"), ExecutionTokenId("exec-st-7"),
+          20L, 4000L, isDecisionPoint = true, dispatchedAtMillis = 1700000102020L
         )
       ),
       activeExecutionTokenIds = Set(ExecutionTokenId("exec-st-6"), ExecutionTokenId("exec-st-7")),
       token = Some(lotToken),
       awaitingToken = true,
-      activeHolds = Map(sentinelHold.holdId -> sentinelHold),
-      pendingDispatches = Map(sentinelPending.primaryHoldId -> sentinelPending),
+      activeHolds = Map(
+        sentinelHold.holdId -> sentinelHold,
+        HoldId("hold-ser-12b") -> sentinelHold.copy(holdId = HoldId("hold-ser-12b"), createdAtMillis = 1700000111333L)
+      ),
+      pendingDispatches = Map(
+        sentinelPending.primaryHoldId -> sentinelPending,
+        HoldId("bp-primary-14b") -> sentinelPending.copy(
+          primaryHoldId = HoldId("bp-primary-14b"),
+          associatedHoldIds = Set(HoldId("bp-primary-14b")),
+          itemCount = 13L,
+          amountMinor = 2345L
+        )
+      ),
       historySummary = HistorySummary(
         Map(
           NodeId("node-hist-8") -> NodeSummary(
@@ -267,6 +282,15 @@ final class LotSerializerSpec extends AnyFunSuite with BeforeAndAfterAll {
             totalUncertain = 25L,
             firstEnteredAtMillis = 1700000050000L,
             lastExitedAtMillis = 1700000090000L
+          ),
+          NodeId("node-hist-8b") -> NodeSummary(
+            visitCount = 2,
+            lastCategory = OutcomeCategory.Succeeded,
+            totalSucceeded = 30L,
+            totalFailed = 5L,
+            totalUncertain = 10L,
+            firstEnteredAtMillis = 1700000060000L,
+            lastExitedAtMillis = 1700000095000L
           )
         )
       ),
@@ -324,6 +348,65 @@ final class LotSerializerSpec extends AnyFunSuite with BeforeAndAfterAll {
               token = Some(
                 LotFencingTokenPO(
                   scope = Some(LotTokenScopePO(kind = 99)),
+                  generations = Some(LotTokenGenerationsPO(1, 1, 1, 1)),
+                  expiresAtMillis = 1L,
+                  proof = Some(LotIssuerProofPO("i", "k", "a", "s"))
+                )
+              )
+            )
+          )
+        )
+      )
+    }
+    intercept[IllegalArgumentException] {
+      LotSerializer.eventFromProto(
+        LotEventPO(schemaVersion = 1, event = LotEventPO.Event.LotTokenUpdated(LotTokenUpdatedPO(token = None)))
+      )
+    }
+    intercept[IllegalArgumentException] {
+      LotSerializer.eventFromProto(
+        LotEventPO(
+          schemaVersion = 1,
+          event = LotEventPO.Event.LotTokenUpdated(
+            LotTokenUpdatedPO(
+              token = Some(
+                LotFencingTokenPO(
+                  scope = Some(
+                    LotTokenScopePO(
+                      kind = 2,
+                      areaId = Some("area-bad-1"),
+                      purpose = "maint",
+                      allowedActions = Vector("UNKNOWN_ACTION"),
+                      maxTtlMillis = 60000L
+                    )
+                  ),
+                  generations = Some(LotTokenGenerationsPO(1, 1, 1, 1)),
+                  expiresAtMillis = 1L,
+                  proof = Some(LotIssuerProofPO("i", "k", "a", "s"))
+                )
+              )
+            )
+          )
+        )
+      )
+    }
+    intercept[IllegalArgumentException] {
+      LotSerializer.eventFromProto(
+        LotEventPO(
+          schemaVersion = 1,
+          event = LotEventPO.Event.LotTokenUpdated(
+            LotTokenUpdatedPO(
+              token = Some(
+                LotFencingTokenPO(
+                  scope = Some(
+                    LotTokenScopePO(
+                      kind = 2,
+                      areaId = Some("area-bad-2"),
+                      purpose = "",
+                      allowedActions = Vector("Abort"),
+                      maxTtlMillis = 60000L
+                    )
+                  ),
                   generations = Some(LotTokenGenerationsPO(1, 1, 1, 1)),
                   expiresAtMillis = 1L,
                   proof = Some(LotIssuerProofPO("i", "k", "a", "s"))

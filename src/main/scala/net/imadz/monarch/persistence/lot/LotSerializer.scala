@@ -56,116 +56,157 @@ object LotSerializer {
     LifecycleCommandKind.all.map(k => k.name -> k).toMap
 
   def eventToProto(event: LotEvent): LotEventPO = {
+    val arm = encodeFlowEvent(event)
+      .orElse(encodeControlEvent(event))
+      .getOrElse(encodeTopologyEvent(event))
+    LotEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
+  }
+
+  private def encodeFlowEvent(event: LotEvent): Option[LotEventPO.Event] = {
     import LotEvent._
     import LotEventPO.Event
-    val arm = event match {
+    event match {
       case e: LotInitialized =>
-        Event.LotInitialized(
-          LotInitializedPO(
-            originalLotId = e.originalLotId.value,
-            lotId = e.lotId.value,
-            workOrderId = e.workOrderId.value,
-            totalItems = e.totalItems,
-            totalAmountMinor = e.totalAmountMinor,
-            entryNodeId = e.entryNodeId.value,
-            rootExecutionTokenId = e.rootExecutionTokenId.value,
-            token = Some(tokenToProto(e.token)),
-            envelopeMaxBytes = e.envelopeMaxBytes,
-            idempotencyWindowSize = e.idempotencyWindowSize,
-            initializedAtMillis = e.initializedAtMillis
+        Some(
+          Event.LotInitialized(
+            LotInitializedPO(
+              originalLotId = e.originalLotId.value,
+              lotId = e.lotId.value,
+              workOrderId = e.workOrderId.value,
+              totalItems = e.totalItems,
+              totalAmountMinor = e.totalAmountMinor,
+              entryNodeId = e.entryNodeId.value,
+              rootExecutionTokenId = e.rootExecutionTokenId.value,
+              token = Some(tokenToProto(e.token)),
+              envelopeMaxBytes = e.envelopeMaxBytes,
+              idempotencyWindowSize = e.idempotencyWindowSize,
+              initializedAtMillis = e.initializedAtMillis
+            )
           )
         )
       case e: ProcessBatchDispatched =>
-        Event.ProcessBatchDispatched(
-          LotProcessBatchDispatchedPO(
-            processBatchId = e.processBatchId.value,
-            nodeId = e.nodeId.value,
-            executionTokenId = e.executionTokenId.value,
-            itemCount = e.itemCount,
-            amountMinor = e.amountMinor,
-            isDecisionPoint = e.isDecisionPoint,
-            countsTowardConservation = e.countsTowardConservation,
-            dispatchedAtMillis = e.dispatchedAtMillis
+        Some(
+          Event.ProcessBatchDispatched(
+            LotProcessBatchDispatchedPO(
+              processBatchId = e.processBatchId.value,
+              nodeId = e.nodeId.value,
+              executionTokenId = e.executionTokenId.value,
+              itemCount = e.itemCount,
+              amountMinor = e.amountMinor,
+              isDecisionPoint = e.isDecisionPoint,
+              countsTowardConservation = e.countsTowardConservation,
+              dispatchedAtMillis = e.dispatchedAtMillis
+            )
           )
         )
       case e: FeedbackSettled =>
-        Event.FeedbackSettled(
-          LotFeedbackSettledPO(
-            feedbackId = e.feedbackId.value,
-            processBatchId = e.processBatchId.map(_.value),
-            nodeId = e.nodeId.value,
-            settlementClass = settlementToProto(e.settlementClass),
-            itemCount = e.itemCount,
-            amountMinor = e.amountMinor,
-            fromManualDisposition = e.fromManualDisposition,
-            clearsDecisionTracking = e.clearsDecisionTracking,
-            closesLotTerminal = e.closesLotTerminal,
-            settledAtMillis = e.settledAtMillis,
-            isTerminalSettlement = e.isTerminalSettlement
+        Some(
+          Event.FeedbackSettled(
+            LotFeedbackSettledPO(
+              feedbackId = e.feedbackId.value,
+              processBatchId = e.processBatchId.map(_.value),
+              nodeId = e.nodeId.value,
+              settlementClass = settlementToProto(e.settlementClass),
+              itemCount = e.itemCount,
+              amountMinor = e.amountMinor,
+              fromManualDisposition = e.fromManualDisposition,
+              clearsDecisionTracking = e.clearsDecisionTracking,
+              closesLotTerminal = e.closesLotTerminal,
+              settledAtMillis = e.settledAtMillis,
+              isTerminalSettlement = e.isTerminalSettlement
+            )
           )
         )
       case e: LotHeld =>
-        Event.LotHeld(
-          LotHeldPO(
-            hold = Some(holdToProto(e.hold)),
-            marksDecisionTimedOut = e.marksDecisionTimedOut,
-            heldAtMillis = e.heldAtMillis
+        Some(
+          Event.LotHeld(
+            LotHeldPO(
+              hold = Some(holdToProto(e.hold)),
+              marksDecisionTimedOut = e.marksDecisionTimedOut,
+              heldAtMillis = e.heldAtMillis
+            )
           )
         )
       case e: LotHoldReleased =>
-        Event.LotHoldReleased(
-          LotHoldReleasedPO(
-            holdId = e.holdId.value,
-            isBreakpointRelease = e.isBreakpointRelease,
-            armStepToNextOutcome = e.armStepToNextOutcome,
-            closesLotTerminal = e.closesLotTerminal,
-            releasedAtMillis = e.releasedAtMillis
+        Some(
+          Event.LotHoldReleased(
+            LotHoldReleasedPO(
+              holdId = e.holdId.value,
+              isBreakpointRelease = e.isBreakpointRelease,
+              armStepToNextOutcome = e.armStepToNextOutcome,
+              closesLotTerminal = e.closesLotTerminal,
+              releasedAtMillis = e.releasedAtMillis
+            )
           )
         )
+      case _ => None
+    }
+  }
+
+  private def encodeControlEvent(event: LotEvent): Option[LotEventPO.Event] = {
+    import LotEvent._
+    import LotEventPO.Event
+    event match {
       case e: BreakpointDispatchParked =>
-        Event.BreakpointDispatchParked(
-          LotBreakpointDispatchParkedPO(
-            pending = Some(pendingToProto(e.pending)),
-            breakpointHolds = e.breakpointHolds.map(holdToProto),
-            disarmsStepToNextOutcome = e.disarmsStepToNextOutcome,
-            fromUncertainRework = e.fromUncertainRework,
-            parkedAtMillis = e.parkedAtMillis
+        Some(
+          Event.BreakpointDispatchParked(
+            LotBreakpointDispatchParkedPO(
+              pending = Some(pendingToProto(e.pending)),
+              breakpointHolds = e.breakpointHolds.map(holdToProto),
+              disarmsStepToNextOutcome = e.disarmsStepToNextOutcome,
+              fromUncertainRework = e.fromUncertainRework,
+              parkedAtMillis = e.parkedAtMillis
+            )
           )
         )
       case e: BreakpointDispatchReleased =>
-        Event.BreakpointDispatchReleased(
-          LotBreakpointDispatchReleasedPO(
-            releasedPrimaryHoldIds = e.releasedPrimaryHoldIds.map(_.value),
-            releasedItems = e.releasedItems,
-            releasedAmountMinor = e.releasedAmountMinor,
-            releasedAtMillis = e.releasedAtMillis
+        Some(
+          Event.BreakpointDispatchReleased(
+            LotBreakpointDispatchReleasedPO(
+              releasedPrimaryHoldIds = e.releasedPrimaryHoldIds.map(_.value),
+              releasedItems = e.releasedItems,
+              releasedAmountMinor = e.releasedAmountMinor,
+              releasedAtMillis = e.releasedAtMillis
+            )
           )
         )
       case e: BreakpointDispositionApplied =>
-        Event.BreakpointDispositionApplied(
-          LotBreakpointDispositionAppliedPO(
-            holdId = e.holdId.value,
-            clearedHoldIds = e.clearedHoldIds.map(_.value),
-            countsTowardConservation = e.countsTowardConservation,
-            isTerminalOutcome = e.isTerminalOutcome,
-            itemCount = e.itemCount,
-            amountMinor = e.amountMinor,
-            closesLotTerminal = e.closesLotTerminal,
-            attribution = Some(attributionToProto(e.attribution)),
-            appliedAtMillis = e.appliedAtMillis,
-            targetNodeId = e.targetNodeId.map(_.value)
+        Some(
+          Event.BreakpointDispositionApplied(
+            LotBreakpointDispositionAppliedPO(
+              holdId = e.holdId.value,
+              clearedHoldIds = e.clearedHoldIds.map(_.value),
+              countsTowardConservation = e.countsTowardConservation,
+              isTerminalOutcome = e.isTerminalOutcome,
+              itemCount = e.itemCount,
+              amountMinor = e.amountMinor,
+              closesLotTerminal = e.closesLotTerminal,
+              attribution = Some(attributionToProto(e.attribution)),
+              appliedAtMillis = e.appliedAtMillis,
+              targetNodeId = e.targetNodeId.map(_.value)
+            )
           )
         )
       case e: LotTokenAwaitingMarked =>
-        Event.LotTokenAwaitingMarked(LotTokenAwaitingMarkedPO(markedAtMillis = e.markedAtMillis))
+        Some(Event.LotTokenAwaitingMarked(LotTokenAwaitingMarkedPO(markedAtMillis = e.markedAtMillis)))
       case e: LotTokenUpdated =>
-        Event.LotTokenUpdated(
-          LotTokenUpdatedPO(
-            token = Some(tokenToProto(e.token)),
-            closesLotTerminal = e.closesLotTerminal,
-            updatedAtMillis = e.updatedAtMillis
+        Some(
+          Event.LotTokenUpdated(
+            LotTokenUpdatedPO(
+              token = Some(tokenToProto(e.token)),
+              closesLotTerminal = e.closesLotTerminal,
+              updatedAtMillis = e.updatedAtMillis
+            )
           )
         )
+      case _ => None
+    }
+  }
+
+  private def encodeTopologyEvent(event: LotEvent): LotEventPO.Event = {
+    import LotEvent._
+    import LotEventPO.Event
+    event match {
       case e: LotSplit =>
         Event.LotSplit(
           LotSplitPO(
@@ -209,104 +250,145 @@ object LotSerializer {
             occurredAtMillis = e.occurredAtMillis
           )
         )
+      case other =>
+        throw new IllegalArgumentException(s"Unsupported lot event: ${other.getClass.getName}")
     }
-    LotEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
   }
 
   def eventFromProto(po: LotEventPO): LotEvent = {
+    requireSchema(po.schemaVersion)
+    decodeFlowEvent(po.event)
+      .orElse(decodeControlEvent(po.event))
+      .getOrElse(decodeTopologyEvent(po.event))
+  }
+
+  private def decodeFlowEvent(event: LotEventPO.Event): Option[LotEvent] = {
     import LotEvent._
     import LotEventPO.Event
-    requireSchema(po.schemaVersion)
-    po.event match {
+    event match {
       case Event.LotInitialized(p) =>
-        LotInitialized(
-          originalLotId = OriginalLotId(p.originalLotId),
-          lotId = LotId(p.lotId),
-          workOrderId = WorkOrderId(p.workOrderId),
-          totalItems = p.totalItems,
-          totalAmountMinor = p.totalAmountMinor,
-          entryNodeId = NodeId(p.entryNodeId),
-          rootExecutionTokenId = ExecutionTokenId(p.rootExecutionTokenId),
-          token = tokenFromProto(requireOpt(p.token, "token")),
-          envelopeMaxBytes = p.envelopeMaxBytes,
-          idempotencyWindowSize = p.idempotencyWindowSize,
-          initializedAtMillis = p.initializedAtMillis
+        Some(
+          LotInitialized(
+            originalLotId = OriginalLotId(p.originalLotId),
+            lotId = LotId(p.lotId),
+            workOrderId = WorkOrderId(p.workOrderId),
+            totalItems = p.totalItems,
+            totalAmountMinor = p.totalAmountMinor,
+            entryNodeId = NodeId(p.entryNodeId),
+            rootExecutionTokenId = ExecutionTokenId(p.rootExecutionTokenId),
+            token = tokenFromProto(requireOpt(p.token, "token")),
+            envelopeMaxBytes = p.envelopeMaxBytes,
+            idempotencyWindowSize = p.idempotencyWindowSize,
+            initializedAtMillis = p.initializedAtMillis
+          )
         )
       case Event.ProcessBatchDispatched(p) =>
-        ProcessBatchDispatched(
-          processBatchId = ProcessBatchId(p.processBatchId),
-          nodeId = NodeId(p.nodeId),
-          executionTokenId = ExecutionTokenId(p.executionTokenId),
-          itemCount = p.itemCount,
-          amountMinor = p.amountMinor,
-          isDecisionPoint = p.isDecisionPoint,
-          countsTowardConservation = p.countsTowardConservation,
-          dispatchedAtMillis = p.dispatchedAtMillis
+        Some(
+          ProcessBatchDispatched(
+            processBatchId = ProcessBatchId(p.processBatchId),
+            nodeId = NodeId(p.nodeId),
+            executionTokenId = ExecutionTokenId(p.executionTokenId),
+            itemCount = p.itemCount,
+            amountMinor = p.amountMinor,
+            isDecisionPoint = p.isDecisionPoint,
+            countsTowardConservation = p.countsTowardConservation,
+            dispatchedAtMillis = p.dispatchedAtMillis
+          )
         )
       case Event.FeedbackSettled(p) =>
-        FeedbackSettled(
-          feedbackId = FeedbackId(p.feedbackId),
-          processBatchId = p.processBatchId.map(ProcessBatchId.apply),
-          nodeId = NodeId(p.nodeId),
-          settlementClass = settlementFromProto(p.settlementClass),
-          itemCount = p.itemCount,
-          amountMinor = p.amountMinor,
-          fromManualDisposition = p.fromManualDisposition,
-          clearsDecisionTracking = p.clearsDecisionTracking,
-          closesLotTerminal = p.closesLotTerminal,
-          settledAtMillis = p.settledAtMillis,
-          isTerminalSettlement = p.isTerminalSettlement
+        Some(
+          FeedbackSettled(
+            feedbackId = FeedbackId(p.feedbackId),
+            processBatchId = p.processBatchId.map(ProcessBatchId.apply),
+            nodeId = NodeId(p.nodeId),
+            settlementClass = settlementFromProto(p.settlementClass),
+            itemCount = p.itemCount,
+            amountMinor = p.amountMinor,
+            fromManualDisposition = p.fromManualDisposition,
+            clearsDecisionTracking = p.clearsDecisionTracking,
+            closesLotTerminal = p.closesLotTerminal,
+            settledAtMillis = p.settledAtMillis,
+            isTerminalSettlement = p.isTerminalSettlement
+          )
         )
       case Event.LotHeld(p) =>
-        LotHeld(
-          hold = holdFromProto(requireOpt(p.hold, "hold")),
-          marksDecisionTimedOut = p.marksDecisionTimedOut,
-          heldAtMillis = p.heldAtMillis
+        Some(
+          LotHeld(
+            hold = holdFromProto(requireOpt(p.hold, "hold")),
+            marksDecisionTimedOut = p.marksDecisionTimedOut,
+            heldAtMillis = p.heldAtMillis
+          )
         )
       case Event.LotHoldReleased(p) =>
-        LotHoldReleased(
-          holdId = HoldId(p.holdId),
-          isBreakpointRelease = p.isBreakpointRelease,
-          armStepToNextOutcome = p.armStepToNextOutcome,
-          closesLotTerminal = p.closesLotTerminal,
-          releasedAtMillis = p.releasedAtMillis
+        Some(
+          LotHoldReleased(
+            holdId = HoldId(p.holdId),
+            isBreakpointRelease = p.isBreakpointRelease,
+            armStepToNextOutcome = p.armStepToNextOutcome,
+            closesLotTerminal = p.closesLotTerminal,
+            releasedAtMillis = p.releasedAtMillis
+          )
         )
+      case _ => None
+    }
+  }
+
+  private def decodeControlEvent(event: LotEventPO.Event): Option[LotEvent] = {
+    import LotEvent._
+    import LotEventPO.Event
+    event match {
       case Event.BreakpointDispatchParked(p) =>
-        BreakpointDispatchParked(
-          pending = pendingFromProto(requireOpt(p.pending, "pending")),
-          breakpointHolds = p.breakpointHolds.map(holdFromProto).toVector,
-          disarmsStepToNextOutcome = p.disarmsStepToNextOutcome,
-          fromUncertainRework = p.fromUncertainRework,
-          parkedAtMillis = p.parkedAtMillis
+        Some(
+          BreakpointDispatchParked(
+            pending = pendingFromProto(requireOpt(p.pending, "pending")),
+            breakpointHolds = p.breakpointHolds.map(holdFromProto).toVector,
+            disarmsStepToNextOutcome = p.disarmsStepToNextOutcome,
+            fromUncertainRework = p.fromUncertainRework,
+            parkedAtMillis = p.parkedAtMillis
+          )
         )
       case Event.BreakpointDispatchReleased(p) =>
-        BreakpointDispatchReleased(
-          releasedPrimaryHoldIds = p.releasedPrimaryHoldIds.map(HoldId.apply).toVector,
-          releasedItems = p.releasedItems,
-          releasedAmountMinor = p.releasedAmountMinor,
-          releasedAtMillis = p.releasedAtMillis
+        Some(
+          BreakpointDispatchReleased(
+            releasedPrimaryHoldIds = p.releasedPrimaryHoldIds.map(HoldId.apply).toVector,
+            releasedItems = p.releasedItems,
+            releasedAmountMinor = p.releasedAmountMinor,
+            releasedAtMillis = p.releasedAtMillis
+          )
         )
       case Event.BreakpointDispositionApplied(p) =>
-        BreakpointDispositionApplied(
-          holdId = HoldId(p.holdId),
-          clearedHoldIds = p.clearedHoldIds.map(HoldId.apply).toVector,
-          countsTowardConservation = p.countsTowardConservation,
-          isTerminalOutcome = p.isTerminalOutcome,
-          itemCount = p.itemCount,
-          amountMinor = p.amountMinor,
-          closesLotTerminal = p.closesLotTerminal,
-          attribution = attributionFromProto(requireOpt(p.attribution, "attribution")),
-          appliedAtMillis = p.appliedAtMillis,
-          targetNodeId = p.targetNodeId.map(NodeId.apply)
+        Some(
+          BreakpointDispositionApplied(
+            holdId = HoldId(p.holdId),
+            clearedHoldIds = p.clearedHoldIds.map(HoldId.apply).toVector,
+            countsTowardConservation = p.countsTowardConservation,
+            isTerminalOutcome = p.isTerminalOutcome,
+            itemCount = p.itemCount,
+            amountMinor = p.amountMinor,
+            closesLotTerminal = p.closesLotTerminal,
+            attribution = attributionFromProto(requireOpt(p.attribution, "attribution")),
+            appliedAtMillis = p.appliedAtMillis,
+            targetNodeId = p.targetNodeId.map(NodeId.apply)
+          )
         )
       case Event.LotTokenAwaitingMarked(p) =>
-        LotTokenAwaitingMarked(markedAtMillis = p.markedAtMillis)
+        Some(LotTokenAwaitingMarked(markedAtMillis = p.markedAtMillis))
       case Event.LotTokenUpdated(p) =>
-        LotTokenUpdated(
-          token = tokenFromProto(requireOpt(p.token, "token")),
-          closesLotTerminal = p.closesLotTerminal,
-          updatedAtMillis = p.updatedAtMillis
+        Some(
+          LotTokenUpdated(
+            token = tokenFromProto(requireOpt(p.token, "token")),
+            closesLotTerminal = p.closesLotTerminal,
+            updatedAtMillis = p.updatedAtMillis
+          )
         )
+      case _ => None
+    }
+  }
+
+  private def decodeTopologyEvent(event: LotEventPO.Event): LotEvent = {
+    import LotEvent._
+    import LotEventPO.Event
+    event match {
       case Event.LotSplit(p) =>
         LotSplit(
           parentBranchId = BranchId(p.parentBranchId),
@@ -342,7 +424,7 @@ object LotSerializer {
           amountMinor = p.amountMinor,
           occurredAtMillis = p.occurredAtMillis
         )
-      case Event.Empty =>
+      case _ =>
         throw new IllegalArgumentException("lot event with empty oneof")
     }
   }

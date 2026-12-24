@@ -291,21 +291,35 @@ final case class LotState(
       updatedAtMillis = updatedAtMillis
     )
 
-  def applyEvent(event: LotEvent): LotState = event match {
-    case e: LotInitialized               => applyInitialized(e)
-    case e: ProcessBatchDispatched       => applyBatchDispatched(e)
-    case e: FeedbackSettled              => applyFeedbackSettled(e)
-    case e: LotHeld                      => applyLotHeld(e)
-    case e: LotHoldReleased              => applyLotHoldReleased(e)
-    case e: BreakpointDispatchParked     => applyBreakpointParked(e)
-    case e: BreakpointDispatchReleased   => applyBreakpointReleased(e)
-    case e: BreakpointDispositionApplied => applyBreakpointDisposition(e)
-    case e: LotTokenAwaitingMarked       => copy(awaitingToken = true, updatedAtMillis = e.markedAtMillis)
-    case e: LotTokenUpdated              => applyTokenUpdated(e)
-    case e: LotSplit                     => copy(activeBranchCount = activeBranchCount + e.addedBranches, updatedAtMillis = e.occurredAtMillis)
-    case e: LotJoinWaitRecorded          => copy(waitingJoinCount = waitingJoinCount + 1L, updatedAtMillis = e.enteredWaitAtMillis)
-    case e: LotJoined                    => applyLotJoined(e)
-    case e: LotReworkLooped              => copy(updatedAtMillis = e.occurredAtMillis)
+  def applyEvent(event: LotEvent): LotState =
+    applyFlowEvent(event)
+      .orElse(applyControlEvent(event))
+      .getOrElse(applyTopologyEvent(event))
+
+  private def applyFlowEvent(event: LotEvent): Option[LotState] = event match {
+    case e: LotInitialized         => Some(applyInitialized(e))
+    case e: ProcessBatchDispatched => Some(applyBatchDispatched(e))
+    case e: FeedbackSettled        => Some(applyFeedbackSettled(e))
+    case e: LotHeld                => Some(applyLotHeld(e))
+    case e: LotHoldReleased        => Some(applyLotHoldReleased(e))
+    case _                         => None
+  }
+
+  private def applyControlEvent(event: LotEvent): Option[LotState] = event match {
+    case e: BreakpointDispatchParked     => Some(applyBreakpointParked(e))
+    case e: BreakpointDispatchReleased   => Some(applyBreakpointReleased(e))
+    case e: BreakpointDispositionApplied => Some(applyBreakpointDisposition(e))
+    case e: LotTokenAwaitingMarked       => Some(copy(awaitingToken = true, updatedAtMillis = e.markedAtMillis))
+    case e: LotTokenUpdated              => Some(applyTokenUpdated(e))
+    case _                               => None
+  }
+
+  private def applyTopologyEvent(event: LotEvent): LotState = event match {
+    case e: LotSplit            => copy(activeBranchCount = activeBranchCount + e.addedBranches, updatedAtMillis = e.occurredAtMillis)
+    case e: LotJoinWaitRecorded => copy(waitingJoinCount = waitingJoinCount + 1L, updatedAtMillis = e.enteredWaitAtMillis)
+    case e: LotJoined           => applyLotJoined(e)
+    case e: LotReworkLooped     => copy(updatedAtMillis = e.occurredAtMillis)
+    case _                      => this
   }
 
   private def applyInitialized(ev: LotInitialized): LotState =
@@ -366,36 +380,9 @@ final case class LotState(
   }
 
   private def applyFeedbackSettled(ev: FeedbackSettled): LotState = {
-    val nextInFlight = ev.processBatchId match {
-      case Some(bid) => inFlightBatches.removed(bid)
-      case None      => inFlightBatches
-    }
+    val nextInFlight = ev.processBatchId.fold(inFlightBatches)(inFlightBatches.removed)
     val (nextCompItems, nextCompAmt, nextFailItems, nextFailAmt, nextUncItems, nextUncAmt) =
-      if (ev.fromManualDisposition) {
-        val remUncItems = uncertainItems - ev.itemCount
-        val remUncAmt   = uncertainAmountMinor - ev.amountMinor
-        ev.settlementClass match {
-          case SettlementClass.Succeeded =>
-            (completedItems + ev.itemCount, completedAmountMinor + ev.amountMinor, failedItems, failedAmountMinor, remUncItems, remUncAmt)
-          case SettlementClass.Failed =>
-            (completedItems, completedAmountMinor, failedItems + ev.itemCount, failedAmountMinor + ev.amountMinor, remUncItems, remUncAmt)
-          case SettlementClass.Uncertain =>
-            (completedItems, completedAmountMinor, failedItems, failedAmountMinor, remUncItems, remUncAmt)
-        }
-      } else if (!ev.isTerminalSettlement) {
-        // Non-terminal hop: physical HistorySummary records real itemCount & settlementClass,
-        // while conservation shifts from inFlight to the next hop or pendingDispatches.
-        (completedItems, completedAmountMinor, failedItems, failedAmountMinor, uncertainItems, uncertainAmountMinor)
-      } else {
-        ev.settlementClass match {
-          case SettlementClass.Succeeded =>
-            (completedItems + ev.itemCount, completedAmountMinor + ev.amountMinor, failedItems, failedAmountMinor, uncertainItems, uncertainAmountMinor)
-          case SettlementClass.Failed =>
-            (completedItems, completedAmountMinor, failedItems + ev.itemCount, failedAmountMinor + ev.amountMinor, uncertainItems, uncertainAmountMinor)
-          case SettlementClass.Uncertain =>
-            (completedItems, completedAmountMinor, failedItems, failedAmountMinor, uncertainItems + ev.itemCount, uncertainAmountMinor + ev.amountMinor)
-        }
-      }
+      computeFeedbackTotals(ev)
 
     // C-09: manual disposition NEVER fabricates physical HistorySummary visits.
     val nextHistory =
@@ -423,6 +410,37 @@ final case class LotState(
     )
     if (ev.closesLotTerminal) updated.closeTerminal(ev.settledAtMillis) else updated
   }
+
+  private def computeFeedbackTotals(ev: FeedbackSettled): (Long, Long, Long, Long, Long, Long) =
+    if (ev.fromManualDisposition) computeManualDispositionTotals(ev)
+    else if (!ev.isTerminalSettlement) {
+      // Non-terminal hop: physical HistorySummary records real itemCount & settlementClass,
+      // while conservation shifts from inFlight to the next hop or pendingDispatches.
+      (completedItems, completedAmountMinor, failedItems, failedAmountMinor, uncertainItems, uncertainAmountMinor)
+    } else computeTerminalFeedbackTotals(ev)
+
+  private def computeManualDispositionTotals(ev: FeedbackSettled): (Long, Long, Long, Long, Long, Long) = {
+    val remUncItems = uncertainItems - ev.itemCount
+    val remUncAmt   = uncertainAmountMinor - ev.amountMinor
+    ev.settlementClass match {
+      case SettlementClass.Succeeded =>
+        (completedItems + ev.itemCount, completedAmountMinor + ev.amountMinor, failedItems, failedAmountMinor, remUncItems, remUncAmt)
+      case SettlementClass.Failed =>
+        (completedItems, completedAmountMinor, failedItems + ev.itemCount, failedAmountMinor + ev.amountMinor, remUncItems, remUncAmt)
+      case SettlementClass.Uncertain =>
+        (completedItems, completedAmountMinor, failedItems, failedAmountMinor, remUncItems, remUncAmt)
+    }
+  }
+
+  private def computeTerminalFeedbackTotals(ev: FeedbackSettled): (Long, Long, Long, Long, Long, Long) =
+    ev.settlementClass match {
+      case SettlementClass.Succeeded =>
+        (completedItems + ev.itemCount, completedAmountMinor + ev.amountMinor, failedItems, failedAmountMinor, uncertainItems, uncertainAmountMinor)
+      case SettlementClass.Failed =>
+        (completedItems, completedAmountMinor, failedItems + ev.itemCount, failedAmountMinor + ev.amountMinor, uncertainItems, uncertainAmountMinor)
+      case SettlementClass.Uncertain =>
+        (completedItems, completedAmountMinor, failedItems, failedAmountMinor, uncertainItems + ev.itemCount, uncertainAmountMinor + ev.amountMinor)
+    }
 
   private def applyLotHeld(ev: LotHeld): LotState =
     copy(
@@ -550,19 +568,15 @@ final case class LotState(
       itemCount: Long,
       atMillis: Long
   ): HistorySummary = {
-    val category = settlementClass match {
-      case SettlementClass.Succeeded => OutcomeCategory.Succeeded
-      case SettlementClass.Failed    => OutcomeCategory.Failed
-      case SettlementClass.Uncertain => OutcomeCategory.Uncertain
-    }
+    val (category, addSucc, addFail, addUnc) = settlementHistoryDelta(settlementClass, itemCount)
     val updatedNode = historySummary.entries.get(nodeId) match {
       case None =>
         NodeSummary(
           visitCount = 1,
           lastCategory = category,
-          totalSucceeded = if (settlementClass == SettlementClass.Succeeded) itemCount else 0L,
-          totalFailed = if (settlementClass == SettlementClass.Failed) itemCount else 0L,
-          totalUncertain = if (settlementClass == SettlementClass.Uncertain) itemCount else 0L,
+          totalSucceeded = addSucc,
+          totalFailed = addFail,
+          totalUncertain = addUnc,
           firstEnteredAtMillis = atMillis,
           lastExitedAtMillis = atMillis
         )
@@ -570,13 +584,22 @@ final case class LotState(
         prev.copy(
           visitCount = prev.visitCount + 1,
           lastCategory = category,
-          totalSucceeded = prev.totalSucceeded + (if (settlementClass == SettlementClass.Succeeded) itemCount else 0L),
-          totalFailed = prev.totalFailed + (if (settlementClass == SettlementClass.Failed) itemCount else 0L),
-          totalUncertain = prev.totalUncertain + (if (settlementClass == SettlementClass.Uncertain) itemCount else 0L),
+          totalSucceeded = prev.totalSucceeded + addSucc,
+          totalFailed = prev.totalFailed + addFail,
+          totalUncertain = prev.totalUncertain + addUnc,
           lastExitedAtMillis = atMillis
         )
     }
     HistorySummary(historySummary.entries.updated(nodeId, updatedNode))
+  }
+
+  private def settlementHistoryDelta(
+      settlementClass: SettlementClass,
+      itemCount: Long
+  ): (OutcomeCategory, Long, Long, Long) = settlementClass match {
+    case SettlementClass.Succeeded => (OutcomeCategory.Succeeded, itemCount, 0L, 0L)
+    case SettlementClass.Failed    => (OutcomeCategory.Failed, 0L, itemCount, 0L)
+    case SettlementClass.Uncertain => (OutcomeCategory.Uncertain, 0L, 0L, itemCount)
   }
 
   private def appendIdempotencyId(

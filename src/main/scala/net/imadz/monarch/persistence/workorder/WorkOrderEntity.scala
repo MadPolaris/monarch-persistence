@@ -188,12 +188,7 @@ object WorkOrderEntity {
           Effect.reply(cmd.replyTo)(Right(WorkOrderMutationReply(None, state.toView(tombstoneTimerActive))))
         case (_: WorkOrderPhase.Held, _: WorkOrderPhaseTarget.ToHeld) =>
           Effect.reply(cmd.replyTo)(Right(WorkOrderMutationReply(None, state.toView(tombstoneTimerActive))))
-        case (_, _: WorkOrderPhaseTarget.ToTerminal)
-            if state.activeWipItems != 0L ||
-              state.activeWipBytes != 0L ||
-              state.inFlightAmountMinor != 0L ||
-              state.uncertainHeldAmountMinor != 0L ||
-              state.pendingBreakpointAmountMinor != 0L =>
+        case (_, _: WorkOrderPhaseTarget.ToTerminal) if hasOpenWorkInProgress(state) =>
           Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(WorkOrderRejectCodes.ActiveWipNonZero)))
         case (_, WorkOrderPhaseTarget.ToActive(stage)) =>
           persistPhaseChange(WorkOrderPhase.Active(stage), cmd.replyTo)
@@ -207,6 +202,13 @@ object WorkOrderEntity {
             cmd.replyTo ! Right(WorkOrderMutationReply(Some("WorkOrderPhaseChanged"), updated.toView(tombstoneTimerActive)))
           }
       }
+
+    private def hasOpenWorkInProgress(state: WorkOrderState): Boolean =
+      state.activeWipItems != 0L ||
+        state.activeWipBytes != 0L ||
+        state.inFlightAmountMinor != 0L ||
+        state.uncertainHeldAmountMinor != 0L ||
+        state.pendingBreakpointAmountMinor != 0L
 
     private def persistPhaseChange(
         nextPhase: WorkOrderPhase,
