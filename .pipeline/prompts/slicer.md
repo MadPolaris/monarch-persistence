@@ -11,6 +11,6 @@ Read the provided baseline/execution plan, `AGENTS.md`, and `monarch_guardrails_
    - **Pre-Advance Wiring Completeness Check**: Every slice's `depends_on`, `target_files`, and `ears_focus` MUST trace an unbroken end-to-end wiring chain across `core → application → infrastructure` (zero dead islands, zero orphan ports/events) before downstream slices advance.
 2. Every slice MUST pass `./scripts/monarch-persistence-gate.sh --tier0` (or `--tier0 --spec-lock` for spec-only slices), `--tier1 "*{slice_spec}"`, and `--tier2 --changed-since {slice_start_sha}` independently.
 3. Each slice MUST specify a non-empty `slice_spec` sbt `testOnly` wildcard (e.g. `WorkOrder*Spec`, `Lot*Spec`, `ControlPlane*Spec`) and `profile` (`scala-persistence` | `readside-backend` | `monitor-frontend`).
-4. Explicitly tag `reqs` (`REQ-*`), `anti_regression` (`F-01..F-13`, `C-01..C-12`, `R-01..R-13`), `target_files`, and `ears_focus` (explicitly naming the Onion layer and wiring boundary).
+4. Explicitly tag `reqs` (`REQ-*`), `anti_regression` (`F-01..F-13`, `C-01..C-12`, `R-01..R-16`), `ears_files` (populated as `[]` for brand-new waves to be filled by Specifier on spec lock, or exact relative paths under `slice_specs/` when specs already exist — NEVER rely on filename-prefix inference), `target_files`, and `ears_focus` (explicitly naming the Onion layer and wiring boundary).
 5. Output ONLY a valid JSON array matching `.pipeline/slices.json` schema inside a ```json ... ``` fence.
 6. Do NOT modify any repository files.

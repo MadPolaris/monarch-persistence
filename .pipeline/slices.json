@@ -38,6 +38,34 @@
       "R-12",
       "R-13"
     ],
+    "ears_files": [
+      "wave_2b1/control_plane_breakpoint_wait_timer_tick.ears",
+      "wave_2b1/control_plane_clear_breakpoint_wait.ears",
+      "wave_2b1/control_plane_escalate_breakpoint_wait.ears",
+      "wave_2b1/control_plane_track_breakpoint_wait.ears",
+      "wave_2b1/lot_apply_breakpoint_disposition.ears",
+      "wave_2b1/lot_apply_disposition.ears",
+      "wave_2b1/lot_apply_hold.ears",
+      "wave_2b1/lot_await_decision_point.ears",
+      "wave_2b1/lot_decision_timeout_tick.ears",
+      "wave_2b1/lot_dispatch_batch.ears",
+      "wave_2b1/lot_initialize.ears",
+      "wave_2b1/lot_mark_awaiting_token.ears",
+      "wave_2b1/lot_on_recovery_completed.ears",
+      "wave_2b1/lot_record_topology_edge.ears",
+      "wave_2b1/lot_release_breakpoint_hold.ears",
+      "wave_2b1/lot_release_hold.ears",
+      "wave_2b1/lot_settle_feedback.ears",
+      "wave_2b1/lot_time_elapsed.ears",
+      "wave_2b1/lot_update_token.ears",
+      "wave_2b1/work_order_activate.ears",
+      "wave_2b1/work_order_advance_feeder_cursor.ears",
+      "wave_2b1/work_order_compact_tombstone.ears",
+      "wave_2b1/work_order_on_recovery_completed.ears",
+      "wave_2b1/work_order_tombstone_timer_tick.ears",
+      "wave_2b1/work_order_transition_phase.ears",
+      "wave_2b1/work_order_update_conwip.ears"
+    ],
     "target_files": [
       "../knowledge_base/monarch/slice_specs/monarch_types.json",
       "../knowledge_base/monarch/slice_specs/wave_2b1/*.ears",
@@ -77,7 +105,7 @@
       "harden"
     ],
     "title": "WorkOrderEntity (P3 activation/tombstone, passive Feeder cursor & CONWIP ledger)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b1-00"
     ],
@@ -96,6 +124,15 @@
       "R-12",
       "R-13"
     ],
+    "ears_files": [
+      "wave_2b1/work_order_activate.ears",
+      "wave_2b1/work_order_advance_feeder_cursor.ears",
+      "wave_2b1/work_order_compact_tombstone.ears",
+      "wave_2b1/work_order_on_recovery_completed.ears",
+      "wave_2b1/work_order_tombstone_timer_tick.ears",
+      "wave_2b1/work_order_transition_phase.ears",
+      "wave_2b1/work_order_update_conwip.ears"
+    ],
     "target_files": [
       "src/main/protobuf/work_order.proto",
       "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntity.scala",
@@ -104,16 +141,29 @@
       "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializerSpec.scala"
     ],
     "ears_focus": "WorkOrder durable/transient split, TombstoneTimerTick clock-skew auto-rearm, passive Feeder cursor & CONWIP closure",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "bb06beb",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
+    "retro_report": ".pipeline/retro/W2b1-01_ring5_attribution.md",
+    "round_feedback_count": 6,
     "last_commit": null,
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T11:01:23.035845+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 hardening, R-14/R-15, companionDimensions & Option A EARS backfill verified"
+      }
+    ],
+    "worker_sessions": {
+      "harden": "353568a9-6a89-49ab-b6b5-fcc9f4e14074"
+    }
   },
   {
     "id": "W2b1-02",
@@ -123,7 +173,7 @@
       "harden"
     ],
     "title": "LotEntity (S2 conservation, Multi-Hold, Breakpoint dispatch gate, ApplyDisposition & Topology edges)",
-    "status": "pending",
+    "status": "in_progress",
     "depends_on": [
       "W2b1-01"
     ],
@@ -147,6 +197,23 @@
       "R-12",
       "R-13"
     ],
+    "ears_files": [
+      "wave_2b1/lot_apply_breakpoint_disposition.ears",
+      "wave_2b1/lot_apply_disposition.ears",
+      "wave_2b1/lot_apply_hold.ears",
+      "wave_2b1/lot_await_decision_point.ears",
+      "wave_2b1/lot_decision_timeout_tick.ears",
+      "wave_2b1/lot_dispatch_batch.ears",
+      "wave_2b1/lot_initialize.ears",
+      "wave_2b1/lot_mark_awaiting_token.ears",
+      "wave_2b1/lot_on_recovery_completed.ears",
+      "wave_2b1/lot_record_topology_edge.ears",
+      "wave_2b1/lot_release_breakpoint_hold.ears",
+      "wave_2b1/lot_release_hold.ears",
+      "wave_2b1/lot_settle_feedback.ears",
+      "wave_2b1/lot_time_elapsed.ears",
+      "wave_2b1/lot_update_token.ears"
+    ],
     "target_files": [
       "src/main/protobuf/lot.proto",
       "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
@@ -155,7 +222,7 @@
       "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala"
     ],
     "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
-    "slice_start_sha": null,
+    "slice_start_sha": "a7cbc8c",
     "completed_stages": [],
     "approved_gates": [],
     "pending_human_gate": null,
@@ -164,7 +231,9 @@
     "last_commit": null,
     "blocked_reason": null,
     "human_signoff_log": [],
-    "worker_sessions": {}
+    "worker_sessions": {
+      "code": "22eea3f3-14a6-4323-921c-8bf7b42fc15f"
+    }
   },
   {
     "id": "W2b1-03",
@@ -192,6 +261,12 @@
       "R-10",
       "R-12",
       "R-13"
+    ],
+    "ears_files": [
+      "wave_2b1/control_plane_breakpoint_wait_timer_tick.ears",
+      "wave_2b1/control_plane_clear_breakpoint_wait.ears",
+      "wave_2b1/control_plane_escalate_breakpoint_wait.ears",
+      "wave_2b1/control_plane_track_breakpoint_wait.ears"
     ],
     "target_files": [
       "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActor.scala",

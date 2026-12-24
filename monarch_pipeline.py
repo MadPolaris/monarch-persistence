@@ -59,6 +59,9 @@ from typing import Any, Iterator, Optional
 # =============================================================================
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
+SLICE_SPECS_DIR = (REPO_ROOT / ".." / "knowledge_base" / "monarch" / "slice_specs").resolve()
+MONARCH_KB_DIR = SLICE_SPECS_DIR.parent
+TEST_SCALA_DIR = REPO_ROOT / "src" / "test" / "scala"
 PIPELINE_DIR = REPO_ROOT / ".pipeline"
 CONFIG_FILE = PIPELINE_DIR / "pipeline_config.json"
 SLICES_FILE = PIPELINE_DIR / "slices.json"
@@ -715,6 +718,16 @@ def validate_slices_schema(slices: Any, source_label: str = ".pipeline/slices.js
                 raise ValueError(f"{source_label}[{idx}] ({sid}): invalid 'stages' {s['stages']!r}")
         if "depends_on" in s and not isinstance(s["depends_on"], list):
             raise ValueError(f"{source_label}[{idx}] ({sid}): 'depends_on' must be a list")
+        if "ears_files" in s and s["ears_files"] is not None:
+            ef = s["ears_files"]
+            if not isinstance(ef, list) or not all(isinstance(x, str) and x.strip() for x in ef):
+                raise ValueError(f"{source_label}[{idx}] ({sid}): 'ears_files' must be a list of non-empty relative paths")
+            if len(set(ef)) != len(ef):
+                raise ValueError(f"{source_label}[{idx}] ({sid}): 'ears_files' contains duplicate entries")
+            for x in ef:
+                if x.startswith("/") or ".." in pathlib.Path(x).parts or x.endswith(".zh.ears"):
+                    raise ValueError(f"{source_label}[{idx}] ({sid}): invalid ears_files entry {x!r}")
+        s.setdefault("ears_files", [])
         s.setdefault("profile", None)
         s.setdefault("slice_spec", "")
         s.setdefault("tier2_extra_args", "")
@@ -749,12 +762,179 @@ def save_slice_merged(updated_slice: dict[str, Any]) -> None:
     replaced = False
     for i, item in enumerate(latest):
         if item.get("id") == updated_slice.get("id"):
-            latest[i] = copy.deepcopy(updated_slice)
+            merged = copy.deepcopy(updated_slice)
+            if not merged.get("ears_files") and item.get("ears_files"):
+                merged["ears_files"] = copy.deepcopy(item["ears_files"])
+            latest[i] = merged
             replaced = True
             break
     if not replaced:
         latest.append(copy.deepcopy(updated_slice))
     atomic_write_json(SLICES_FILE, latest)
+
+
+def scan_locked_tck_headers() -> dict[str, list[tuple[str, str]]]:
+    """Scan *EarsContractSpec.scala headers -> {ears_basename: [(rel_tck_path, sourceSha256), ...]}."""
+    result: dict[str, list[tuple[str, str]]] = {}
+    if not TEST_SCALA_DIR.exists():
+        return result
+    src_re = re.compile(r"^//\s*source:\s*(\S+)\s*$", re.MULTILINE)
+    sha_re = re.compile(r"^//\s*sourceSha256:\s*([a-f0-9]{64})\s*$", re.MULTILINE)
+    for tck_path in sorted(TEST_SCALA_DIR.rglob("*EarsContractSpec.scala")):
+        text = tck_path.read_text(encoding="utf-8")
+        m_src = src_re.search(text)
+        m_sha = sha_re.search(text)
+        if not m_src or not m_sha:
+            continue
+        rel = tck_path.relative_to(REPO_ROOT).as_posix()
+        result.setdefault(m_src.group(1), []).append((rel, m_sha.group(1)))
+    return result
+
+
+def _committed_ears_sha256(rel_ears: str) -> tuple[bool, str]:
+    """Return (ok, sha256_or_error) for HEAD:slice_specs/<rel_ears> in knowledge_base/monarch (R-16)."""
+    if not (MONARCH_KB_DIR / ".git").exists():
+        return (True, "")
+    rc, out, err, _ = run_subprocess(
+        ["git", "-C", str(MONARCH_KB_DIR), "show", f"HEAD:slice_specs/{rel_ears}"],
+        timeout_sec=15,
+    )
+    if rc != 0:
+        return (False, (err or out or "not committed in HEAD").strip().splitlines()[0])
+    return (True, hashlib.sha256(out.encode("utf-8")).hexdigest())
+
+
+def validate_slice_ears_files(
+    slice_obj: dict[str, Any],
+    tck_map: Optional[dict[str, list[tuple[str, str]]]] = None,
+    require_tck_match: bool = True,
+) -> list[str]:
+    """Fail-closed validation of a slice's explicit ears_files manifest against disk, R-16 git HEAD, and locked TCK headers."""
+    sid = slice_obj.get("id", "<unknown>")
+    ears_files = slice_obj.get("ears_files")
+    errors: list[str] = []
+    if not isinstance(ears_files, list) or len(ears_files) == 0:
+        errors.append(f"[{sid}] EARS_FILES_EMPTY: slice must declare a non-empty 'ears_files' list in .pipeline/slices.json.")
+        return errors
+
+    if tck_map is None and require_tck_match:
+        tck_map = scan_locked_tck_headers()
+
+    seen: set[str] = set()
+    for rel in ears_files:
+        if not isinstance(rel, str) or not rel.strip():
+            errors.append(f"[{sid}] EARS_FILE_INVALID: empty entry in ears_files.")
+            continue
+        if rel in seen:
+            errors.append(f"[{sid}] EARS_FILE_DUPLICATE: duplicate entry '{rel}' in ears_files.")
+            continue
+        seen.add(rel)
+        if rel.endswith(".zh.ears") or not rel.endswith(".ears"):
+            errors.append(f"[{sid}] EARS_FILE_INVALID: '{rel}' must be a canonical .ears file (not .zh.ears).")
+            continue
+        full_path = (SLICE_SPECS_DIR / rel).resolve()
+        try:
+            full_path.relative_to(SLICE_SPECS_DIR)
+        except ValueError:
+            errors.append(f"[{sid}] EARS_FILE_OUTSIDE_ROOT: '{rel}' escapes {SLICE_SPECS_DIR}.")
+            continue
+        if not full_path.is_file():
+            errors.append(f"[{sid}] EARS_FILE_MISSING: '{rel}' does not exist at {full_path}.")
+            continue
+
+        live_sha = hashlib.sha256(full_path.read_bytes()).hexdigest()
+
+        # R-16: verify EARS file matches committed HEAD in knowledge_base/monarch
+        ok_git, git_sha_or_err = _committed_ears_sha256(rel)
+        if not ok_git:
+            errors.append(f"[{sid}] UNCOMMITTED_EARS_R16: '{rel}' not committed in knowledge_base/monarch HEAD ({git_sha_or_err}).")
+        elif git_sha_or_err and git_sha_or_err != live_sha:
+            errors.append(
+                f"[{sid}] UNCOMMITTED_EARS_R16: '{rel}' working tree sha256 ({live_sha[:12]}) != committed HEAD ({git_sha_or_err[:12]})."
+            )
+
+        if require_tck_match and tck_map is not None:
+            bn = full_path.name
+            matches = tck_map.get(bn, [])
+            if not matches:
+                errors.append(f"[{sid}] EARS_TCK_MISSING: '{rel}' has no locked *EarsContractSpec.scala with '// source: {bn}'.")
+            else:
+                for tck_rel, tck_sha in matches:
+                    if tck_sha != live_sha:
+                        errors.append(
+                            f"[{sid}] EARS_TCK_SHA_MISMATCH: '{rel}' ({live_sha[:12]}) != {tck_rel} sourceSha256 ({tck_sha[:12]})."
+                        )
+    return errors
+
+
+def validate_wave_ears_partition(slices: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Verify per-wave EARS partition completeness: union(non-specify slices) == all <wave>/*.ears (excl .zh.ears), zero overlap/omission."""
+    errors: list[str] = []
+    summaries: list[str] = []
+
+    waves: set[str] = set()
+    for s in slices:
+        for rel in s.get("ears_files") or []:
+            parts = pathlib.Path(rel).parts
+            if len(parts) >= 2:
+                waves.add(parts[0])
+
+    for wave in sorted(waves):
+        wave_dir = SLICE_SPECS_DIR / wave
+        if not wave_dir.is_dir():
+            errors.append(f"[{wave}] WAVE_DIR_MISSING: {wave_dir} does not exist.")
+            continue
+        disk_set = {
+            p.relative_to(SLICE_SPECS_DIR).as_posix()
+            for p in sorted(wave_dir.glob("*.ears"))
+            if not p.name.endswith(".zh.ears")
+        }
+
+        impl_owner: dict[str, str] = {}
+        impl_slices_in_wave: list[str] = []
+        spec_slices_in_wave: list[tuple[str, set[str]]] = []
+
+        for s in slices:
+            sid = s.get("id", "<unknown>")
+            ef_wave = [r for r in (s.get("ears_files") or []) if pathlib.Path(r).parts[:1] == (wave,)]
+            if not ef_wave:
+                continue
+            stages = list(s.get("stages") or STAGES_ORDER)
+            if stages == ["specify"]:
+                spec_slices_in_wave.append((sid, set(ef_wave)))
+                continue
+            impl_slices_in_wave.append(f"{sid}({len(ef_wave)})")
+            for rel in ef_wave:
+                if rel in impl_owner:
+                    errors.append(
+                        f"[{wave}] EARS_PARTITION_OVERLAP: '{rel}' claimed by both {impl_owner[rel]} and {sid}."
+                    )
+                else:
+                    impl_owner[rel] = sid
+
+        impl_union = set(impl_owner.keys())
+        missing = sorted(disk_set - impl_union)
+        extra = sorted(impl_union - disk_set)
+        if missing:
+            errors.append(f"[{wave}] EARS_PARTITION_MISSING: {len(missing)} wave .ears file(s) unassigned: {', '.join(missing)}")
+        if extra:
+            errors.append(f"[{wave}] EARS_PARTITION_EXTRA: {len(extra)} non-disk file(s) listed: {', '.join(extra)}")
+
+        for sid, spec_set in spec_slices_in_wave:
+            spec_missing = sorted(disk_set - spec_set)
+            spec_extra = sorted(spec_set - disk_set)
+            if spec_missing:
+                errors.append(f"[{wave}:{sid}] SPECIFY_SLICE_MISSING: missing {len(spec_missing)} file(s): {', '.join(spec_missing)}")
+            if spec_extra:
+                errors.append(f"[{wave}:{sid}] SPECIFY_SLICE_EXTRA: unknown {len(spec_extra)} file(s): {', '.join(spec_extra)}")
+
+        if not missing and not extra:
+            summaries.append(
+                f"{wave}: {len(impl_union)}/{len(disk_set)} .ears partitioned cleanly across {', '.join(impl_slices_in_wave)}"
+                + (f" (specify: {', '.join(f'{sid}({len(ss)})' for sid, ss in spec_slices_in_wave)})" if spec_slices_in_wave else "")
+            )
+
+    return errors, summaries
 
 
 def resolve_profile(config: dict[str, Any], slice_obj: dict[str, Any], cli_profile: Optional[str]) -> tuple[str, dict[str, Any]]:
@@ -1666,6 +1846,12 @@ def parse_verdict(output: str) -> tuple[bool, str]:
 # =============================================================================
 
 def render_slice_packet(s: dict[str, Any], profile_name: str, dry_run: bool = False) -> str:
+    ears_list = s.get("ears_files") or []
+    ears_block = (
+        "".join(f"  - `{f}`\n" for f in ears_list)
+        if ears_list
+        else "  - (none declared — specify stage must populate `ears_files` before locking)\n"
+    )
     content = (
         f"# Slice Packet: {s['id']} — {s['title']}\n\n"
         f"- **Profile**: `{profile_name}`\n"
@@ -1673,7 +1859,9 @@ def render_slice_packet(s: dict[str, Any], profile_name: str, dry_run: bool = Fa
         f"- **Target Test Spec Pattern (`slice_spec`)**: `{s.get('slice_spec') or 'N/A'}`\n"
         f"- **Associated REQs**: {', '.join(s.get('reqs', [])) or 'N/A'}\n"
         f"- **Anti-Regression Rules (MUST NOT VIOLATE)**: {', '.join(s.get('anti_regression', [])) or 'N/A'}\n"
-        f"- **Target Files**:\n"
+        f"- **EARS Files (`ears_files`, authoritative scope relative to `slice_specs/`)**:\n"
+        + ears_block
+        + f"- **Target Files**:\n"
         + "".join(f"  - `{f}`\n" for f in s.get("target_files", []))
         + f"- **EARS / Z3 / Contract TCK Focus**: {s.get('ears_focus', 'N/A')}\n"
     )
@@ -2352,6 +2540,39 @@ def cmd_status(_args: argparse.Namespace) -> None:
     print()
 
 
+def cmd_validate_ears(args: argparse.Namespace) -> None:
+    slices = load_slices()
+    tck_map = scan_locked_tck_headers()
+    all_errors: list[str] = []
+    checked_slices: list[str] = []
+
+    target_slices = [s for s in slices if not args.slice_id or s["id"] == args.slice_id]
+    if args.slice_id and not target_slices:
+        log(f"Slice ID '{args.slice_id}' not found in {SLICES_FILE}.", "ERROR")
+        sys.exit(2)
+
+    for s in target_slices:
+        errs = validate_slice_ears_files(s, tck_map=tck_map, require_tck_match=True)
+        all_errors.extend(errs)
+        if not errs:
+            checked_slices.append(f"{s['id']}({len(s.get('ears_files', []))})")
+
+    part_summaries: list[str] = []
+    if not args.slice_id:
+        part_errs, part_summaries = validate_wave_ears_partition(slices)
+        all_errors.extend(part_errs)
+
+    if all_errors:
+        log(f"FAIL [validate-ears]: {len(all_errors)} violation(s) found:", "ERROR")
+        for err in all_errors:
+            print(f"  - {err}", file=sys.stderr)
+        sys.exit(1)
+
+    log(f"PASS [validate-ears]: per-slice EARS + R-16 HEAD + TCK sourceSha256 verified for {', '.join(checked_slices)}", "OK")
+    for summary in part_summaries:
+        log(f"PASS [wave-partition]: {summary}", "OK")
+
+
 def cmd_approve(args: argparse.Namespace) -> None:
     with acquire_pipeline_lock(enabled=True):
         slices = load_slices()
@@ -2522,6 +2743,27 @@ def _cmd_run_locked(args: argparse.Namespace) -> None:
             continue
 
         profile_name, profile_cfg = resolve_profile(config, s, args.profile)
+
+        # Fail-closed EARS ledger + R-16 + TCK sourceSha256 preflight check before starting slice
+        slice_stages_preview: list[str] = list(s.get("stages") or STAGES_ORDER)
+        completed_preview: list[str] = list(s.get("completed_stages", []))
+        is_fresh_specify_only = (
+            slice_stages_preview == ["specify"]
+            and "specify" not in completed_preview
+            and not (s.get("ears_files") or [])
+        )
+        if not is_fresh_specify_only:
+            ears_errs = validate_slice_ears_files(s, require_tck_match=True)
+            if ears_errs:
+                log(f"[{s['id']}] Pre-start EARS ledger validation FAILED (fail-closed):", "ERROR")
+                for err_line in ears_errs:
+                    log(f"  - {err_line}", "ERROR")
+                sys.exit(2)
+            log(
+                f"[{s['id']}] EARS ledger verified: {len(s.get('ears_files', []))} file(s) exist, "
+                "committed in HEAD (R-16), and match locked TCK sourceSha256.",
+                "OK",
+            )
 
         # Auto-record slice_start_sha once at slice start (preserved across resumes)
         if not s.get("slice_start_sha"):
@@ -2731,6 +2973,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show backlog slice statuses, base SHAs, pending human gates, and Ring 5 reports")
 
+    p_ve = sub.add_parser("validate-ears", help="Fail-closed validation of slices.json ears_files ledger, R-16 commits, TCK sourceSha256, and wave partition")
+    p_ve.add_argument("--slice-id", help="Validate only a specific slice ID (skips full-wave partition check)")
+
     p_ks = sub.add_parser("key-status", help="Show Personal + Tenant 5-Key failover pool status (fingerprints only, zero secrets)")
     p_ks.add_argument("--reset-cooldown", action="store_true", help="Clear all recorded slot cooldown timers")
 
@@ -2791,6 +3036,7 @@ def main() -> None:
         "init": cmd_init,
         "slice": cmd_slice,
         "status": cmd_status,
+        "validate-ears": cmd_validate_ears,
         "key-status": cmd_key_status,
         "auth-mode": cmd_auth_mode,
         "approve": cmd_approve,
