@@ -11,7 +11,7 @@ async function upd(){try{const d=await(await fetch("/api")).json();
 const cur=d.slices.find(x=>x.status==="in_progress")||d.slices.at(-1);
 const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev.at(-1)||{};
 now.textContent="NOW "+cur.id+" "+(le.stage||"")+"/"+le.phase+" attempt "+(le.attempt??"-")+" · 上一事件 "+Math.round((Date.now()-new Date(le.ts))/60000)+" 分钟前 · "+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc));
-stages.innerHTML=["specify","code","harden","ring5_retro"].map((s,i)=>{const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);const on=i===idx;return "<div style="flex:1;padding:14px;border-radius:10px;border:2px solid "+(on?"#ffb020":"#334")+" ;opacity:"+(on?1:.45)+";background:"+(on?"#2a2008":"#111a2e")+""><b>"+s+"</b><br>"+(i<idx?"done":on?"● now "+le.phase+" a"+(le.attempt??"-"):"todo")+"</div>"}).join("");
+stages.innerHTML=["specify","code","harden","ring5_retro"].map(function(s,i){var order=["specify","code","harden","ring5_retro"];var idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);var on=i===idx;return "<div style=flex:1;padding:14px;border-radius:10px;border:2px_solid_"+(on?"#ffb020":"#334455")+";opacity:"+(on?1:.45)+"><b>"+s+"</b><br>"+(i<idx?"done":on?"now "+le.phase+" a"+(le.attempt||"-"):"todo")+"</div>"}).join("");
 meta.textContent=cur.title+" · "+new Date().toLocaleTimeString([],{hour12:false});
 procs.textContent=d.procs.join("\n")||"—";
 slices.textContent=d.slices.map(s=>s.id+" "+s.status+" ears="+(s.ears_files?s.ears_files.length:0)).join("\n");
