@@ -700,4 +700,386 @@ final class LotEntitySpec extends AnyFunSuite with BeforeAndAfterAll {
     val dispAfterExpiry = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-late"), NodeId("n-1"), ExecutionTokenId("exec-1"), 1L, 100L, replyTo = r))
     assert(dispAfterExpiry == Left(CoreRejectCodes.harmless(CoreRejectCodes.TokenExpired)))
   }
+
+  test("REQ-3.3 / R-14: InitializeLot rejects mismatched entity lotId or workOrderId fail-closed") {
+    val (_, lotId, woId, ref) = spawnLot()
+    val wrongLot = LotId("lot-wrong-id")
+    val badLotRes = ask(ref, r => LotCommand.InitializeLotCommand(
+      wrongLot, woId, 5L, 500L, NodeId("n-1"), ExecutionTokenId("exec-1"),
+      makeToken(woId, wrongLot), replyTo = r
+    ))
+    assert(badLotRes == Left(CoreRejectCodes.harmless(LotRejectCodes.LotIdMismatch)))
+
+    val wrongWo = WorkOrderId("wo-wrong-id")
+    val badWoRes = ask(ref, r => LotCommand.InitializeLotCommand(
+      lotId, wrongWo, 5L, 500L, NodeId("n-1"), ExecutionTokenId("exec-1"),
+      makeToken(wrongWo, lotId), replyTo = r
+    ))
+    assert(badWoRes == Left(CoreRejectCodes.harmless(CoreRejectCodes.TokenScopeWorkOrderMismatch)))
+  }
+
+  test("REQ-4.1 / R-12 / R-13: Settling a durable decision-point batch cancels timer even when cmd.isDecisionPointNode is false") {
+    val clockMs   = new AtomicLong(1000000L)
+    val timedOutC = new AtomicInteger(0)
+    val callbacks = LotCallbacks(onDecisionTimedOut = (_, _) => timedOutC.incrementAndGet())
+    val (_, lotId, woId, ref) = spawnLot(clockMs = clockMs, callbacks = callbacks)
+
+    val _ = ask(ref, r => LotCommand.InitializeLotCommand(lotId, woId, 10L, 1000L, NodeId("n-1"), ExecutionTokenId("exec-1"), makeToken(woId, lotId, expiresAtMillis = 5000000L), replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-dec"), NodeId("n-1"), ExecutionTokenId("exec-1"), 4L, 400L, isDecisionPoint = true, replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-other"), NodeId("n-1"), ExecutionTokenId("exec-1"), 6L, 600L, isDecisionPoint = false, replyTo = r))
+    val _ = ask(ref, r => LotCommand.AwaitDecisionPointCommand(ProcessBatchId("pb-dec"), r))
+
+    // Settle pb-dec with default isDecisionPointNode = false while pb-other remains in-flight
+    val settled = ask(ref, r => LotCommand.SettleFeedbackCommand(
+      feedbackId = FeedbackId("fb-dec-done"),
+      processBatchId = ProcessBatchId("pb-dec"),
+      nodeId = NodeId("n-1"),
+      batchItems = 4L,
+      batchAmountMinor = 400L,
+      settlementClass = SettlementClass.Succeeded,
+      isDecisionPointNode = false,
+      replyTo = r
+    ))
+    settled match {
+      case Right(ok) =>
+        assert(!ok.view.decisionPending)
+        assert(!ok.view.decisionTimerActive)
+        assert(ok.view.inFlightItems == 6L)
+      case other => fail(s"Unexpected settled: $other")
+    }
+
+    // Advancing past timeout MUST NOT fire a ghost DECISION_POINT_TIMEOUT hold
+    clockMs.set(1050000L)
+    val lateTick = ask(ref, LotCommand.DecisionTimeoutTickProbe.apply)
+    lateTick match {
+      case Right(ok) =>
+        assert(ok.emittedEvents == Vector.empty)
+        assert(!ok.view.decisionTimedOut)
+        assert(ok.view.holdKind == "None")
+        assert(timedOutC.get() == 0)
+      case other => fail(s"Unexpected lateTick: $other")
+    }
+  }
+
+  test("REQ-3.3 / C-09: Non-terminal SettleFeedback preserves real batchItems & settlementClass in HistorySummary without altering terminal counters") {
+    val (_, lotId, woId, ref) = spawnLot()
+    val _ = ask(ref, r => LotCommand.InitializeLotCommand(lotId, woId, 10L, 1000L, NodeId("n-1"), ExecutionTokenId("exec-1"), makeToken(woId, lotId), replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-hop-1"), NodeId("n-1"), ExecutionTokenId("exec-1"), 6L, 600L, replyTo = r))
+
+    val hopRes = ask(ref, r => LotCommand.SettleFeedbackCommand(
+      feedbackId = FeedbackId("fb-hop-1"),
+      processBatchId = ProcessBatchId("pb-hop-1"),
+      nodeId = NodeId("n-1"),
+      batchItems = 6L,
+      batchAmountMinor = 600L,
+      settlementClass = SettlementClass.Failed,
+      isTerminalSettlement = false,
+      nextHopNodeId = Some(NodeId("n-2")),
+      nextHopExecutionTokenId = Some(ExecutionTokenId("exec-1")),
+      nextHopProcessBatchId = Some(ProcessBatchId("pb-hop-2")),
+      replyTo = r
+    ))
+    hopRes match {
+      case Right(ok) =>
+        assert(ok.view.completedItems == 0L)
+        assert(ok.view.failedItems == 0L)
+        assert(ok.view.inFlightItems == 6L)
+        assert(ok.view.inFlightAmountMinor == 600L)
+        assert(ok.view.historyVisitCount == 1L)
+      case other => fail(s"Unexpected hopRes: $other")
+    }
+
+    // Verify exact HistorySummary entry via pure LotState fold of non-terminal FeedbackSettled
+    val st0 = LotState.empty(OriginalLotId("o-h"), lotId, woId, defaultSettings)
+      .applyEvent(LotEvent.LotInitialized(OriginalLotId("o-h"), lotId, woId, 10L, 1000L, NodeId("n-1"), ExecutionTokenId("exec-1"), makeToken(woId, lotId), EnvelopeBudget.DefaultMaxBytes, 1024, 1000L))
+      .applyEvent(LotEvent.ProcessBatchDispatched(ProcessBatchId("pb-hop-1"), NodeId("n-1"), ExecutionTokenId("exec-1"), 6L, 600L, isDecisionPoint = false, countsTowardConservation = true, 1001L))
+      .applyEvent(LotEvent.FeedbackSettled(FeedbackId("fb-hop-1"), Some(ProcessBatchId("pb-hop-1")), NodeId("n-1"), SettlementClass.Failed, 6L, 600L, fromManualDisposition = false, clearsDecisionTracking = false, closesLotTerminal = false, 1002L, isTerminalSettlement = false))
+    assert(st0.failedItems == 0L && st0.completedItems == 0L)
+    assert(st0.historySummary.entries(NodeId("n-1")).visitCount == 1)
+    assert(st0.historySummary.entries(NodeId("n-1")).lastCategory == OutcomeCategory.Failed)
+    assert(st0.historySummary.entries(NodeId("n-1")).totalFailed == 6L)
+  }
+
+  test("REQ-3.10 / C-10 / C-11: ApplyBreakpointDisposition rejects unkeyed breakpoint holdId and drains deferred Fork side-branches without dropping them") {
+    val dispatched = new java.util.concurrent.CopyOnWriteArrayList[(NodeId, Long, Long)]()
+    val callbacks  = LotCallbacks(onDispatchProcessBatch = (_, _, nodeId, items, amt) => { dispatched.add((nodeId, items, amt)); () })
+    val origId     = OriginalLotId("orig-side-drain")
+    val lotId      = LotId("lot-side-drain")
+    val woId       = WorkOrderId("wo-side-drain")
+    val clockMs    = new AtomicLong(1000000L)
+    val bpAttr     = JudgeAttribution(JudgeId("bp"), RuleVersion("v1"), ReasonCode.Breakpoint)
+    val bizAttr    = JudgeAttribution(JudgeId("biz"), RuleVersion("v1"), ReasonCode("AUDIT"))
+
+    // Seed a snapshot with:
+    // - Primary 10 items already terminally settled (completedItems=10, completedAmountMinor=1000)
+    // - An active unkeyed breakpoint hold bp-unkeyed (no pendingDispatches entry) -> must reject fail-closed
+    // - A keyed Fork side-branch pending dispatch on bp-side (countsTowardConservation = false)
+    // - An orthogonal business hold biz-1 keeping the lot non-runnable
+    val snapState = LotState(
+      originalLotId = origId,
+      lotId = lotId,
+      workOrderId = woId,
+      lotPhase = LotPhase.Active,
+      totalItems = 10L,
+      totalAmountMinor = 1000L,
+      completedItems = 10L,
+      completedAmountMinor = 1000L,
+      inFlightBatches = Map.empty,
+      activeExecutionTokenIds = Set(ExecutionTokenId("exec-1")),
+      token = Some(makeToken(woId, lotId, expiresAtMillis = 5000000L)),
+      activeHolds = Map(
+        HoldId("bp-unkeyed") -> LotHoldEntry(HoldId("bp-unkeyed"), ReasonCode.Breakpoint, bpAttr, 1000000L),
+        HoldId("bp-side") -> LotHoldEntry(HoldId("bp-side"), ReasonCode.Breakpoint, bpAttr, 1000000L),
+        HoldId("biz-1") -> LotHoldEntry(HoldId("biz-1"), ReasonCode("AUDIT"), bizAttr, 1000000L)
+      ),
+      pendingDispatches = Map(
+        HoldId("bp-side") -> LotPendingDispatch(
+          primaryHoldId = HoldId("bp-side"),
+          associatedHoldIds = Set(HoldId("bp-side")),
+          ruleIds = Vector(BreakpointRuleId("r-side")),
+          sourceNode = NodeId("n-1"),
+          targetNode = NodeId("n-side-orig"),
+          executionTokenId = ExecutionTokenId("exec-1"),
+          itemCount = 3L,
+          amountMinor = 300L,
+          sourceProcessBatchId = None,
+          sourceFeedbackId = None,
+          countsTowardConservation = false,
+          parkedAtMillis = 1000000L
+        )
+      ),
+      activeBranchCount = 1L,
+      updatedAtMillis = 1000000L
+    )
+    val snapKit = akka.persistence.testkit.scaladsl.SnapshotTestKit(testKit.system)
+    snapKit.persistForRecovery(LotEntity.persistenceIdFor(origId), (akka.persistence.testkit.SnapshotMeta(1L, 1000000L), snapState))
+    val ref = testKit.spawn(LotEntity(origId, lotId, woId, defaultSettings, verifier, callbacks, () => Instant.ofEpochMilli(clockMs.get())))
+
+    // 1. Unkeyed breakpoint holdId MUST fail closed with OUTCOME_CONSERVATION_BROKEN (no conservation double-counting)
+    val unkeyedRes = ask(ref, r => LotCommand.ApplyBreakpointDispositionCommand(
+      lotId, HoldId("bp-unkeyed"), bpAttr, 1L, 0L, countsTowardConservation = false, isTerminalOutcome = true, replyTo = r
+    ))
+    assert(unkeyedRes == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+
+    // Clear bp-unkeyed via ReleaseBreakpointHold
+    val _ = ask(ref, r => LotCommand.ReleaseBreakpointHoldCommand(lotId, HoldId("bp-unkeyed"), replyTo = r))
+
+    // 2. Non-terminal ApplyBreakpointDisposition on bp-side while biz-1 blocks runnability -> stays deferred with redirected target
+    val sideDeferred = ask(ref, r => LotCommand.ApplyBreakpointDispositionCommand(
+      lotId, HoldId("bp-side"), bpAttr, 3L, 300L, countsTowardConservation = false, isTerminalOutcome = false,
+      targetNodeId = Some(NodeId("n-side-redirect")), replyTo = r
+    ))
+    sideDeferred match {
+      case Right(ok) =>
+        assert(ok.emittedEvents == Vector("BreakpointDispositionApplied"))
+        assert(ok.view.holdKind == "Business")
+        assert(ok.view.lotPhase == "Active")
+      case other => fail(s"Unexpected sideDeferred: $other")
+    }
+
+    // 3. Releasing biz-1 MUST drain the deferred side-branch (NOT closeTerminal and silently drop it!)
+    val relBiz = ask(ref, r => LotCommand.ReleaseHoldCommand(lotId, HoldId("biz-1"), r))
+    relBiz match {
+      case Right(ok) =>
+        assert(ok.emittedEvents == Vector("LotHoldReleased", "BreakpointDispatchReleased", "ProcessBatchDispatched"))
+        assert(ok.view.lotPhase == "Active")
+        assert(ok.view.inFlightItems == 0L) // C-11: side branch does not inflate primary inFlightItems
+        assert(ok.view.completedItems == 10L)
+      case other => fail(s"Unexpected relBiz: $other")
+    }
+    assert(dispatched.size() == 1 && dispatched.get(0) == (NodeId("n-side-redirect"), 3L, 300L))
+  }
+
+  test("REQ-3.3 / R-12: Collision-free ProcessBatchId on post-crash drain/hop and reject duplicate nextHopProcessBatchId") {
+    val clockMs       = new AtomicLong(1000000L)
+    val dispatchedIds = new java.util.concurrent.CopyOnWriteArrayList[ProcessBatchId]()
+    val callbacks     = LotCallbacks(onDispatchProcessBatch = (_, bid, _, _, _) => { dispatchedIds.add(bid); () })
+    val (origId, lotId, woId, ref) = spawnLot(clockMs = clockMs, callbacks = callbacks)
+
+    val _ = ask(ref, r => LotCommand.InitializeLotCommand(lotId, woId, 10L, 1000L, NodeId("n-1"), ExecutionTokenId("exec-1"), makeToken(woId, lotId, expiresAtMillis = 5000000L), replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-1"), NodeId("n-1"), ExecutionTokenId("exec-1"), 4L, 400L, replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-2"), NodeId("n-1"), ExecutionTokenId("exec-1"), 6L, 600L, replyTo = r))
+
+    // (b) Explicit duplicate nextHopProcessBatchId colliding with active pb-2 MUST reject fail-closed
+    val dupHop = ask(ref, r => LotCommand.SettleFeedbackCommand(
+      feedbackId = FeedbackId("fb-dup-hop"),
+      processBatchId = ProcessBatchId("pb-1"),
+      nodeId = NodeId("n-1"),
+      batchItems = 4L,
+      batchAmountMinor = 400L,
+      settlementClass = SettlementClass.Succeeded,
+      isTerminalSettlement = false,
+      nextHopNodeId = Some(NodeId("n-2")),
+      nextHopExecutionTokenId = Some(ExecutionTokenId("exec-1")),
+      nextHopProcessBatchId = Some(ProcessBatchId("pb-2")),
+      replyTo = r
+    ))
+    assert(dupHop == Left(CoreRejectCodes.harmless(CoreRejectCodes.DuplicateInFlightBatch)))
+
+    // (a) Auto-generated hop batch ID at timestamp T=1000000L gets pb-hop-1000000-1
+    dispatchedIds.clear()
+    val hop1 = ask(ref, r => LotCommand.SettleFeedbackCommand(
+      feedbackId = FeedbackId("fb-hop-a"),
+      processBatchId = ProcessBatchId("pb-1"),
+      nodeId = NodeId("n-1"),
+      batchItems = 4L,
+      batchAmountMinor = 400L,
+      settlementClass = SettlementClass.Succeeded,
+      isTerminalSettlement = false,
+      nextHopNodeId = Some(NodeId("n-2")),
+      nextHopExecutionTokenId = Some(ExecutionTokenId("exec-1")),
+      replyTo = r
+    ))
+    hop1 match {
+      case Right(ok) =>
+        assert(ok.view.inFlightItems == 10L)
+        assert(ok.view.inFlightAmountMinor == 1000L)
+      case other => fail(s"Unexpected hop1: $other")
+    }
+    assert(dispatchedIds.size() == 1 && dispatchedIds.get(0) == ProcessBatchId("pb-hop-1000000-1"))
+
+    // Crash & recover at the EXACT SAME timestamp T=1000000L -> transient drainSeq resets to 0L
+    testKit.stop(ref)
+    val recovered = testKit.spawn(LotEntity(origId, lotId, woId, defaultSettings, verifier, callbacks, () => Instant.ofEpochMilli(clockMs.get())))
+    dispatchedIds.clear()
+
+    // Hop pb-2 at the exact same millisecond T=1000000L -> MUST skip occupied pb-hop-1000000-1 and allocate pb-hop-1000000-2
+    val hop2 = ask(recovered, r => LotCommand.SettleFeedbackCommand(
+      feedbackId = FeedbackId("fb-hop-b"),
+      processBatchId = ProcessBatchId("pb-2"),
+      nodeId = NodeId("n-1"),
+      batchItems = 6L,
+      batchAmountMinor = 600L,
+      settlementClass = SettlementClass.Succeeded,
+      isTerminalSettlement = false,
+      nextHopNodeId = Some(NodeId("n-2")),
+      nextHopExecutionTokenId = Some(ExecutionTokenId("exec-1")),
+      replyTo = r
+    ))
+    hop2 match {
+      case Right(ok) =>
+        assert(ok.view.inFlightItems == 10L)
+        assert(ok.view.inFlightAmountMinor == 1000L)
+      case other => fail(s"Unexpected hop2: $other")
+    }
+    assert(dispatchedIds.size() == 1 && dispatchedIds.get(0) == ProcessBatchId("pb-hop-1000000-2"))
+  }
+
+  test("REQ-3.3 / C-10: Two partial deferred Rework ApplyDispositions in the same millisecond with same batchId never collide in pendingDispatches") {
+    val clockMs = new AtomicLong(1000000L)
+    val (_, lotId, woId, ref) = spawnLot(clockMs = clockMs)
+    val _ = ask(ref, r => LotCommand.InitializeLotCommand(lotId, woId, 10L, 1000L, NodeId("n-1"), ExecutionTokenId("exec-1"), makeToken(woId, lotId, expiresAtMillis = 5000000L), replyTo = r))
+    val _ = ask(ref, r => LotCommand.DispatchProcessBatchCommand(ProcessBatchId("pb-1"), NodeId("n-1"), ExecutionTokenId("exec-1"), 10L, 1000L, replyTo = r))
+    val _ = ask(ref, r => LotCommand.SettleFeedbackCommand(
+      FeedbackId("fb-unc"), ProcessBatchId("pb-1"), NodeId("n-1"), 10L, 1000L,
+      SettlementClass.Uncertain, verificationExhausted = true, verificationHoldId = Some(HoldId("vh-1")), replyTo = r
+    ))
+
+    val attr = JudgeAttribution(JudgeId("op-rw"), RuleVersion("v1"), ReasonCode("REWORK"))
+    // First partial deferred rework (4 items, 400 minor) at T=1000000L with batchId pb-rw
+    val rw1 = ask(ref, r => LotCommand.ApplyDispositionCommand(
+      lotId, attr, 4L, 400L,
+      DispositionResolution.Rework(NodeId("n-rw"), ExecutionTokenId("exec-1"), ProcessBatchId("pb-rw")),
+      replyTo = r
+    ))
+    rw1 match {
+      case Right(ok) =>
+        assert(ok.view.uncertainItems == 6L && ok.view.uncertainAmountMinor == 600L)
+        assert(ok.view.pendingBreakpointItems == 4L && ok.view.pendingBreakpointAmountMinor == 400L)
+      case other => fail(s"Unexpected rw1: $other")
+    }
+
+    // Second partial deferred rework (6 items, 600 minor) at SAME T=1000000L with SAME batchId pb-rw -> MUST NOT overwrite first entry
+    val rw2 = ask(ref, r => LotCommand.ApplyDispositionCommand(
+      lotId, attr, 6L, 600L,
+      DispositionResolution.Rework(NodeId("n-rw"), ExecutionTokenId("exec-1"), ProcessBatchId("pb-rw")),
+      replyTo = r
+    ))
+    rw2 match {
+      case Right(ok) =>
+        assert(ok.view.uncertainItems == 0L && ok.view.uncertainAmountMinor == 0L)
+        assert(ok.view.pendingBreakpointItems == 10L && ok.view.pendingBreakpointAmountMinor == 1000L)
+      case other => fail(s"Unexpected rw2: $other")
+    }
+
+    // Release vh-1 -> drains BOTH parked rework entries with exact 10 items / 1000 minor conserved
+    val rel = ask(ref, r => LotCommand.ReleaseHoldCommand(lotId, HoldId("vh-1"), r))
+    rel match {
+      case Right(ok) =>
+        assert(ok.view.pendingBreakpointItems == 0L)
+        assert(ok.view.inFlightItems == 10L)
+        assert(ok.view.inFlightAmountMinor == 1000L)
+      case other => fail(s"Unexpected rel: $other")
+    }
+  }
+
+  test("REQ-4.1 / R-12: Runnable non-terminal ApplyBreakpointDisposition preserves isDecisionPoint on dispatched batch") {
+    val clockMs = new AtomicLong(1000000L)
+    val origId  = OriginalLotId("orig-bp-dec")
+    val lotId   = LotId("lot-bp-dec")
+    val woId    = WorkOrderId("wo-bp-dec")
+    val bpAttr  = JudgeAttribution(JudgeId("bp"), RuleVersion("v1"), ReasonCode.Breakpoint)
+
+    val snapState = LotState(
+      originalLotId = origId,
+      lotId = lotId,
+      workOrderId = woId,
+      lotPhase = LotPhase.Active,
+      totalItems = 5L,
+      totalAmountMinor = 500L,
+      activeExecutionTokenIds = Set(ExecutionTokenId("exec-1")),
+      token = Some(makeToken(woId, lotId, expiresAtMillis = 5000000L)),
+      activeHolds = Map(HoldId("bp-dec") -> LotHoldEntry(HoldId("bp-dec"), ReasonCode.Breakpoint, bpAttr, 1000000L)),
+      pendingDispatches = Map(
+        HoldId("bp-dec") -> LotPendingDispatch(
+          primaryHoldId = HoldId("bp-dec"),
+          associatedHoldIds = Set(HoldId("bp-dec")),
+          ruleIds = Vector(BreakpointRuleId("r-dec")),
+          sourceNode = NodeId("n-1"),
+          targetNode = NodeId("n-dec"),
+          executionTokenId = ExecutionTokenId("exec-1"),
+          itemCount = 5L,
+          amountMinor = 500L,
+          sourceProcessBatchId = None,
+          sourceFeedbackId = None,
+          countsTowardConservation = true,
+          parkedAtMillis = 1000000L,
+          isDecisionPoint = true
+        )
+      ),
+      activeBranchCount = 1L,
+      updatedAtMillis = 1000000L
+    )
+    val snapKit = akka.persistence.testkit.scaladsl.SnapshotTestKit(testKit.system)
+    snapKit.persistForRecovery(LotEntity.persistenceIdFor(origId), (akka.persistence.testkit.SnapshotMeta(1L, 1000000L), snapState))
+    val ref = testKit.spawn(LotEntity(origId, lotId, woId, defaultSettings, verifier, LotCallbacks(), () => Instant.ofEpochMilli(clockMs.get())))
+
+    val disp = ask(ref, r => LotCommand.ApplyBreakpointDispositionCommand(
+      lotId = lotId,
+      holdId = HoldId("bp-dec"),
+      attribution = bpAttr,
+      pendingItems = 5L,
+      pendingAmountMinor = 500L,
+      countsTowardConservation = true,
+      isTerminalOutcome = false,
+      targetNodeId = Some(NodeId("n-dec")),
+      targetProcessBatchId = Some(ProcessBatchId("pb-bp-dec")),
+      replyTo = r
+    ))
+    disp match {
+      case Right(ok) =>
+        assert(ok.view.inFlightItems == 5L)
+        assert(ok.view.pendingBreakpointItems == 0L)
+      case other => fail(s"Unexpected disp: $other")
+    }
+
+    // Because isDecisionPoint was preserved, AwaitDecisionPointCommand succeeds and arms the timer
+    val awaitRes = ask(ref, r => LotCommand.AwaitDecisionPointCommand(ProcessBatchId("pb-bp-dec"), r))
+    awaitRes match {
+      case Right(ok) =>
+        assert(ok.view.decisionPending)
+        assert(ok.view.decisionTimerActive)
+      case other => fail(s"Unexpected awaitRes: $other")
+    }
+  }
 }

@@ -225,6 +225,10 @@ object LotEntity {
     private def handleInitialize(state: LotState, cmd: InitializeLotCommand): LotEf =
       if (state.lotPhase != LotPhase.Uninitialized) {
         reject(cmd.replyTo, CoreRejectCodes.InvalidState)
+      } else if (cmd.lotId != state.lotId) {
+        reject(cmd.replyTo, LotRejectCodes.LotIdMismatch)
+      } else if (cmd.workOrderId != state.workOrderId) {
+        reject(cmd.replyTo, CoreRejectCodes.TokenScopeWorkOrderMismatch)
       } else if (cmd.totalItems <= 0L || cmd.totalAmountMinor < 0L) {
         reject(cmd.replyTo, CoreRejectCodes.InvalidLotTotals)
       } else {
@@ -437,7 +441,7 @@ object LotEntity {
 
     private def executeSettleFeedback(state: LotState, cmd: SettleFeedbackCommand, batch: LotInFlightBatch): LotEf = {
       val nowMs          = clock().toEpochMilli
-      val clearsDecision = cmd.isDecisionPointNode || (state.inFlightItems == batch.itemCount)
+      val clearsDecision = batch.isDecisionPoint || cmd.isDecisionPointNode || (state.inFlightItems == batch.itemCount)
 
       if (cmd.isTerminalSettlement) {
         val remInFlight     = state.inFlightItems - batch.itemCount
@@ -449,7 +453,7 @@ object LotEntity {
           state.uncertainItems == 0L && state.uncertainAmountMinor == 0L &&
           (state.completedItems + state.failedItems + cmd.batchItems == state.totalItems) &&
           (state.completedAmountMinor + state.failedAmountMinor + cmd.batchAmountMinor == state.totalAmountMinor)
-        val exactFinalClosed = itemsNowSettled && state.waitingJoinCount == 0L && !state.awaitingToken && state.holdKind == "None"
+        val exactFinalClosed = itemsNowSettled && state.pendingDispatches.isEmpty && state.waitingJoinCount == 0L && !state.awaitingToken && state.holdKind == "None"
 
         val fbEv = FeedbackSettled(
           feedbackId = cmd.feedbackId,
@@ -491,18 +495,20 @@ object LotEntity {
       val nextNode           = cmd.nextHopNodeId.getOrElse(batch.nodeId)
       val nextExecToken      = cmd.nextHopExecutionTokenId.getOrElse(batch.executionTokenId)
 
-      // HistorySummary records the physical visit of the completed hop; conservation shifts from inFlight to next hop or pending.
+      // HistorySummary records the physical visit of the completed hop with real itemCount & settlementClass;
+      // isTerminalSettlement = false shifts conservation from inFlight to next hop or pending without adding to terminal counters.
       val fbEv = FeedbackSettled(
         feedbackId = cmd.feedbackId,
         processBatchId = Some(cmd.processBatchId),
         nodeId = cmd.nodeId,
-        settlementClass = SettlementClass.Succeeded,
-        itemCount = 0L,
-        amountMinor = 0L,
+        settlementClass = cmd.settlementClass,
+        itemCount = cmd.batchItems,
+        amountMinor = cmd.batchAmountMinor,
         fromManualDisposition = false,
         clearsDecisionTracking = clearsDecision,
         closesLotTerminal = false,
-        settledAtMillis = nowMs
+        settledAtMillis = nowMs,
+        isTerminalSettlement = false
       )
 
       if (mustParkNextHop) {
@@ -526,21 +532,26 @@ object LotEntity {
         val parkEv = BreakpointDispatchParked(pending, Vector(hold), disarmsStepToNextOutcome = true, fromUncertainRework = false, parkedAtMillis = nowMs)
         persistFeedbackEvents(state, Vector(fbEv, parkEv), "BreakpointDispatchParked", clearsDecision, closeTerminal = false, cmd.feedbackId, cmd.processBatchId, cmd.replyTo)
       } else if (runnableForNextHop) {
-        val nextBatchId = cmd.nextHopProcessBatchId.getOrElse(nextDrainBatchId("hop", nowMs))
-        val dispEv = ProcessBatchDispatched(
-          processBatchId = nextBatchId,
-          nodeId = nextNode,
-          executionTokenId = nextExecToken,
-          itemCount = cmd.batchItems,
-          amountMinor = cmd.batchAmountMinor,
-          isDecisionPoint = false,
-          countsTowardConservation = true,
-          dispatchedAtMillis = nowMs
-        )
-        persistFeedbackEvents(state, Vector(fbEv, dispEv), "FeedbackSettled", clearsDecision, closeTerminal = false, cmd.feedbackId, cmd.processBatchId, cmd.replyTo)
+        val remainingInFlightIds = state.inFlightBatches.keySet - cmd.processBatchId
+        val nextBatchId          = cmd.nextHopProcessBatchId.getOrElse(nextDrainBatchId("hop", nowMs, remainingInFlightIds))
+        if (remainingInFlightIds.contains(nextBatchId)) {
+          reject(cmd.replyTo, CoreRejectCodes.DuplicateInFlightBatch)
+        } else {
+          val dispEv = ProcessBatchDispatched(
+            processBatchId = nextBatchId,
+            nodeId = nextNode,
+            executionTokenId = nextExecToken,
+            itemCount = cmd.batchItems,
+            amountMinor = cmd.batchAmountMinor,
+            isDecisionPoint = false,
+            countsTowardConservation = true,
+            dispatchedAtMillis = nowMs
+          )
+          persistFeedbackEvents(state, Vector(fbEv, dispEv), "FeedbackSettled", clearsDecision, closeTerminal = false, cmd.feedbackId, cmd.processBatchId, cmd.replyTo)
+        }
       } else {
         // C-10: non-runnable lot parks derived next-hop dispatch without adding a new breakpoint hold.
-        val parkKey = HoldId(s"deferred-${cmd.feedbackId.value}-$nowMs")
+        val parkKey = nextUniqueHoldId(s"deferred-${cmd.feedbackId.value}-$nowMs", state.pendingDispatches.keySet)
         val pending = LotPendingDispatch(
           primaryHoldId = parkKey,
           associatedHoldIds = Set.empty,
@@ -641,7 +652,7 @@ object LotEntity {
                 val clearsLastBiz    = state.businessHoldsCount == 1L
                 val clearsToNone     = clearsLastBiz && state.breakpointHoldsCount == 0L && !state.awaitingToken
                 val becomesRunnable  = clearsToNone && tokenFresh
-                val hasPendingDrain  = state.pendingBreakpointItems > 0L
+                val hasPendingDrain  = state.pendingDispatches.nonEmpty
                 val closesToTerminal = clearsToNone && !hasPendingDrain && state.allItemsSettled && state.waitingJoinCount == 0L
 
                 val relEv = LotHoldReleased(
@@ -653,7 +664,7 @@ object LotEntity {
                 )
                 val (events, primary) =
                   if (becomesRunnable && hasPendingDrain) {
-                    val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs)
+                    val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs, state.inFlightBatches.keySet)
                     (relEv +: drainEvs, "BreakpointDispatchReleased")
                   } else {
                     (Vector(relEv), "LotHoldReleased")
@@ -689,12 +700,12 @@ object LotEntity {
             case Left(err) => reject(cmd.replyTo, err)
             case Right(_) =>
               val nowMs            = now.toEpochMilli
-              val drainsNow        = state.holdKind == "None" && state.pendingBreakpointItems > 0L
+              val drainsNow        = state.holdKind == "None" && state.pendingDispatches.nonEmpty
               val closesToTerminal = !drainsNow && state.holdKind == "None" && state.allItemsSettled && state.waitingJoinCount == 0L
               val tokEv            = LotTokenUpdated(cmd.update.token, closesLotTerminal = closesToTerminal, updatedAtMillis = nowMs)
               val (events, primary) =
                 if (drainsNow) {
-                  val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs)
+                  val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs, state.inFlightBatches.keySet)
                   (tokEv +: drainEvs, "BreakpointDispatchReleased")
                 } else {
                   (Vector(tokEv), "LotTokenUpdated")
@@ -729,7 +740,7 @@ object LotEntity {
                   val clearsLastBp     = state.breakpointHoldsCount == 1L
                   val clearsToNone     = clearsLastBp && state.businessHoldsCount == 0L && !state.awaitingToken
                   val becomesRunnable  = clearsToNone && tokenFresh
-                  val hasPendingDrain  = state.pendingBreakpointItems > 0L
+                  val hasPendingDrain  = state.pendingDispatches.nonEmpty
                   val closesToTerminal = clearsToNone && !hasPendingDrain && state.allItemsSettled && state.waitingJoinCount == 0L
                   val relEv = LotHoldReleased(
                     holdId = cmd.holdId,
@@ -740,7 +751,7 @@ object LotEntity {
                   )
                   val (events, primary) =
                     if (becomesRunnable && hasPendingDrain) {
-                      val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs)
+                      val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs, state.inFlightBatches.keySet)
                       (relEv +: drainEvs, "BreakpointDispatchReleased")
                     } else {
                       (Vector(relEv), "LotHoldReleased")
@@ -771,10 +782,10 @@ object LotEntity {
               cmd.pendingAmountMinor > state.pendingBreakpointAmountMinor ||
               (cmd.pendingItems == state.pendingBreakpointItems && cmd.pendingAmountMinor != state.pendingBreakpointAmountMinor))) {
             reject(cmd.replyTo, CoreRejectCodes.OutcomeConservationBroken)
-          } else if (state.pendingDispatches.get(cmd.holdId).exists { pd =>
-            pd.countsTowardConservation != cmd.countsTowardConservation ||
-              pd.itemCount != cmd.pendingItems ||
-              pd.amountMinor != cmd.pendingAmountMinor
+          } else if (!state.pendingDispatches.get(cmd.holdId).exists { pd =>
+            pd.countsTowardConservation == cmd.countsTowardConservation &&
+              pd.itemCount == cmd.pendingItems &&
+              pd.amountMinor == cmd.pendingAmountMinor
           }) {
             reject(cmd.replyTo, CoreRejectCodes.OutcomeConservationBroken)
           } else if (!cmd.outcomeConserved) {
@@ -814,8 +825,9 @@ object LotEntity {
             (state.completedAmountMinor + state.failedAmountMinor + cmd.pendingAmountMinor == state.totalAmountMinor)
         val sideClosesToTerminal =
           !cmd.countsTowardConservation && state.allItemsSettled && state.waitingJoinCount == 0L
+        val hasRemainingDrain = remainingPending.nonEmpty
         val closesToTerminal =
-          clearsToNone && ((primaryNowSettled && state.waitingJoinCount == 0L) || sideClosesToTerminal)
+          clearsToNone && !hasRemainingDrain && ((primaryNowSettled && state.waitingJoinCount == 0L) || sideClosesToTerminal)
         val dispEv = BreakpointDispositionApplied(
           holdId = cmd.holdId,
           clearedHoldIds = Vector(cmd.holdId),
@@ -828,10 +840,11 @@ object LotEntity {
           appliedAtMillis = nowMs
         )
         val (events, primary) =
-          if (becomesRunnable && !closesToTerminal && !primaryNowSettled && remainingPrimaryItems > 0L) {
+          if (becomesRunnable && !closesToTerminal && hasRemainingDrain) {
             val drainEvs = buildDrainEvents(
               remainingPending,
               nowMs,
+              occupiedBatchIds = state.inFlightBatches.keySet,
               fallbackItems = remainingPrimaryItems,
               fallbackAmountMinor = remainingPrimaryAmt,
               fallbackNode = cmd.targetNodeId.getOrElse(NodeId("drain-node")),
@@ -870,9 +883,11 @@ object LotEntity {
             persistHoldOrTokenTransition(Vector(dispEv), "BreakpointDispositionApplied", closesToTerminal = false, setTokenFresh = None, cmd.replyTo)
           }
         } else {
-          val targetNode = cmd.targetNodeId.getOrElse(state.pendingDispatches.get(cmd.holdId).map(_.targetNode).getOrElse(NodeId("bp-hop")))
-          val execTok    = state.pendingDispatches.get(cmd.holdId).map(_.executionTokenId).orElse(state.activeExecutionTokenIds.headOption).getOrElse(ExecutionTokenId("root"))
-          val batchId    = cmd.targetProcessBatchId.getOrElse(nextDrainBatchId("bp-disp", nowMs))
+          val parkedOpt  = state.pendingDispatches.get(cmd.holdId)
+          val targetNode = cmd.targetNodeId.getOrElse(parkedOpt.map(_.targetNode).getOrElse(NodeId("bp-hop")))
+          val execTok    = parkedOpt.map(_.executionTokenId).orElse(state.activeExecutionTokenIds.headOption).getOrElse(ExecutionTokenId("root"))
+          val isDec      = parkedOpt.exists(_.isDecisionPoint)
+          val batchId    = cmd.targetProcessBatchId.getOrElse(nextDrainBatchId("bp-disp", nowMs, state.inFlightBatches.keySet))
           if (state.inFlightBatches.contains(batchId)) {
             reject(cmd.replyTo, CoreRejectCodes.DuplicateInFlightBatch)
           } else {
@@ -888,15 +903,16 @@ object LotEntity {
               executionTokenId = execTok,
               itemCount = cmd.pendingItems,
               amountMinor = cmd.pendingAmountMinor,
-              isDecisionPoint = false,
+              isDecisionPoint = isDec,
               countsTowardConservation = cmd.countsTowardConservation,
               dispatchedAtMillis = nowMs
             )
             val (events, primary) =
-              if (remainingPrimaryItems > 0L) {
+              if (remainingPending.nonEmpty) {
                 val drainEvs = buildDrainEvents(
                   remainingPending,
                   nowMs,
+                  occupiedBatchIds = state.inFlightBatches.keySet + batchId,
                   fallbackItems = remainingPrimaryItems,
                   fallbackAmountMinor = remainingPrimaryAmt,
                   fallbackNode = targetNode,
@@ -969,7 +985,7 @@ object LotEntity {
       val clearsLastBiz    = holdClearOpt.isDefined && state.businessHoldsCount == 1L
       val holdNoneAfter    = (holdClearOpt.isEmpty && state.holdKind == "None") || (clearsLastBiz && state.breakpointHoldsCount == 0L)
       val runnableAfter    = holdNoneAfter && !state.awaitingToken && tokenFresh
-      val hasPendingDrain  = state.pendingBreakpointItems > 0L
+      val hasPendingDrain  = state.pendingDispatches.nonEmpty
 
       val holdRelEvOpt = holdClearOpt.map { hid =>
         LotHoldReleased(
@@ -992,7 +1008,7 @@ object LotEntity {
             state.pendingBreakpointItems == 0L && state.pendingBreakpointAmountMinor == 0L &&
             (state.completedItems + state.failedItems + cmd.resolvedItems == state.totalItems) &&
             (state.completedAmountMinor + state.failedAmountMinor + cmd.resolvedAmountMinor == state.totalAmountMinor)
-          val closesToTerminal = itemsNowSettled && holdNoneAfter && !state.awaitingToken && state.waitingJoinCount == 0L
+          val closesToTerminal = itemsNowSettled && !hasPendingDrain && holdNoneAfter && !state.awaitingToken && state.waitingJoinCount == 0L
 
           val fbEv = FeedbackSettled(
             feedbackId = FeedbackId(""),
@@ -1008,8 +1024,8 @@ object LotEntity {
           )
           val baseEvents = Vector(fbEv) ++ holdRelEvOpt.toVector
           val (events, primary) =
-            if (!itemsNowSettled && holdClearOpt.isDefined && clearsLastBiz && state.breakpointHoldsCount == 0L && runnableAfter && hasPendingDrain) {
-              val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs)
+            if (!closesToTerminal && holdClearOpt.isDefined && clearsLastBiz && state.breakpointHoldsCount == 0L && runnableAfter && hasPendingDrain) {
+              val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs, state.inFlightBatches.keySet)
               (baseEvents ++ drainEvs, "BreakpointDispatchReleased")
             } else {
               (baseEvents, "FeedbackSettled")
@@ -1048,7 +1064,7 @@ object LotEntity {
             val baseEvents = Vector(clearUncEv) ++ holdRelEvOpt.toVector
             val (events, primary) =
               if (hasPendingDrain) {
-                val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs)
+                val drainEvs = buildDrainEvents(state.pendingDispatches, nowMs, state.inFlightBatches.keySet + batchId)
                 (baseEvents ++ drainEvs :+ reworkDispEv, "BreakpointDispatchReleased")
               } else {
                 (baseEvents :+ reworkDispEv, "ProcessBatchDispatched")
@@ -1071,7 +1087,7 @@ object LotEntity {
             }
           } else {
             // C-10: !runnableAfter parks Rework dispatch in pendingDispatches without incrementing inFlightItems
-            val parkId = HoldId(s"rework-park-${batchId.value}-$nowMs")
+            val parkId = nextUniqueHoldId(s"rework-park-${batchId.value}-$nowMs", state.pendingDispatches.keySet)
             val pending = LotPendingDispatch(
               primaryHoldId = parkId,
               associatedHoldIds = Set.empty,
@@ -1141,7 +1157,7 @@ object LotEntity {
               else if (state.waitingJoinCount == 0L || state.waitingJoinCount < state.activeBranchCount) {
                 reject(cmd.replyTo, CoreRejectCodes.InvalidState)
               } else {
-                val closes = !state.awaitingToken && state.holdKind == "None" && state.allItemsSettled
+                val closes = !state.awaitingToken && state.holdKind == "None" && state.pendingDispatches.isEmpty && state.allItemsSettled
                 val ev = LotJoined(
                   req.sourceBranchIds, req.targetBranchId,
                   req.conservedItems, req.conservedAmountMinor, closes, nowMs
@@ -1186,6 +1202,7 @@ object LotEntity {
     private def buildDrainEvents(
         pending: Map[HoldId, LotPendingDispatch],
         nowMs: Long,
+        occupiedBatchIds: Set[ProcessBatchId],
         fallbackItems: Long = 0L,
         fallbackAmountMinor: Long = 0L,
         fallbackNode: NodeId = NodeId("drain-node"),
@@ -1195,17 +1212,20 @@ object LotEntity {
       if (ordered.isEmpty && fallbackItems > 0L) {
         val relEv = BreakpointDispatchReleased(Vector.empty, fallbackItems, fallbackAmountMinor, nowMs)
         val dispEv = ProcessBatchDispatched(
-          nextDrainBatchId("drain", nowMs), fallbackNode, fallbackToken,
+          nextDrainBatchId("drain", nowMs, occupiedBatchIds), fallbackNode, fallbackToken,
           fallbackItems, fallbackAmountMinor, isDecisionPoint = false, countsTowardConservation = true, dispatchedAtMillis = nowMs
         )
         Vector(relEv, dispEv)
       } else {
         val primaryItems = ordered.filter(_.countsTowardConservation).map(_.itemCount).sum
         val primaryAmt   = ordered.filter(_.countsTowardConservation).map(_.amountMinor).sum
-        val relEv = BreakpointDispatchReleased(ordered.map(_.primaryHoldId), primaryItems, primaryAmt, nowMs)
+        val relEv        = BreakpointDispatchReleased(ordered.map(_.primaryHoldId), primaryItems, primaryAmt, nowMs)
+        var usedIds      = occupiedBatchIds
         val dispatches = ordered.map { pd =>
+          val bid = nextDrainBatchId("drain", nowMs, usedIds)
+          usedIds = usedIds + bid
           ProcessBatchDispatched(
-            processBatchId = nextDrainBatchId("drain", nowMs),
+            processBatchId = bid,
             nodeId = pd.targetNode,
             executionTokenId = pd.executionTokenId,
             itemCount = pd.itemCount,
@@ -1261,9 +1281,25 @@ object LotEntity {
       timers.cancel(DecisionTimeoutTimerKey)
     }
 
-    private def nextDrainBatchId(prefix: String, nowMs: Long): ProcessBatchId = {
-      drainSeq += 1L
-      ProcessBatchId(s"pb-$prefix-$nowMs-$drainSeq")
+    private def nextDrainBatchId(prefix: String, nowMs: Long, occupied: Set[ProcessBatchId]): ProcessBatchId = {
+      var candidate = {
+        drainSeq += 1L
+        ProcessBatchId(s"pb-$prefix-$nowMs-$drainSeq")
+      }
+      while (occupied.contains(candidate)) {
+        drainSeq += 1L
+        candidate = ProcessBatchId(s"pb-$prefix-$nowMs-$drainSeq")
+      }
+      candidate
+    }
+
+    private def nextUniqueHoldId(base: String, occupied: Set[HoldId]): HoldId = {
+      var candidate = HoldId(base)
+      while (occupied.contains(candidate)) {
+        drainSeq += 1L
+        candidate = HoldId(s"$base-$drainSeq")
+      }
+      candidate
     }
 
     private def eventName(ev: LotEvent): String = ev match {

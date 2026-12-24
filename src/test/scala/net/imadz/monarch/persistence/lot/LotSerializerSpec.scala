@@ -134,7 +134,8 @@ final class LotSerializerSpec extends AnyFunSuite with BeforeAndAfterAll {
         fromManualDisposition = true,
         clearsDecisionTracking = true,
         closesLotTerminal = true,
-        settledAtMillis = 1700000003003L
+        settledAtMillis = 1700000003003L,
+        isTerminalSettlement = true
       ),
       LotEvent.LotHeld(
         hold = sentinelHold,

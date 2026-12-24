@@ -100,7 +100,8 @@ object LotSerializer {
             fromManualDisposition = e.fromManualDisposition,
             clearsDecisionTracking = e.clearsDecisionTracking,
             closesLotTerminal = e.closesLotTerminal,
-            settledAtMillis = e.settledAtMillis
+            settledAtMillis = e.settledAtMillis,
+            isTerminalSettlement = e.isTerminalSettlement
           )
         )
       case e: LotHeld =>
@@ -253,7 +254,8 @@ object LotSerializer {
           fromManualDisposition = p.fromManualDisposition,
           clearsDecisionTracking = p.clearsDecisionTracking,
           closesLotTerminal = p.closesLotTerminal,
-          settledAtMillis = p.settledAtMillis
+          settledAtMillis = p.settledAtMillis,
+          isTerminalSettlement = p.isTerminalSettlement
         )
       case Event.LotHeld(p) =>
         LotHeld(

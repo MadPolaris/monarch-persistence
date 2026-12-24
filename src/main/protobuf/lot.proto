@@ -129,6 +129,7 @@ message LotFeedbackSettledPO {
   bool clears_decision_tracking = 8;
   bool closes_lot_terminal = 9;
   int64 settled_at_millis = 10;
+  bool is_terminal_settlement = 11;
 }
 
 message LotHeldPO {

@@ -47,7 +47,8 @@ object LotEvent {
       fromManualDisposition: Boolean,
       clearsDecisionTracking: Boolean,
       closesLotTerminal: Boolean,
-      settledAtMillis: Long
+      settledAtMillis: Long,
+      isTerminalSettlement: Boolean = true
   ) extends LotEvent
 
   /** Row 9 (`lot.LotHeld.v1`). */
@@ -381,6 +382,10 @@ final case class LotState(
           case SettlementClass.Uncertain =>
             (completedItems, completedAmountMinor, failedItems, failedAmountMinor, remUncItems, remUncAmt)
         }
+      } else if (!ev.isTerminalSettlement) {
+        // Non-terminal hop: physical HistorySummary records real itemCount & settlementClass,
+        // while conservation shifts from inFlight to the next hop or pendingDispatches.
+        (completedItems, completedAmountMinor, failedItems, failedAmountMinor, uncertainItems, uncertainAmountMinor)
       } else {
         ev.settlementClass match {
           case SettlementClass.Succeeded =>
@@ -525,7 +530,8 @@ final case class LotState(
       )
     }
 
-  private def closeTerminal(atMillis: Long): LotState =
+  private def closeTerminal(atMillis: Long): LotState = {
+    require(pendingDispatches.isEmpty, "Cannot close lot terminal while pendingDispatches is non-empty")
     copy(
       lotPhase = LotPhase.Terminal,
       activeHolds = Map.empty,
@@ -536,6 +542,7 @@ final case class LotState(
       decisionTimedOut = false,
       updatedAtMillis = atMillis
     )
+  }
 
   private def updateHistorySummary(
       nodeId: NodeId,
