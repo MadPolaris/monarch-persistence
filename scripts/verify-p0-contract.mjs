@@ -31,6 +31,10 @@ const CONTROL_PLANE_STATE_PATH = path.resolve(
   PERSISTENCE_ROOT,
   "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneState.scala"
 );
+const WORK_ORDER_STATE_PATH = path.resolve(
+  PERSISTENCE_ROOT,
+  "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderState.scala"
+);
 
 // Events explicitly scheduled for Wave 2b1 in P0 §2 (must not be fabricated in Wave 2a2 code).
 const DEFERRED_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
@@ -207,6 +211,7 @@ function main() {
   const hostRegistryEvents = new Set();
   const areaRegistryEvents = new Set();
   const cpRegistryEvents = new Set();
+  const woRegistryEvents = new Set();
 
   for (const row of rows) {
     const names = extractEventNames(row.eventCell);
@@ -227,6 +232,7 @@ function main() {
       if (ev.startsWith("host.")) hostRegistryEvents.add(ev);
       if (ev.startsWith("area.")) areaRegistryEvents.add(ev);
       if (ev.startsWith("cp.")) cpRegistryEvents.add(ev);
+      if (ev.startsWith("wo.")) woRegistryEvents.add(ev);
     }
 
     // Rule 4a: Canonical timeline lane vocabulary in §2
@@ -244,7 +250,7 @@ function main() {
     }
   }
 
-  // Rule 2: 1:1 coverage between Scala persistent events and P0 §2 (Host=25, Manager=7, ControlPlane=11 + 1 deferred 2b1)
+  // Rule 2: 1:1 coverage between Scala persistent events and P0 §2 (Host=25, Manager=7, ControlPlane=11 + 1 deferred 2b1, WorkOrder=5)
   const hostCodeCount = verifyCodeAggregateAlignment(
     "EquipmentHostState.scala",
     HOST_STATE_PATH,
@@ -272,6 +278,15 @@ function main() {
     (n) => `cp.${n}.v1`,
     cpRegistryEvents,
     DEFERRED_2B1_CP_EVENTS
+  );
+  const woCodeCount = verifyCodeAggregateAlignment(
+    "WorkOrderState.scala",
+    WORK_ORDER_STATE_PATH,
+    "WorkOrderEvent",
+    "WorkOrderEvent",
+    "wo",
+    (n) => `wo.${n}.v1`,
+    woRegistryEvents
   );
 
   // Rule 2b: 3-way alignment with Tier-1 EARS symbol table (monarch_types.json)
@@ -358,13 +373,21 @@ function main() {
     }
   }
 
-  reportAndExit(rows.length, seenEvents.size, hostCodeCount, managerCodeCount, cpCodeCount, typesAlignedCount);
+  reportAndExit(rows.length, seenEvents.size, hostCodeCount, managerCodeCount, cpCodeCount, woCodeCount, typesAlignedCount);
 }
 
-function reportAndExit(rowCount = 0, eventCount = 0, hostCodeEventCount = 0, managerCodeEventCount = 0, cpCodeEventCount = 0, typesAlignedCount = 0) {
+function reportAndExit(
+  rowCount = 0,
+  eventCount = 0,
+  hostCodeEventCount = 0,
+  managerCodeEventCount = 0,
+  cpCodeEventCount = 0,
+  woCodeEventCount = 0,
+  typesAlignedCount = 0
+) {
   if (failures.length === 0) {
     console.log(
-      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, Host(${hostCodeEventCount}/25) + Manager(${managerCodeEventCount}/7) + ControlPlane(${cpCodeEventCount}/11 + 1 deferred 2b1) & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
+      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, Host(${hostCodeEventCount}/25) + Manager(${managerCodeEventCount}/7) + ControlPlane(${cpCodeEventCount}/11 + 1 deferred 2b1) + WorkOrder(${woCodeEventCount}/5) & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
     );
     process.exit(0);
   }
