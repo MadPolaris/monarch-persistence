@@ -589,11 +589,11 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   return '<tr><td>'+s.id+'</td><td>'+s.status+'</td><td>'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.length)+'</td><td>'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0))+'</td><td>'+ev.filter(a=>a.phase==='worker').length+'</td><td>'+ev.filter(a=>a.phase==='reviewer').length+'</td><td>'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'/'+ev.filter(a=>a.phase==='gate').length+'</td><td>'+(sum(a=>a.elapsed_sec)/60).toFixed(1)+'</td><td>'+F(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td>'+F(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td>'+F(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td>'+ev.filter(a=>a.rc===124).length+'</td><td>'+ev.filter(a=>a.rc===3).length+'</td><td>'+ev.filter(a=>a.verdict==='REJECT').length+'</td></tr>'}).join('');
  if(tb[1])tb[1].innerHTML=Object.entries(d.ears).filter(([w,e])=>e.files).map(([w,e])=>'<tr><td>'+w+'</td><td>'+e.files+'</td><td>'+F(e.lines)+'</td><td>'+e.rules+'</td><td>'+e.axioms+'</td><td>'+e.reject+'</td><td>'+e.emit+'</td><td>'+(e.rules/e.files).toFixed(2)+'</td></tr>').join('');
  const cur=d.slices.find(s=>s.status==='in_progress');const le=d.audit[d.audit.length-1]||{};
- document.title='Monarch Pipeline · '+(cur?cur.id+' '+le.stage+'/'+le.phase:'');
+ document.title='Monarch Pipeline · '+(cur?cur.id+' '+(le.stage||le.log_tag||')+'/'+le.phase:'');
  const h=document.querySelector('header')||document.body;
  let bar=document.getElementById('livebar');
  if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:8px 16px;font:13px monospace;color:#ffb95f;background:#131f33';h.after(bar)}
- bar.textContent='LIVE '+(cur?cur.id+' '+cur.title:'')+' · last: '+le.stage+'/'+le.phase+' attempt '+le.attempt+' '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · procs: '+d.procs.length+' · dirty: '+d.git.length;
+ bar.textContent='LIVE '+(cur?cur.id+' '+cur.title:'')+' · last: '+(le.stage||le.log_tag||')+'/'+le.phase+' attempt '+(le.attempt??'-\)+' '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · procs: '+d.procs.length+' · dirty: '+d.git.length;
  const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
  const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
  bar.textContent+=' · specify per rule: '+(sm/rules).toFixed(2)+' min, '+F(su/rules)+' uncached tok';
@@ -619,7 +619,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
     if(!t){t=document.createElement('table');card.appendChild(t)}
     t.innerHTML='<tr><th>skill</th><th>modified</th></tr>'+(d.skills||[]).map(s=>{const i=s.lastIndexOf('  ');return '<tr><td>'+s.slice(0,i)+'</td><td>'+s.slice(i+2)+'</td></tr>'}).join('')}}
   panel('Toolchain commits',Object.entries(d.commits||{}).flatMap(([r,cs])=>['== '+r,...cs.slice(0,8)]));
-  panel('Recent events',d.audit.slice(-12).map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+' '+a.slice_id+' '+a.stage+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.verdict||(a.ok!=null?(a.ok?'PASS':'FAIL'):'rc='+a.rc))+' '+(a.elapsed_sec?Math.round(a.elapsed_sec)+'s':'')));
+  panel('Recent events',d.audit.slice(-12).map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+' '+(a.slice_id||a.log_tag||')+' '+(a.stage||')+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.verdict||(a.ok!=null?(a.ok?'PASS':'FAIL'):'rc='+a.rc))+' '+(a.elapsed_sec?Math.round(a.elapsed_sec)+'s':'')));
 }catch(e){}}
 upd();setInterval(upd,5000);
 </script>
