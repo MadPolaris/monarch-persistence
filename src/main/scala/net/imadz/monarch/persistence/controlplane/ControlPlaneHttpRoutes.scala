@@ -8,10 +8,11 @@ import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneCommand._
 
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.concurrent.{Executor, Executors}
+import java.util.concurrent.{ArrayBlockingQueue, Executor, ThreadFactory, ThreadPoolExecutor, TimeUnit}
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
@@ -117,19 +118,45 @@ final case class ControlHttpResponse(
 sealed abstract case class ControlPlaneHttpConfig private (
     host: String,
     port: Int,
-    askTimeout: FiniteDuration
+    askTimeout: FiniteDuration,
+    maxBodyBytes: Int,
+    maxWorkers: Int,
+    maxQueueSize: Int
 )
 
 object ControlPlaneHttpConfig {
-  def create(host: String, port: Int, askTimeout: FiniteDuration): Either[RejectCode, ControlPlaneHttpConfig] =
+  def create(
+      host: String,
+      port: Int,
+      askTimeout: FiniteDuration,
+      maxBodyBytes: Int,
+      maxWorkers: Int,
+      maxQueueSize: Int
+  ): Either[RejectCode, ControlPlaneHttpConfig] =
     for {
-      _ <- if (host != null && host.trim.nonEmpty) Right(())
-           else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
-      _ <- if (port >= 0 && port <= 65535) Right(())
-           else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpPort"))
-      _ <- if (askTimeout.toNanos > 0L) Right(())
-           else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpAskTimeout"))
-    } yield new ControlPlaneHttpConfig(host.trim, port, askTimeout) {}
+      _ <- requireNonBlankHost(host)
+      _ <- requireValidPort(port)
+      _ <- requirePositiveDuration("httpAskTimeout", askTimeout)
+      _ <- requirePositiveInt("httpMaxBodyBytes", maxBodyBytes)
+      _ <- requirePositiveInt("httpMaxWorkers", maxWorkers)
+      _ <- requirePositiveInt("httpMaxQueueSize", maxQueueSize)
+    } yield new ControlPlaneHttpConfig(host.trim, port, askTimeout, maxBodyBytes, maxWorkers, maxQueueSize) {}
+
+  private def requireNonBlankHost(host: String): Either[RejectCode, Unit] =
+    if (host != null && host.trim.nonEmpty) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
+
+  private def requireValidPort(port: Int): Either[RejectCode, Unit] =
+    if (port >= 0 && port <= 65535) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpPort"))
+
+  private def requirePositiveDuration(name: String, d: FiniteDuration): Either[RejectCode, Unit] =
+    if (d.toNanos > 0L) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:$name"))
+
+  private def requirePositiveInt(name: String, value: Int): Either[RejectCode, Unit] =
+    if (value > 0) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:$name"))
 }
 
 /** Non-blocking HTTP route handler for standalone `monarch-control-plane` (Plan §4.3 W2b1-T3).
@@ -681,8 +708,21 @@ object ControlPlaneHttpServer {
       config: ControlPlaneHttpConfig,
       routes: ControlPlaneHttpRoutes
   )(implicit ec: ExecutionContext): ControlPlaneHttpServerHandle = {
-    val server   = HttpServer.create(new InetSocketAddress(config.host, config.port), 0)
-    val executor = Executors.newCachedThreadPool()
+    val server = HttpServer.create(new InetSocketAddress(config.host, config.port), 0)
+    val daemonFactory: ThreadFactory = (r: Runnable) => {
+      val t = new Thread(r, "monarch-control-plane-http")
+      t.setDaemon(true)
+      t
+    }
+    val executor = new ThreadPoolExecutor(
+      1,
+      config.maxWorkers,
+      60L,
+      TimeUnit.SECONDS,
+      new ArrayBlockingQueue[Runnable](config.maxQueueSize),
+      daemonFactory,
+      new ThreadPoolExecutor.AbortPolicy()
+    )
     server.setExecutor(executor: Executor)
     server.createContext(
       "/control",
@@ -690,21 +730,30 @@ object ControlPlaneHttpServer {
         val headers = exchange.getRequestHeaders.asScala.map { case (k, v) =>
           k -> v.asScala.headOption.getOrElse("")
         }.toMap
-        val bodyBytes = exchange.getRequestBody.readAllBytes()
-        val req = ControlHttpRequest(
-          method = exchange.getRequestMethod,
-          path = exchange.getRequestURI.getPath,
-          headers = headers,
-          body = new String(bodyBytes, UTF_8)
-        )
-        routes.handle(req).onComplete {
-          case Success(resp) => writeExchange(exchange, resp)
-          case Failure(_)    => writeExchange(exchange, ControlHttpResponse(500, """{"error":"INTERNAL_ERROR"}"""))
+        readBoundedBody(exchange.getRequestBody, config.maxBodyBytes) match {
+          case Left(_) =>
+            writeExchange(exchange, ControlHttpResponse(413, """{"error":"PAYLOAD_TOO_LARGE"}"""))
+          case Right(bodyBytes) =>
+            val req = ControlHttpRequest(
+              method = exchange.getRequestMethod,
+              path = exchange.getRequestURI.getPath,
+              headers = headers,
+              body = new String(bodyBytes, UTF_8)
+            )
+            routes.handle(req).onComplete {
+              case Success(resp) => writeExchange(exchange, resp)
+              case Failure(_)    => writeExchange(exchange, ControlHttpResponse(500, """{"error":"INTERNAL_ERROR"}"""))
+            }
         }
       }
     )
     server.start()
     new ControlPlaneHttpServerHandle(server.getAddress, server, () => executor.shutdown())
+  }
+
+  private def readBoundedBody(in: InputStream, maxBodyBytes: Int): Either[Unit, Array[Byte]] = {
+    val bytes = in.readNBytes(maxBodyBytes + 1)
+    if (bytes.length > maxBodyBytes) Left(()) else Right(bytes)
   }
 
   private def writeExchange(exchange: HttpExchange, resp: ControlHttpResponse): Unit = {
@@ -726,7 +775,10 @@ final class ControlPlaneStandaloneHandle(
     val publicKeyVerifier: TokenProofVerifier,
     val httpServer: ControlPlaneHttpServerHandle
 ) {
-  def stop(): Unit = httpServer.stop(0)
+  def stop(): Unit = {
+    httpServer.stop(0)
+    controlPlane ! ControlPlaneCommand.StopControlPlane
+  }
 }
 
 object ControlPlaneStandaloneRuntime {

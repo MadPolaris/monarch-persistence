@@ -225,9 +225,11 @@ final case class LotMutationReply(
 
 /** Command protocol for event-sourced `LotEntity`. */
 sealed trait LotCommand
+sealed trait FlowCommand      extends LotCommand
+sealed trait GovernanceCommand extends LotCommand
+sealed trait RuntimeProbeCommand extends LotCommand
 
 object LotCommand {
-
   final case class InitializeLotCommand(
       lotId: LotId,
       workOrderId: WorkOrderId,
@@ -240,7 +242,7 @@ object LotCommand {
       entryBreakpointHoldId: Option[HoldId] = None,
       envelopeBudgetOverride: Option[EnvelopeBudget] = None,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class DispatchProcessBatchCommand(
       processBatchId: ProcessBatchId,
@@ -250,12 +252,12 @@ object LotCommand {
       amountMinor: Long,
       isDecisionPoint: Boolean = false,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class AwaitDecisionPointCommand(
       processBatchId: ProcessBatchId,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class SettleFeedbackCommand(
       feedbackId: FeedbackId,
@@ -277,7 +279,7 @@ object LotCommand {
       verificationExhausted: Boolean = false,
       verificationHoldId: Option[HoldId] = None,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class ApplyHoldCommand(
       lotId: LotId,
@@ -285,22 +287,22 @@ object LotCommand {
       reasonCode: ReasonCode,
       attribution: JudgeAttribution,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class ReleaseHoldCommand(
       lotId: LotId,
       holdId: HoldId,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends FlowCommand
 
   final case class MarkAwaitingTokenCommand(
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class UpdateTokenCommand(
       update: UpdateToken,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class ReleaseBreakpointHoldCommand(
       lotId: LotId,
@@ -309,7 +311,7 @@ object LotCommand {
       expectedPendingItems: Option[Long] = None,
       expectedPendingAmountMinor: Option[Long] = None,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class ApplyBreakpointDispositionCommand(
       lotId: LotId,
@@ -325,7 +327,7 @@ object LotCommand {
       targetNodeId: Option[NodeId] = None,
       targetProcessBatchId: Option[ProcessBatchId] = None,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class ApplyDispositionCommand(
       lotId: LotId,
@@ -336,28 +338,28 @@ object LotCommand {
       clearsVerificationHoldId: Option[HoldId] = None,
       outcomeConserved: Boolean = true,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class RecordTopologyEdgeCommand(
       edge: TopologyEdgeRequest,
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends GovernanceCommand
 
   final case class TimeElapsedCommand(
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends RuntimeProbeCommand
 
   final case class GetLotSnapshot(
       replyTo: ActorRef[LotView]
-  ) extends LotCommand
+  ) extends RuntimeProbeCommand
 
-  private[lot] case object DecisionTimeoutTick extends LotCommand
+  private[lot] case object DecisionTimeoutTick extends RuntimeProbeCommand
   private[lot] final case class DecisionTimeoutTickProbe(
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends RuntimeProbeCommand
   private[lot] final case class TriggerRecoveryProbe(
       replyTo: ActorRef[Either[RejectCode, LotMutationReply]]
-  ) extends LotCommand
+  ) extends RuntimeProbeCommand
 }
 
 /** Fail-closed startup validation ensuring `LotEvent` and `LotState` use protobuf (zero Jackson/Java). */

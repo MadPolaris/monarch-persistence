@@ -82,22 +82,31 @@ class ControlPlaneHttpRoutesSpec
   }
 
   "ControlPlaneHttpConfig" should {
-    "validate host, port, and askTimeout fail-closed" in {
-      ControlPlaneHttpConfig.create(null, 8080, 3.seconds) shouldBe
+    "validate host, port, askTimeout, maxBodyBytes, maxWorkers, and maxQueueSize fail-closed" in {
+      ControlPlaneHttpConfig.create(null, 8080, 3.seconds, 65536, 4, 32) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
-      ControlPlaneHttpConfig.create("  ", 8080, 3.seconds) shouldBe
+      ControlPlaneHttpConfig.create("  ", 8080, 3.seconds, 65536, 4, 32) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
-      ControlPlaneHttpConfig.create("127.0.0.1", -1, 3.seconds) shouldBe
+      ControlPlaneHttpConfig.create("127.0.0.1", -1, 3.seconds, 65536, 4, 32) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpPort"))
-      ControlPlaneHttpConfig.create("127.0.0.1", 65536, 3.seconds) shouldBe
+      ControlPlaneHttpConfig.create("127.0.0.1", 65536, 3.seconds, 65536, 4, 32) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpPort"))
-      ControlPlaneHttpConfig.create("127.0.0.1", 0, 0.millis) shouldBe
+      ControlPlaneHttpConfig.create("127.0.0.1", 0, 0.millis, 65536, 4, 32) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpAskTimeout"))
-      val minCfg = ControlPlaneHttpConfig.create(" 127.0.0.1 ", 0, 1.nanosecond).toOption.get
+      ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds, 0, 4, 32) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpMaxBodyBytes"))
+      ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds, 65536, 0, 32) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpMaxWorkers"))
+      ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds, 65536, 4, 0) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpMaxQueueSize"))
+      val minCfg = ControlPlaneHttpConfig.create(" 127.0.0.1 ", 0, 1.nanosecond, 1, 1, 1).toOption.get
       minCfg.host shouldBe "127.0.0.1"
       minCfg.port shouldBe 0
       minCfg.askTimeout shouldBe 1.nanosecond
-      val maxPortCfg = ControlPlaneHttpConfig.create("127.0.0.1", 65535, 1.second).toOption.get
+      minCfg.maxBodyBytes shouldBe 1
+      minCfg.maxWorkers shouldBe 1
+      minCfg.maxQueueSize shouldBe 1
+      val maxPortCfg = ControlPlaneHttpConfig.create("127.0.0.1", 65535, 1.second, 65536, 4, 32).toOption.get
       maxPortCfg.port shouldBe 65535
     }
   }
@@ -158,7 +167,7 @@ class ControlPlaneHttpRoutesSpec
         }
       }
 
-      val httpCfg = ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds).toOption.get
+      val httpCfg = ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds, 65536, 4, 32).toOption.get
       val handle = ControlPlaneStandaloneRuntime
         .start(
           controlPlaneId = cpId,
@@ -347,7 +356,7 @@ class ControlPlaneHttpRoutesSpec
         .toOption
         .get
 
-      val httpCfg = ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds).toOption.get
+      val httpCfg = ControlPlaneHttpConfig.create("127.0.0.1", 0, 3.seconds, 65536, 4, 32).toOption.get
       val handle = ControlPlaneStandaloneRuntime
         .start(
           controlPlaneId = cpId,
@@ -382,6 +391,12 @@ class ControlPlaneHttpRoutesSpec
         val emptyJsonResp = sendHttp(client, baseUri, "POST", "/control/tokens/issue", Some("tok-ops"), "")
         emptyJsonResp.statusCode() shouldBe 400
         mapper.readTree(emptyJsonResp.body()).get("error").asText() shouldBe CoreRejectCodes.InvalidState
+
+        // Oversized payload exceeding maxBodyBytes -> 413 PAYLOAD_TOO_LARGE
+        val hugeBody = "x" * (httpCfg.maxBodyBytes + 1)
+        val tooLargeResp = sendHttp(client, baseUri, "POST", "/control/tokens/issue", Some("tok-ops"), hugeBody)
+        tooLargeResp.statusCode() shouldBe 413
+        mapper.readTree(tooLargeResp.body()).get("error").asText() shouldBe "PAYLOAD_TOO_LARGE"
 
         // Valid LotTokenScope with non-empty areaId preserves areaId in persisted TokenAuditRecord
         val areaLotTokBody =

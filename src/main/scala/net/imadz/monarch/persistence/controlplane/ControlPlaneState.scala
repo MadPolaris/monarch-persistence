@@ -9,6 +9,8 @@ import java.time.Instant
   * ZERO private keys and ZERO raw token strings ever enter any event.
   */
 sealed trait ControlPlaneEvent
+sealed trait RotationEvent   extends ControlPlaneEvent
+sealed trait GovernanceEvent extends ControlPlaneEvent
 
 object ControlPlaneEvent {
 
@@ -20,34 +22,34 @@ object ControlPlaneEvent {
       operatorId: String,
       reason: String,
       initiatedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class AreaRotationAckRecorded(
       areaId: AreaId,
       ackGeneration: Long,
       atMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class RotationStuckMarked(
       scope: RotationScope,
       targetGeneration: Long,
       pendingAreas: Set[AreaId],
       stuckAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class RotationEscalated(
       scope: RotationScope,
       targetGeneration: Long,
       pendingAreas: Set[AreaId],
       escalatedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class RotationCommitted(
       scope: RotationScope,
       targetGeneration: Long,
       ackedAreas: Set[AreaId],
       committedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class RotationSuperseded(
       previousScope: RotationScope,
@@ -58,7 +60,7 @@ object ControlPlaneEvent {
       operatorId: String,
       reason: String,
       supersededAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class RotationBarrierUnlockedManually(
       scope: RotationScope,
@@ -68,32 +70,32 @@ object ControlPlaneEvent {
       operatorId: String,
       reason: String,
       unlockedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends RotationEvent
 
   final case class ExcludedAreaRejoined(
       areaId: AreaId,
       syncedSystemGen: Long,
       syncedAreaGen: Long,
       rejoinedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends GovernanceEvent
 
   final case class TokenIssuedAudit(
       audit: TokenAuditRecord
-  ) extends ControlPlaneEvent
+  ) extends GovernanceEvent
 
   final case class BreakpointPolicyUpserted(
       rule: BreakpointRule,
       operatorId: String,
       reason: String,
       atMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends GovernanceEvent
 
   final case class BreakpointPolicyRemoved(
       ruleId: BreakpointRuleId,
       operatorId: String,
       reason: String,
       atMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends GovernanceEvent
 
   final case class BreakpointWaitEscalated(
       workOrderId: WorkOrderId,
@@ -103,7 +105,7 @@ object ControlPlaneEvent {
       level: BreakpointWaitEscalationLevel,
       parkedAtMillis: Long,
       escalatedAtMillis: Long
-  ) extends ControlPlaneEvent
+  ) extends GovernanceEvent
 }
 
 /** Pure immutable event-sourced state wrapping `monarch-core` `ControlPlaneLedger`. */
@@ -134,27 +136,27 @@ final case class ControlPlaneState(
       durableBreakpointWaitLevels = breakpointWaitLevels
     )
 
-  def applyEvent(event: ControlPlaneEvent): ControlPlaneState =
-    applyRotationEvent(event).getOrElse(applyGovernanceEvent(event))
-
-  private def applyRotationEvent(event: ControlPlaneEvent): Option[ControlPlaneState] = event match {
-    case e: RotationInitiated               => Some(applyRotationInitiated(e))
-    case e: AreaRotationAckRecorded         => Some(applyAreaAck(e))
-    case e: RotationStuckMarked             => Some(applyRotationStuck(e))
-    case e: RotationEscalated               => Some(applyRotationEscalated(e))
-    case e: RotationCommitted               => Some(applyRotationCommitted(e))
-    case e: RotationSuperseded              => Some(applyRotationSuperseded(e))
-    case e: RotationBarrierUnlockedManually => Some(applyBarrierUnlocked(e))
-    case _                                  => None
+  def applyEvent(event: ControlPlaneEvent): ControlPlaneState = event match {
+    case e: RotationEvent   => applyRotationEvent(e)
+    case e: GovernanceEvent => applyGovernanceEvent(e)
   }
 
-  private def applyGovernanceEvent(event: ControlPlaneEvent): ControlPlaneState = event match {
+  private def applyRotationEvent(event: RotationEvent): ControlPlaneState = event match {
+    case e: RotationInitiated               => applyRotationInitiated(e)
+    case e: AreaRotationAckRecorded         => applyAreaAck(e)
+    case e: RotationStuckMarked             => applyRotationStuck(e)
+    case e: RotationEscalated               => applyRotationEscalated(e)
+    case e: RotationCommitted               => applyRotationCommitted(e)
+    case e: RotationSuperseded              => applyRotationSuperseded(e)
+    case e: RotationBarrierUnlockedManually => applyBarrierUnlocked(e)
+  }
+
+  private def applyGovernanceEvent(event: GovernanceEvent): ControlPlaneState = event match {
     case e: ExcludedAreaRejoined     => applyExcludedRejoined(e)
     case e: TokenIssuedAudit         => applyTokenIssuedAudit(e)
     case e: BreakpointPolicyUpserted => applyBreakpointUpserted(e)
     case e: BreakpointPolicyRemoved  => applyBreakpointRemoved(e)
     case e: BreakpointWaitEscalated  => applyBreakpointWaitEscalated(e)
-    case _                           => this
   }
 
   private def applyRotationInitiated(ev: RotationInitiated): ControlPlaneState = {

@@ -6,6 +6,9 @@ import java.time.Instant
 
 /** Sealed journal event hierarchy for `LotEntity` (strictly 1:1 with P0 §2 rows 6–19: 14 events). */
 sealed trait LotEvent
+sealed trait LotFlowEvent     extends LotEvent
+sealed trait LotControlEvent  extends LotEvent
+sealed trait LotTopologyEvent extends LotEvent
 
 object LotEvent {
 
@@ -22,7 +25,7 @@ object LotEvent {
       envelopeMaxBytes: Long,
       idempotencyWindowSize: Int,
       initializedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotFlowEvent
 
   /** Row 7 (`lot.ProcessBatchDispatched.v1`). */
   final case class ProcessBatchDispatched(
@@ -34,7 +37,7 @@ object LotEvent {
       isDecisionPoint: Boolean,
       countsTowardConservation: Boolean,
       dispatchedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotFlowEvent
 
   /** Row 8 (`lot.FeedbackSettled.v1`). */
   final case class FeedbackSettled(
@@ -49,14 +52,14 @@ object LotEvent {
       closesLotTerminal: Boolean,
       settledAtMillis: Long,
       isTerminalSettlement: Boolean = true
-  ) extends LotEvent
+  ) extends LotFlowEvent
 
   /** Row 9 (`lot.LotHeld.v1`). */
   final case class LotHeld(
       hold: LotHoldEntry,
       marksDecisionTimedOut: Boolean,
       heldAtMillis: Long
-  ) extends LotEvent
+  ) extends LotFlowEvent
 
   /** Row 10 (`lot.LotHoldReleased.v1`). */
   final case class LotHoldReleased(
@@ -65,7 +68,7 @@ object LotEvent {
       armStepToNextOutcome: Boolean,
       closesLotTerminal: Boolean,
       releasedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotFlowEvent
 
   /** Row 11 (`lot.BreakpointDispatchParked.v1`). */
   final case class BreakpointDispatchParked(
@@ -74,7 +77,7 @@ object LotEvent {
       disarmsStepToNextOutcome: Boolean,
       fromUncertainRework: Boolean,
       parkedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotControlEvent
 
   /** Row 12 (`lot.BreakpointDispatchReleased.v1`). */
   final case class BreakpointDispatchReleased(
@@ -82,7 +85,7 @@ object LotEvent {
       releasedItems: Long,
       releasedAmountMinor: Long,
       releasedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotControlEvent
 
   /** Row 13 (`lot.BreakpointDispositionApplied.v1`). */
   final case class BreakpointDispositionApplied(
@@ -96,19 +99,19 @@ object LotEvent {
       attribution: JudgeAttribution,
       appliedAtMillis: Long,
       targetNodeId: Option[NodeId] = None
-  ) extends LotEvent
+  ) extends LotControlEvent
 
   /** Row 14 (`lot.LotTokenAwaitingMarked.v1`). */
   final case class LotTokenAwaitingMarked(
       markedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotControlEvent
 
   /** Row 15 (`lot.LotTokenUpdated.v1`). */
   final case class LotTokenUpdated(
       token: FencingToken,
       closesLotTerminal: Boolean,
       updatedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotControlEvent
 
   /** Row 16 (`lot.LotSplit.v1`). */
   final case class LotSplit(
@@ -120,7 +123,7 @@ object LotEvent {
       countsTowardConservation: Boolean,
       addedBranches: Long,
       occurredAtMillis: Long
-  ) extends LotEvent
+  ) extends LotTopologyEvent
 
   /** Row 17 (`lot.LotJoined.v1`). */
   final case class LotJoined(
@@ -130,14 +133,14 @@ object LotEvent {
       conservedAmountMinor: Long,
       closesLotTerminal: Boolean,
       joinedAtMillis: Long
-  ) extends LotEvent
+  ) extends LotTopologyEvent
 
   /** Row 18 (`lot.LotJoinWaitRecorded.v1`). */
   final case class LotJoinWaitRecorded(
       forkId: ForkId,
       waitingBranchIds: Vector[BranchId],
       enteredWaitAtMillis: Long
-  ) extends LotEvent
+  ) extends LotTopologyEvent
 
   /** Row 19 (`lot.LotReworkLooped.v1`). */
   final case class LotReworkLooped(
@@ -147,7 +150,7 @@ object LotEvent {
       itemCount: Long,
       amountMinor: Long,
       occurredAtMillis: Long
-  ) extends LotEvent
+  ) extends LotTopologyEvent
 }
 
 /** Pure immutable event-sourced state of `LotEntity`.
@@ -291,35 +294,33 @@ final case class LotState(
       updatedAtMillis = updatedAtMillis
     )
 
-  def applyEvent(event: LotEvent): LotState =
-    applyFlowEvent(event)
-      .orElse(applyControlEvent(event))
-      .getOrElse(applyTopologyEvent(event))
-
-  private def applyFlowEvent(event: LotEvent): Option[LotState] = event match {
-    case e: LotInitialized         => Some(applyInitialized(e))
-    case e: ProcessBatchDispatched => Some(applyBatchDispatched(e))
-    case e: FeedbackSettled        => Some(applyFeedbackSettled(e))
-    case e: LotHeld                => Some(applyLotHeld(e))
-    case e: LotHoldReleased        => Some(applyLotHoldReleased(e))
-    case _                         => None
+  def applyEvent(event: LotEvent): LotState = event match {
+    case e: LotFlowEvent     => applyFlowEvent(e)
+    case e: LotControlEvent  => applyControlEvent(e)
+    case e: LotTopologyEvent => applyTopologyEvent(e)
   }
 
-  private def applyControlEvent(event: LotEvent): Option[LotState] = event match {
-    case e: BreakpointDispatchParked     => Some(applyBreakpointParked(e))
-    case e: BreakpointDispatchReleased   => Some(applyBreakpointReleased(e))
-    case e: BreakpointDispositionApplied => Some(applyBreakpointDisposition(e))
-    case e: LotTokenAwaitingMarked       => Some(copy(awaitingToken = true, updatedAtMillis = e.markedAtMillis))
-    case e: LotTokenUpdated              => Some(applyTokenUpdated(e))
-    case _                               => None
+  private def applyFlowEvent(event: LotFlowEvent): LotState = event match {
+    case e: LotInitialized         => applyInitialized(e)
+    case e: ProcessBatchDispatched => applyBatchDispatched(e)
+    case e: FeedbackSettled        => applyFeedbackSettled(e)
+    case e: LotHeld                => applyLotHeld(e)
+    case e: LotHoldReleased        => applyLotHoldReleased(e)
   }
 
-  private def applyTopologyEvent(event: LotEvent): LotState = event match {
+  private def applyControlEvent(event: LotControlEvent): LotState = event match {
+    case e: BreakpointDispatchParked     => applyBreakpointParked(e)
+    case e: BreakpointDispatchReleased   => applyBreakpointReleased(e)
+    case e: BreakpointDispositionApplied => applyBreakpointDisposition(e)
+    case e: LotTokenAwaitingMarked       => copy(awaitingToken = true, updatedAtMillis = e.markedAtMillis)
+    case e: LotTokenUpdated              => applyTokenUpdated(e)
+  }
+
+  private def applyTopologyEvent(event: LotTopologyEvent): LotState = event match {
     case e: LotSplit            => copy(activeBranchCount = activeBranchCount + e.addedBranches, updatedAtMillis = e.occurredAtMillis)
     case e: LotJoinWaitRecorded => copy(waitingJoinCount = waitingJoinCount + 1L, updatedAtMillis = e.enteredWaitAtMillis)
     case e: LotJoined           => applyLotJoined(e)
     case e: LotReworkLooped     => copy(updatedAtMillis = e.occurredAtMillis)
-    case _                      => this
   }
 
   private def applyInitialized(ev: LotInitialized): LotState =

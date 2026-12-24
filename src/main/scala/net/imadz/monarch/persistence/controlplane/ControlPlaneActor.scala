@@ -110,6 +110,12 @@ object ControlPlaneActor {
     }
 
     def handleCommand(state: ControlPlaneState, cmd: ControlPlaneCommand): CpEf = cmd match {
+      case c: RotationCommand   => handleRotationCommand(state, c)
+      case c: GovernanceCommand => handleGovernanceCommand(state, c)
+      case c: TimerCommand      => handleTimerCommand(state, c)
+    }
+
+    private def handleRotationCommand(state: ControlPlaneState, cmd: RotationCommand): CpEf = cmd match {
       case c: InitiateRotationCommand            => handleInitiateRotation(state, c)
       case c: RecordAreaAckCommand               => handleRecordAreaAck(state, c)
       case c: MarkRotationStuckCommand           => handleMarkStuck(state, c)
@@ -117,10 +123,9 @@ object ControlPlaneActor {
       case c: SupersedeRotationCommand           => handleSupersede(state, c)
       case c: UnlockBarrierWithExclusionsCommand => handleUnlockWithExclusions(state, c)
       case c: RecordExcludedAreaRejoinedCommand  => handleExcludedRejoined(state, c)
-      case other                                 => handleGovernanceCommand(state, other)
     }
 
-    private def handleGovernanceCommand(state: ControlPlaneState, cmd: ControlPlaneCommand): CpEf = cmd match {
+    private def handleGovernanceCommand(state: ControlPlaneState, cmd: GovernanceCommand): CpEf = cmd match {
       case c: IssueTokenCommand             => handleIssueToken(state, c)
       case c: UpsertBreakpointPolicyCommand => handleUpsertBreakpoint(state, c)
       case c: RemoveBreakpointPolicyCommand => handleRemoveBreakpoint(state, c)
@@ -128,15 +133,14 @@ object ControlPlaneActor {
       case c: ClearBreakpointWaitCommand    => handleClearBreakpointWait(c)
       case c: EscalateBreakpointWaitCommand => handleEscalateBreakpointWait(state, c)
       case c: GetControlPlaneSnapshot       => Effect.reply(c.replyTo)(snapshotView(state))
-      case other                            => handleTimerCommand(state, other)
     }
 
-    private def handleTimerCommand(state: ControlPlaneState, cmd: ControlPlaneCommand): CpEf = cmd match {
+    private def handleTimerCommand(state: ControlPlaneState, cmd: TimerCommand): CpEf = cmd match {
       case StuckTimerTick               => handleStuckTimerTick(state)
       case EscalateTimerTick            => handleEscalateTimerTick(state)
       case ResignTimerTick              => handleResignTimerTick(state)
       case BreakpointWaitTimerTick(key) => handleBreakpointWaitTimerTick(state, key)
-      case _                            => Effect.none
+      case StopControlPlane             => Effect.stop()
     }
 
     private def handleInitiateRotation(state: ControlPlaneState, cmd: InitiateRotationCommand): CpEf = {

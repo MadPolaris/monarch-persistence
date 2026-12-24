@@ -188,8 +188,13 @@ object BreakpointScopeRequest {
   case object GlobalSingleStepForbidden extends BreakpointScopeRequest
 }
 
-/** Command protocol for event-sourced `ControlPlaneActor`. */
+/** Command protocol for event-sourced `ControlPlaneActor` (partitioned into sealed sub-hierarchies so every
+  * handler maintains 100% `-Werror` exhaustiveness without silent `case _` wildcards).
+  */
 sealed trait ControlPlaneCommand
+sealed trait RotationCommand   extends ControlPlaneCommand
+sealed trait GovernanceCommand extends ControlPlaneCommand
+sealed trait TimerCommand      extends ControlPlaneCommand
 
 object ControlPlaneCommand {
 
@@ -199,21 +204,21 @@ object ControlPlaneCommand {
       jumpTo: Option[Long],
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, UpdateAuthoritativeGeneration]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class RecordAreaAckCommand(
       areaId: AreaId,
       ackGeneration: Long,
       replyTo: ActorRef[Either[RejectCode, AreaAckResult]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class MarkRotationStuckCommand(
       replyTo: ActorRef[Either[RejectCode, UpdateAuthoritativeGeneration]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class EscalateRotationCommand(
       replyTo: ActorRef[Either[RejectCode, ControlPlaneView]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class SupersedeRotationCommand(
       scope: RotationScope,
@@ -221,28 +226,28 @@ object ControlPlaneCommand {
       jumpTo: Long,
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, UpdateAuthoritativeGeneration]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class UnlockBarrierWithExclusionsCommand(
       areasToExclude: Set[AreaId],
       fenceConfirmation: BarrierFenceConfirmation,
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, BarrierExclusionCommitResult]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class RecordExcludedAreaRejoinedCommand(
       areaId: AreaId,
       syncedGenerations: AuthoritativeGenerations,
       proofAckValid: Boolean,
       replyTo: ActorRef[Either[RejectCode, ExcludedAreaRejoinResult]]
-  ) extends ControlPlaneCommand
+  ) extends RotationCommand
 
   final case class IssueTokenCommand(
       scope: TokenScope,
       expiresAt: Instant,
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, IssueToken]]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class UpsertBreakpointPolicyCommand(
       ruleId: BreakpointRuleId,
@@ -250,13 +255,13 @@ object ControlPlaneCommand {
       attribution: JudgeAttribution,
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, BreakpointPolicy]]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class RemoveBreakpointPolicyCommand(
       ruleId: BreakpointRuleId,
       actor: ControlActorContext,
       replyTo: ActorRef[Either[RejectCode, BreakpointPolicy]]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class TrackBreakpointWaitCommand(
       workOrderId: WorkOrderId,
@@ -265,28 +270,29 @@ object ControlPlaneCommand {
       targetNode: NodeId,
       parkedAtMillis: Long,
       replyTo: ActorRef[Either[RejectCode, BreakpointWaitEntryView]]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class ClearBreakpointWaitCommand(
       lotId: LotId,
       primaryHoldId: HoldId,
       replyTo: ActorRef[Boolean]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class EscalateBreakpointWaitCommand(
       lotId: LotId,
       primaryHoldId: HoldId,
       replyTo: ActorRef[Either[RejectCode, BreakpointWaitEscalationResult]]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
   final case class GetControlPlaneSnapshot(
       replyTo: ActorRef[ControlPlaneView]
-  ) extends ControlPlaneCommand
+  ) extends GovernanceCommand
 
-  private[controlplane] case object StuckTimerTick                                      extends ControlPlaneCommand
-  private[controlplane] case object EscalateTimerTick                                   extends ControlPlaneCommand
-  private[controlplane] case object ResignTimerTick                                     extends ControlPlaneCommand
-  private[controlplane] final case class BreakpointWaitTimerTick(key: BreakpointWaitKey) extends ControlPlaneCommand
+  private[controlplane] case object StuckTimerTick                                       extends TimerCommand
+  private[controlplane] case object EscalateTimerTick                                    extends TimerCommand
+  private[controlplane] case object ResignTimerTick                                      extends TimerCommand
+  private[controlplane] final case class BreakpointWaitTimerTick(key: BreakpointWaitKey) extends TimerCommand
+  private[controlplane] case object StopControlPlane                                     extends TimerCommand
 }
 
 /** Fail-closed startup validation ensuring `ControlPlaneEvent` and `ControlPlaneState` use protobuf (zero Jackson/Java). */

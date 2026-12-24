@@ -156,32 +156,31 @@ object LotEntity {
         state.isTokenUnexpired(now) &&
         (state.awaitingToken || state.holdKind != "None" || state.pendingBreakpointItems == 0L)
 
-    def handleCommand(state: LotState, cmd: LotCommand): LotEf =
-      handleFlowCommand(state, cmd)
-        .orElse(handleGovernanceCommand(state, cmd))
-        .getOrElse(handleRuntimeProbeCommand(state, cmd))
-
-    private def handleFlowCommand(state: LotState, cmd: LotCommand): Option[LotEf] = cmd match {
-      case c: InitializeLotCommand        => Some(handleInitialize(state, c))
-      case c: DispatchProcessBatchCommand => Some(handleDispatchBatch(state, c))
-      case c: AwaitDecisionPointCommand   => Some(handleAwaitDecisionPoint(state, c))
-      case c: SettleFeedbackCommand       => Some(handleSettleFeedback(state, c))
-      case c: ApplyHoldCommand            => Some(handleApplyHold(state, c))
-      case c: ReleaseHoldCommand          => Some(handleReleaseHold(state, c))
-      case _                              => None
+    def handleCommand(state: LotState, cmd: LotCommand): LotEf = cmd match {
+      case c: FlowCommand         => handleFlowCommand(state, c)
+      case c: GovernanceCommand   => handleGovernanceCommand(state, c)
+      case c: RuntimeProbeCommand => handleRuntimeProbeCommand(state, c)
     }
 
-    private def handleGovernanceCommand(state: LotState, cmd: LotCommand): Option[LotEf] = cmd match {
-      case c: MarkAwaitingTokenCommand          => Some(handleMarkAwaitingToken(state, c))
-      case c: UpdateTokenCommand                => Some(handleUpdateToken(state, c))
-      case c: ReleaseBreakpointHoldCommand      => Some(handleReleaseBreakpointHold(state, c))
-      case c: ApplyBreakpointDispositionCommand => Some(handleApplyBreakpointDisposition(state, c))
-      case c: ApplyDispositionCommand           => Some(handleApplyDisposition(state, c))
-      case c: RecordTopologyEdgeCommand         => Some(handleRecordTopologyEdge(state, c))
-      case _                                    => None
+    private def handleFlowCommand(state: LotState, cmd: FlowCommand): LotEf = cmd match {
+      case c: InitializeLotCommand        => handleInitialize(state, c)
+      case c: DispatchProcessBatchCommand => handleDispatchBatch(state, c)
+      case c: AwaitDecisionPointCommand   => handleAwaitDecisionPoint(state, c)
+      case c: SettleFeedbackCommand       => handleSettleFeedback(state, c)
+      case c: ApplyHoldCommand            => handleApplyHold(state, c)
+      case c: ReleaseHoldCommand          => handleReleaseHold(state, c)
     }
 
-    private def handleRuntimeProbeCommand(state: LotState, cmd: LotCommand): LotEf = cmd match {
+    private def handleGovernanceCommand(state: LotState, cmd: GovernanceCommand): LotEf = cmd match {
+      case c: MarkAwaitingTokenCommand          => handleMarkAwaitingToken(state, c)
+      case c: UpdateTokenCommand                => handleUpdateToken(state, c)
+      case c: ReleaseBreakpointHoldCommand      => handleReleaseBreakpointHold(state, c)
+      case c: ApplyBreakpointDispositionCommand => handleApplyBreakpointDisposition(state, c)
+      case c: ApplyDispositionCommand           => handleApplyDisposition(state, c)
+      case c: RecordTopologyEdgeCommand         => handleRecordTopologyEdge(state, c)
+    }
+
+    private def handleRuntimeProbeCommand(state: LotState, cmd: RuntimeProbeCommand): LotEf = cmd match {
       case c: TimeElapsedCommand       => handleTimeElapsed(state, c)
       case c: GetLotSnapshot           => Effect.reply(c.replyTo)(viewOf(state))
       case DecisionTimeoutTick         => handleDecisionTimeoutTick(state, None)
@@ -189,7 +188,6 @@ object LotEntity {
       case c: TriggerRecoveryProbe =>
         val trans = onRecoveryCompleted(state)
         Effect.reply(c.replyTo)(Right(LotMutationReply(Vector.empty, None, trans, viewOf(state))))
-      case _ => Effect.none
     }
 
     private def viewOf(state: LotState): LotView =

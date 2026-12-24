@@ -162,9 +162,20 @@ function extractObjectScalaEvents(scalaText, objectName, traitRegex) {
       }
     }
   }
+  const subTraits = new Set();
+  const subRe = new RegExp(`sealed\\s+trait\\s+([A-Za-z0-9_]+)\\s+extends\\s+${traitRegex}\\b`, "g");
+  let sm;
+  while ((sm = subRe.exec(scalaText)) !== null) {
+    subTraits.add(sm[1]);
+  }
+  const effectiveTraitPattern =
+    subTraits.size > 0 ? `(?:${traitRegex}|${[...subTraits].join("|")})` : traitRegex;
   const body = scalaText.slice(braceStart, objEnd);
   const events = [];
-  const re = new RegExp(`final\\s+case\\s+class\\s+([A-Za-z0-9_]+)\\s*\\([^)]*\\)\\s*extends\\s+${traitRegex}\\b`, "g");
+  const re = new RegExp(
+    `final\\s+case\\s+class\\s+([A-Za-z0-9_]+)\\s*\\([^)]*\\)\\s*extends\\s+${effectiveTraitPattern}\\b`,
+    "g"
+  );
   let m;
   while ((m = re.exec(body)) !== null) {
     events.push(m[1]);
