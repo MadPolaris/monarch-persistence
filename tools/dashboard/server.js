@@ -73,9 +73,9 @@ function render(d){
    const nextPhase=le.phase==='reviewer'&&le.verdict==='REJECT'?'worker 修复中':le.phase==='worker'?'gate':le.phase==='gate'&&le.ok?'reviewer':'worker';
    const sinceMin=le.ts?Math.round((Date.now()-new Date(le.ts))/60000):null;
    html+='<div class=card><b>'+cur.id+' 内部进度</b> 当前推定阶段：<b>'+(le.stage||'')+' / '+nextPhase+'</b>（上一事件 '+le.phase+' '+(le.verdict||(le.ok!=null?(le.ok?'通过':'未过'):''))+' 于 '+sinceMin+' 分钟前）';
-   html+='<pre>'+ev.slice(-12).map(a=>lt(a.ts)+' '+a.stage+'/'+a.phase+' attempt '+(a.attempt||'-')+' '+(a.verdict||(a.rc!=null?'rc='+a.rc:'')||(a.ok!=null?'ok='+a.ok:''))+' '+min(a.elapsed_sec)+'min').join('\n')+'</pre>';
+   html+='<pre>'+ev.slice(-12).map(a=>lt(a.ts)+' '+a.stage+'/'+a.phase+' attempt '+(a.attempt||'-')+' '+(a.verdict||(a.rc!=null?'rc='+a.rc:'')||(a.ok!=null?'ok='+a.ok:''))+' '+min(a.elapsed_sec)+'min').join('\\n')+'</pre>';
    html+='<span class=dim>worker 单 attempt 硬上限 20 分钟；gate 约 5 分钟；reviewer 约 4-10 分钟。阶段为按上一事件推定，audit 落盘才确认。</span></div>'}}
- html+="<div class=card><b>Slice EARS 明细</b>"+(d.sliceEars||[]).map(x=>"<br>"+x.id+": "+x.files.length+" 文件 / "+x.files.reduce((a,f)=>a+f.rules,0)+" 规则 / "+x.files.reduce((a,f)=>a+f.axioms,0)+" axioms"+"<pre>"+x.files.map(f=>f.file+"  "+f.rules+"r/"+f.axioms+"ax").join('\n')+"</pre>").join("")+"</div>";
+ html+="<div class=card><b>Slice EARS 明细</b>"+(d.sliceEars||[]).map(x=>"<br>"+x.id+": "+x.files.length+" 文件 / "+x.files.reduce((a,f)=>a+f.rules,0)+" 规则 / "+x.files.reduce((a,f)=>a+f.axioms,0)+" axioms"+"<pre>"+x.files.map(f=>f.file+"  "+f.rules+"r/"+f.axioms+"ax").join('\\n')+"</pre>").join("")+"</div>";
  const pr=d.progress||{};const age=t=>t?Math.round((Date.now()-new Date(t))/60000)+' 分钟前':'—';
  const ns=(pr.newestSrc||'').split(' ');const nsAge=ns[0]?Math.round((Date.now()-ns[0]*1000)/60000)+' 分钟前':'—';
  html+='<div class=card><b>进度代理信号</b>（worker 无实时输出，靠这三个判断死活）<br>pipeline 锁：'+age(pr.lockMtime)+' · 最近 audit 事件：'+age(pr.lastAuditTs)+' · 最近源码写入：'+nsAge+' '+(ns.slice(1).join(' ')||'')+'<br><span class=dim>源码写入停滞但进程在跑 = worker 在思考/跑命令未落盘；三者全停滞且进程消失 = 已结束或卡死。worker 硬超时 1200 秒。</span></div>';
