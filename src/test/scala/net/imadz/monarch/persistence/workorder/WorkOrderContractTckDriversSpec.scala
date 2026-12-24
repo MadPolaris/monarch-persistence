@@ -2,7 +2,8 @@ package net.imadz.monarch.persistence.workorder
 
 import akka.actor.testkit.typed.scaladsl.ActorTestKit
 import akka.actor.typed.ActorRef
-import akka.persistence.testkit.scaladsl.EventSourcedBehaviorTestKit
+import akka.persistence.testkit.SnapshotMeta
+import akka.persistence.testkit.scaladsl.{EventSourcedBehaviorTestKit, SnapshotTestKit}
 import com.typesafe.config.ConfigFactory
 import net.imadz.monarch.domain._
 import org.scalatest.BeforeAndAfterAll
@@ -19,15 +20,27 @@ private[workorder] object WorkOrderContractTckHarness {
       tombstoneTimerActive: Boolean,
       feederBlockedBy: String,
       maxInFlightItems: Long = 1L,
+      maxInFlightBytes: Option[Long] = None,
+      totalRegisteredItems: Option[Long] = None,
+      totalRegisteredAmountMinor: Option[Long] = None,
       inFlightItems: Long = 0L,
+      inFlightAmountMinor: Long = 0L,
       uncertainHeldItems: Long = 0L,
+      uncertainHeldAmountMinor: Long = 0L,
       pendingBreakpointItems: Long = 0L,
+      pendingBreakpointAmountMinor: Long = 0L,
       completedItems: Long = 0L,
+      completedAmountMinor: Long = 0L,
       failedItems: Long = 0L,
+      failedAmountMinor: Long = 0L,
       scannedItems: Long = 0L,
+      scannedAmountMinor: Long = 0L,
       dispatchedItems: Long = 0L,
+      dispatchedAmountMinor: Long = 0L,
       businessRejectedItems: Long = 0L,
-      activeWipItems: Long = 0L
+      businessRejectedAmountMinor: Long = 0L,
+      activeWipItems: Long = 0L,
+      activeWipBytes: Long = 0L
   )
 
   final case class SeededEntity(
@@ -41,6 +54,7 @@ private[workorder] object WorkOrderContractTckHarness {
   private val idCounter = new AtomicLong(1L)
   val GracePeriodMillis = 60000L
   val OriginalActivationKey = ActivationKey("tck-act-key")
+  val ConflictActivationKey = ActivationKey("tck-act-key-conflict")
   val OriginalFingerprint   = "tck-fp-v1"
   val ConflictFingerprint   = "tck-fp-conflict"
 
@@ -53,12 +67,11 @@ private[workorder] object WorkOrderContractTckHarness {
 
   def seedEntity(
       testKit: ActorTestKit,
-      seed: SeedSpec,
-      finiteTotalCapAtScanned: Boolean = false
+      seed: SeedSpec
   ): SeededEntity = {
     val woId    = WorkOrderId(s"wo-tck-${idCounter.getAndIncrement()}")
     val clockMs = new AtomicLong(1000000L)
-    val limit   = WorkOrderConwipLimit.create(math.max(1L, seed.maxInFlightItems)).fold(
+    val limit   = WorkOrderConwipLimit.create(math.max(1L, seed.maxInFlightItems), seed.maxInFlightBytes).fold(
       err => throw new IllegalStateException(s"Invalid test limit: $err"),
       identity
     )
@@ -70,6 +83,81 @@ private[workorder] object WorkOrderContractTckHarness {
       err => throw new IllegalStateException(s"Invalid settings: $err"),
       identity
     )
+
+    if (seed.phase != "Uninitialized" && seed.dispatchedItems == 0L && seed.activeWipBytes > 0L) {
+      val nowMs = clockMs.get()
+      val (actRecOpt, tombOpt) = seed.phase match {
+        case "Terminal" =>
+          (
+            Some(
+              ActivationRecord(
+                activationKey = OriginalActivationKey,
+                workOrderId = woId,
+                paramFingerprint = OriginalFingerprint,
+                phase = WorkOrderPhase.Terminal("seed-receipt", nowMs),
+                parentActivationKey = None
+              )
+            ),
+            None
+          )
+        case "Tombstoned" =>
+          (
+            None,
+            Some(
+              ActivationTombstone(
+                activationKey = OriginalActivationKey,
+                workOrderId = woId,
+                paramFingerprint = OriginalFingerprint,
+                terminalReceiptRef = "seed-receipt",
+                terminalAtMillis = nowMs - GracePeriodMillis
+              )
+            )
+          )
+        case other =>
+          throw new IllegalStateException(s"Unexpected snapshot-seeded phase: $other")
+      }
+      val snapshotState = WorkOrderState(
+        workOrderId = woId,
+        activationRecord = actRecOpt,
+        tombstone = tombOpt,
+        conwipLimit = limit,
+        feederBlockedBy = FeederBlockedBy.None,
+        totalRegisteredItems = seed.totalRegisteredItems,
+        totalRegisteredAmountMinor = seed.totalRegisteredAmountMinor,
+        scannedItems = seed.scannedItems,
+        scannedAmountMinor = seed.scannedAmountMinor,
+        dispatchedItems = seed.dispatchedItems,
+        dispatchedAmountMinor = seed.dispatchedAmountMinor,
+        businessRejectedItems = seed.businessRejectedItems,
+        businessRejectedAmountMinor = seed.businessRejectedAmountMinor,
+        completedItems = seed.completedItems,
+        completedAmountMinor = seed.completedAmountMinor,
+        failedItems = seed.failedItems,
+        failedAmountMinor = seed.failedAmountMinor,
+        inFlightItems = seed.inFlightItems,
+        inFlightAmountMinor = seed.inFlightAmountMinor,
+        uncertainHeldItems = seed.uncertainHeldItems,
+        uncertainHeldAmountMinor = seed.uncertainHeldAmountMinor,
+        pendingBreakpointItems = seed.pendingBreakpointItems,
+        pendingBreakpointAmountMinor = seed.pendingBreakpointAmountMinor,
+        activeWipBytes = seed.activeWipBytes,
+        updatedAtMillis = nowMs
+      )
+      SnapshotTestKit(testKit.system).persistForRecovery(
+        WorkOrderEntity.persistenceIdFor(woId),
+        (SnapshotMeta(1L, nowMs), snapshotState)
+      )
+      val ref = testKit.spawn(
+        WorkOrderEntity.applyWithRecoveryMode(
+          workOrderId = woId,
+          settings = settings,
+          callbacks = WorkOrderCallbacks(),
+          clock = () => Instant.ofEpochMilli(clockMs.get()),
+          autoArmOnRecovery = seed.tombstoneTimerActive
+        )
+      )
+      return SeededEntity(woId, ref, clockMs, settings, firstProcessedItemKey = "seed-item-0")
+    }
 
     var ref = testKit.spawn(
       WorkOrderEntity(woId, settings, WorkOrderCallbacks(), () => Instant.ofEpochMilli(clockMs.get()))
@@ -84,12 +172,11 @@ private[workorder] object WorkOrderContractTckHarness {
 
     def activate(): Unit = {
       val probe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
-      val totalOpt = if (finiteTotalCapAtScanned) Some(seed.scannedItems) else None
       ref ! WorkOrderCommand.ActivateWorkOrderCommand(
         request = ActivationRequest(OriginalActivationKey, woId, OriginalFingerprint, None),
         conwipLimit = Some(limit),
-        totalRegisteredItems = totalOpt,
-        totalRegisteredAmountMinor = None,
+        totalRegisteredItems = seed.totalRegisteredItems,
+        totalRegisteredAmountMinor = seed.totalRegisteredAmountMinor,
         replyTo = probe.ref
       )
       probe.receiveMessage() match {
@@ -98,15 +185,18 @@ private[workorder] object WorkOrderContractTckHarness {
       }
     }
 
-    def dispatchBatch(count: Long): Unit = {
+    def dispatchBatch(count: Long, amountMinor: Long, byteSize: Long): Unit = {
       val probe = testKit.createTestProbe[Either[RejectCode, WorkOrderMutationReply]]()
       val k     = nextKey()
+      val ubBytes =
+        if (seed.maxInFlightBytes.isDefined) Some(math.max(1L, byteSize))
+        else None
       ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
         outcome = FeederAdvanceOutcome.Dispatched(
           batchId = ProcessBatchId(s"seed-batch-$itemSeq"),
           upperBoundItems = count,
-          upperBoundBytes = None,
-          entry = FeederItemEntry(k, count, count * 10L, count * 16L, FeederCursor(k, itemSeq))
+          upperBoundBytes = ubBytes,
+          entry = FeederItemEntry(k, count, amountMinor, byteSize, FeederCursor(k, itemSeq))
         ),
         replyTo = probe.ref
       )
@@ -121,7 +211,13 @@ private[workorder] object WorkOrderContractTckHarness {
         dUncertain: Long = 0L,
         dPendingBp: Long = 0L,
         dCompleted: Long = 0L,
-        dFailed: Long = 0L
+        dFailed: Long = 0L,
+        dInFlightAmt: Long,
+        dUncertainAmt: Long = 0L,
+        dPendingBpAmt: Long = 0L,
+        dCompletedAmt: Long = 0L,
+        dFailedAmt: Long = 0L,
+        dBytes: Long = 0L
     ): Unit = {
       val probe = testKit.createTestProbe[Either[RejectCode, WorkOrderMutationReply]]()
       ref ! WorkOrderCommand.UpdateConwipCommand(
@@ -131,12 +227,12 @@ private[workorder] object WorkOrderContractTckHarness {
         deltaPendingBreakpointItems = dPendingBp,
         deltaCompletedItems = dCompleted,
         deltaFailedItems = dFailed,
-        deltaInFlightAmountMinor = dInFlight * 10L,
-        deltaUncertainHeldAmountMinor = dUncertain * 10L,
-        deltaPendingBreakpointAmountMinor = dPendingBp * 10L,
-        deltaCompletedAmountMinor = dCompleted * 10L,
-        deltaFailedAmountMinor = dFailed * 10L,
-        deltaActiveWipBytes = (dInFlight + dUncertain + dPendingBp) * 16L,
+        deltaInFlightAmountMinor = dInFlightAmt,
+        deltaUncertainHeldAmountMinor = dUncertainAmt,
+        deltaPendingBreakpointAmountMinor = dPendingBpAmt,
+        deltaCompletedAmountMinor = dCompletedAmt,
+        deltaFailedAmountMinor = dFailedAmt,
+        deltaActiveWipBytes = dBytes,
         replyTo = probe.ref
       )
       probe.receiveMessage() match {
@@ -145,31 +241,56 @@ private[workorder] object WorkOrderContractTckHarness {
       }
     }
 
-    def seedTerminalCounters(count: Long, asCompleted: Boolean): Unit = {
-      var remaining = count
-      val stepCap   = math.max(1L, seed.maxInFlightItems)
+    def seedTerminalCounters(count: Long, totalAmt: Long, asCompleted: Boolean): Unit = {
+      var remaining    = count
+      var remainingAmt = totalAmt
+      val stepCap      = math.max(1L, seed.maxInFlightItems)
       while (remaining > 0L) {
-        val chunk = math.min(remaining, stepCap)
-        dispatchBatch(chunk)
-        if (asCompleted) settleConwip(dInFlight = -chunk, dCompleted = chunk)
-        else settleConwip(dInFlight = -chunk, dFailed = chunk)
+        val chunk    = math.min(remaining, stepCap)
+        val chunkAmt = remainingAmt
+        remainingAmt = 0L
+        dispatchBatch(chunk, chunkAmt, byteSize = 0L)
+        if (asCompleted) {
+          settleConwip(
+            dInFlight = -chunk,
+            dCompleted = chunk,
+            dInFlightAmt = -chunkAmt,
+            dCompletedAmt = chunkAmt
+          )
+        } else {
+          settleConwip(
+            dInFlight = -chunk,
+            dFailed = chunk,
+            dInFlightAmt = -chunkAmt,
+            dFailedAmt = chunkAmt
+          )
+        }
         remaining -= chunk
       }
     }
 
     if (seed.phase != "Uninitialized") {
       activate()
-      seedTerminalCounters(seed.completedItems, asCompleted = true)
-      seedTerminalCounters(seed.failedItems, asCompleted = false)
+      seedTerminalCounters(seed.completedItems, seed.completedAmountMinor, asCompleted = true)
+      seedTerminalCounters(seed.failedItems, seed.failedAmountMinor, asCompleted = false)
 
       val targetActiveWip = seed.inFlightItems + seed.uncertainHeldItems + seed.pendingBreakpointItems
       if (targetActiveWip > 0L) {
-        dispatchBatch(targetActiveWip)
-        if (seed.uncertainHeldItems > 0L || seed.pendingBreakpointItems > 0L) {
+        val activeAmt = seed.inFlightAmountMinor + seed.uncertainHeldAmountMinor + seed.pendingBreakpointAmountMinor
+        dispatchBatch(targetActiveWip, activeAmt, seed.activeWipBytes)
+        if (
+          seed.uncertainHeldItems > 0L ||
+          seed.pendingBreakpointItems > 0L ||
+          seed.uncertainHeldAmountMinor > 0L ||
+          seed.pendingBreakpointAmountMinor > 0L
+        ) {
           settleConwip(
             dInFlight = -(seed.uncertainHeldItems + seed.pendingBreakpointItems),
             dUncertain = seed.uncertainHeldItems,
-            dPendingBp = seed.pendingBreakpointItems
+            dPendingBp = seed.pendingBreakpointItems,
+            dInFlightAmt = -(seed.uncertainHeldAmountMinor + seed.pendingBreakpointAmountMinor),
+            dUncertainAmt = seed.uncertainHeldAmountMinor,
+            dPendingBpAmt = seed.pendingBreakpointAmountMinor
           )
         }
       }
@@ -179,7 +300,13 @@ private[workorder] object WorkOrderContractTckHarness {
         val k     = nextKey()
         ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
           outcome = FeederAdvanceOutcome.BusinessRejected(
-            entry = FeederItemEntry(k, seed.businessRejectedItems, seed.businessRejectedItems * 10L, 0L, FeederCursor(k, itemSeq)),
+            entry = FeederItemEntry(
+              k,
+              seed.businessRejectedItems,
+              seed.businessRejectedAmountMinor,
+              0L,
+              FeederCursor(k, itemSeq)
+            ),
             reason = CoreRejectCodes.harmless("SEED_BIZ_REJECT")
           ),
           replyTo = probe.ref
@@ -295,20 +422,35 @@ final class WorkOrderActivateWorkOrderContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
+      businessRejectedAmountMinor = v.businessRejectedAmountMinor,
       businessRejectedItems = v.businessRejectedItems,
+      completedAmountMinor = v.completedAmountMinor,
       completedItems = v.completedItems,
+      dispatchedAmountMinor = v.dispatchedAmountMinor,
       dispatchedItems = v.dispatchedItems,
+      failedAmountMinor = v.failedAmountMinor,
       failedItems = v.failedItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      hasTotalRegisteredAmountMinor = v.totalRegisteredAmountMinor.isDefined,
+      hasTotalRegisteredItems = v.totalRegisteredItems.isDefined,
+      inFlightAmountMinor = v.inFlightAmountMinor,
       inFlightItems = v.inFlightItems,
+      maxInFlightBytes = v.conwipLimit.maxInFlightBytes.getOrElse(1L),
+      maxInFlightBytesEnabled = v.conwipLimit.maxInFlightBytes.isDefined,
       maxInFlightItems = v.conwipLimit.maxInFlightItems,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       pendingBreakpointItems = v.pendingBreakpointItems,
       phase = v.phase,
       recordExists = v.recordExists,
+      scannedAmountMinor = v.scannedAmountMinor,
       scannedItems = v.scannedItems,
       tombstoned = v.tombstoned,
       tombstoneTimerActive = v.tombstoneTimerActive,
+      totalRegisteredAmountMinor = v.totalRegisteredAmountMinor.getOrElse(0L),
+      totalRegisteredItems = v.totalRegisteredItems.getOrElse(0L),
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor,
       uncertainHeldItems = v.uncertainHeldItems
     )
 
@@ -323,33 +465,60 @@ final class WorkOrderActivateWorkOrderContractDriverSpec
         tombstoneTimerActive = s.tombstoneTimerActive,
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = s.maxInFlightItems,
+        maxInFlightBytes = if (s.maxInFlightBytesEnabled) Some(s.maxInFlightBytes) else None,
+        totalRegisteredItems = if (s.hasTotalRegisteredItems) Some(s.totalRegisteredItems) else None,
+        totalRegisteredAmountMinor = if (s.hasTotalRegisteredAmountMinor) Some(s.totalRegisteredAmountMinor) else None,
         inFlightItems = s.inFlightItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
         uncertainHeldItems = s.uncertainHeldItems,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
         pendingBreakpointItems = s.pendingBreakpointItems,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         completedItems = s.completedItems,
+        completedAmountMinor = s.completedAmountMinor,
         failedItems = s.failedItems,
+        failedAmountMinor = s.failedAmountMinor,
         scannedItems = s.scannedItems,
+        scannedAmountMinor = s.scannedAmountMinor,
         dispatchedItems = s.dispatchedItems,
+        dispatchedAmountMinor = s.dispatchedAmountMinor,
         businessRejectedItems = s.businessRejectedItems,
-        activeWipItems = s.activeWipItems
+        businessRejectedAmountMinor = s.businessRejectedAmountMinor,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))
-    val fp     = if (w.paramMatches) OriginalFingerprint else ConflictFingerprint
-    val probe  = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
-    seeded.ref ! WorkOrderCommand.ActivateWorkOrderCommand(
-      request = ActivationRequest(OriginalActivationKey, seeded.workOrderId, fp, None),
-      conwipLimit = Some(seeded.settings.conwipLimit),
-      totalRegisteredItems = None,
-      totalRegisteredAmountMinor = None,
-      replyTo = probe.ref
-    )
-    val outcome = probe.receiveMessage() match {
-      case Left(err) => Outcome.Rejected(err.businessCode)
-      case Right(reply) =>
-        reply.emittedEvent match {
-          case Some(ev) => Outcome.Emitted(ev)
-          case None     => Outcome.SucceededEmpty
+    val reqWoId =
+      if (w.workOrderIdMatches) seeded.workOrderId
+      else WorkOrderId(s"${seeded.workOrderId.value}-mismatch")
+    val reqActKey = if (w.activationKeyMatches) OriginalActivationKey else ConflictActivationKey
+    val fp        = if (w.paramMatches) OriginalFingerprint else ConflictFingerprint
+    val reqLimitOrErr =
+      if (w.reqMaxInFlightBytesEnabled) {
+        WorkOrderConwipLimit.create(seeded.settings.conwipLimit.maxInFlightItems, Some(w.reqMaxInFlightBytes))
+      } else {
+        Right(seeded.settings.conwipLimit)
+      }
+    val outcome = reqLimitOrErr match {
+      case Left(err) =>
+        Outcome.Rejected(err.businessCode.takeWhile(_ != ':'))
+      case Right(reqLimit) =>
+        val probe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
+        seeded.ref ! WorkOrderCommand.ActivateWorkOrderCommand(
+          request = ActivationRequest(reqActKey, reqWoId, fp, None),
+          conwipLimit = Some(reqLimit),
+          totalRegisteredItems = Some(w.reqTotalRegisteredItems),
+          totalRegisteredAmountMinor = Some(w.reqTotalRegisteredAmountMinor),
+          replyTo = probe.ref
+        )
+        probe.receiveMessage() match {
+          case Left(err) => Outcome.Rejected(err.businessCode)
+          case Right(reply) =>
+            reply.emittedEvent match {
+              case Some(ev) => Outcome.Emitted(ev)
+              case None     => Outcome.SucceededEmpty
+            }
         }
     }
     val after = toSnapshot(queryView(testKit, seeded.ref))
@@ -502,20 +671,35 @@ final class WorkOrderAdvanceFeederCursorContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
+      businessRejectedAmountMinor = v.businessRejectedAmountMinor,
       businessRejectedItems = v.businessRejectedItems,
+      completedAmountMinor = v.completedAmountMinor,
       completedItems = v.completedItems,
+      dispatchedAmountMinor = v.dispatchedAmountMinor,
       dispatchedItems = v.dispatchedItems,
+      failedAmountMinor = v.failedAmountMinor,
       failedItems = v.failedItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      hasTotalRegisteredAmountMinor = v.totalRegisteredAmountMinor.isDefined,
+      hasTotalRegisteredItems = v.totalRegisteredItems.isDefined,
+      inFlightAmountMinor = v.inFlightAmountMinor,
       inFlightItems = v.inFlightItems,
+      maxInFlightBytes = v.conwipLimit.maxInFlightBytes.getOrElse(1L),
+      maxInFlightBytesEnabled = v.conwipLimit.maxInFlightBytes.isDefined,
       maxInFlightItems = v.conwipLimit.maxInFlightItems,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       pendingBreakpointItems = v.pendingBreakpointItems,
       phase = v.phase,
       recordExists = v.recordExists,
+      scannedAmountMinor = v.scannedAmountMinor,
       scannedItems = v.scannedItems,
       tombstoned = v.tombstoned,
       tombstoneTimerActive = v.tombstoneTimerActive,
+      totalRegisteredAmountMinor = v.totalRegisteredAmountMinor.getOrElse(0L),
+      totalRegisteredItems = v.totalRegisteredItems.getOrElse(0L),
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor,
       uncertainHeldItems = v.uncertainHeldItems
     )
 
@@ -530,27 +714,44 @@ final class WorkOrderAdvanceFeederCursorContractDriverSpec
         tombstoneTimerActive = s.tombstoneTimerActive,
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = s.maxInFlightItems,
+        maxInFlightBytes = if (s.maxInFlightBytesEnabled) Some(s.maxInFlightBytes) else None,
+        totalRegisteredItems = if (s.hasTotalRegisteredItems) Some(s.totalRegisteredItems) else None,
+        totalRegisteredAmountMinor = if (s.hasTotalRegisteredAmountMinor) Some(s.totalRegisteredAmountMinor) else None,
         inFlightItems = s.inFlightItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
         uncertainHeldItems = s.uncertainHeldItems,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
         pendingBreakpointItems = s.pendingBreakpointItems,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         completedItems = s.completedItems,
+        completedAmountMinor = s.completedAmountMinor,
         failedItems = s.failedItems,
+        failedAmountMinor = s.failedAmountMinor,
         scannedItems = s.scannedItems,
+        scannedAmountMinor = s.scannedAmountMinor,
         dispatchedItems = s.dispatchedItems,
+        dispatchedAmountMinor = s.dispatchedAmountMinor,
         businessRejectedItems = s.businessRejectedItems,
-        activeWipItems = s.activeWipItems
-      ),
-      finiteTotalCapAtScanned = w.finiteTotalExceeded
+        businessRejectedAmountMinor = s.businessRejectedAmountMinor,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
+      )
     )
     val before  = toSnapshot(queryView(testKit, seeded.ref))
     val itemKey = if (w.itemAlreadyProcessed) seeded.firstProcessedItemKey else "tck-fresh-item"
-    val entry   = FeederItemEntry(itemKey, w.actualItems, math.max(0L, w.actualItems) * 10L, math.max(0L, w.actualItems) * 16L, FeederCursor(itemKey, 99L))
+    val entry = FeederItemEntry(
+      itemKey = itemKey,
+      itemCount = w.actualItems,
+      amountMinor = w.actualAmountMinor,
+      byteSize = w.actualBytes,
+      nextCursor = FeederCursor(itemKey, 99L)
+    )
     val feederOutcome: FeederAdvanceOutcome = w.outcomeKind match {
       case "Dispatched" =>
         FeederAdvanceOutcome.Dispatched(
           batchId = ProcessBatchId("tck-batch-new"),
           upperBoundItems = w.upperBoundItems,
-          upperBoundBytes = None,
+          upperBoundBytes = if (w.upperBoundBytesPresent) Some(w.upperBoundBytes) else None,
           entry = entry
         )
       case "BusinessRejected" =>
@@ -601,20 +802,35 @@ final class WorkOrderUpdateConwipContractDriverSpec
 
   private def toSnapshot(v: WorkOrderView): StateSnapshot =
     StateSnapshot(
+      activeWipBytes = v.activeWipBytes,
       activeWipItems = v.activeWipItems,
+      businessRejectedAmountMinor = v.businessRejectedAmountMinor,
       businessRejectedItems = v.businessRejectedItems,
+      completedAmountMinor = v.completedAmountMinor,
       completedItems = v.completedItems,
+      dispatchedAmountMinor = v.dispatchedAmountMinor,
       dispatchedItems = v.dispatchedItems,
+      failedAmountMinor = v.failedAmountMinor,
       failedItems = v.failedItems,
       feederBlockedBy = v.feederBlockedBy.name,
+      hasTotalRegisteredAmountMinor = v.totalRegisteredAmountMinor.isDefined,
+      hasTotalRegisteredItems = v.totalRegisteredItems.isDefined,
+      inFlightAmountMinor = v.inFlightAmountMinor,
       inFlightItems = v.inFlightItems,
+      maxInFlightBytes = v.conwipLimit.maxInFlightBytes.getOrElse(1L),
+      maxInFlightBytesEnabled = v.conwipLimit.maxInFlightBytes.isDefined,
       maxInFlightItems = v.conwipLimit.maxInFlightItems,
+      pendingBreakpointAmountMinor = v.pendingBreakpointAmountMinor,
       pendingBreakpointItems = v.pendingBreakpointItems,
       phase = v.phase,
       recordExists = v.recordExists,
+      scannedAmountMinor = v.scannedAmountMinor,
       scannedItems = v.scannedItems,
       tombstoned = v.tombstoned,
       tombstoneTimerActive = v.tombstoneTimerActive,
+      totalRegisteredAmountMinor = v.totalRegisteredAmountMinor.getOrElse(0L),
+      totalRegisteredItems = v.totalRegisteredItems.getOrElse(0L),
+      uncertainHeldAmountMinor = v.uncertainHeldAmountMinor,
       uncertainHeldItems = v.uncertainHeldItems
     )
 
@@ -629,15 +845,27 @@ final class WorkOrderUpdateConwipContractDriverSpec
         tombstoneTimerActive = s.tombstoneTimerActive,
         feederBlockedBy = s.feederBlockedBy,
         maxInFlightItems = s.maxInFlightItems,
+        maxInFlightBytes = if (s.maxInFlightBytesEnabled) Some(s.maxInFlightBytes) else None,
+        totalRegisteredItems = if (s.hasTotalRegisteredItems) Some(s.totalRegisteredItems) else None,
+        totalRegisteredAmountMinor = if (s.hasTotalRegisteredAmountMinor) Some(s.totalRegisteredAmountMinor) else None,
         inFlightItems = s.inFlightItems,
+        inFlightAmountMinor = s.inFlightAmountMinor,
         uncertainHeldItems = s.uncertainHeldItems,
+        uncertainHeldAmountMinor = s.uncertainHeldAmountMinor,
         pendingBreakpointItems = s.pendingBreakpointItems,
+        pendingBreakpointAmountMinor = s.pendingBreakpointAmountMinor,
         completedItems = s.completedItems,
+        completedAmountMinor = s.completedAmountMinor,
         failedItems = s.failedItems,
+        failedAmountMinor = s.failedAmountMinor,
         scannedItems = s.scannedItems,
+        scannedAmountMinor = s.scannedAmountMinor,
         dispatchedItems = s.dispatchedItems,
+        dispatchedAmountMinor = s.dispatchedAmountMinor,
         businessRejectedItems = s.businessRejectedItems,
-        activeWipItems = s.activeWipItems
+        businessRejectedAmountMinor = s.businessRejectedAmountMinor,
+        activeWipItems = s.activeWipItems,
+        activeWipBytes = s.activeWipBytes
       )
     )
     val before = toSnapshot(queryView(testKit, seeded.ref))
@@ -649,12 +877,12 @@ final class WorkOrderUpdateConwipContractDriverSpec
       deltaPendingBreakpointItems = w.deltaPendingBreakpoint,
       deltaCompletedItems = w.deltaCompleted,
       deltaFailedItems = w.deltaFailed,
-      deltaInFlightAmountMinor = w.deltaInFlight * 10L,
-      deltaUncertainHeldAmountMinor = w.deltaUncertainHeld * 10L,
-      deltaPendingBreakpointAmountMinor = w.deltaPendingBreakpoint * 10L,
-      deltaCompletedAmountMinor = w.deltaCompleted * 10L,
-      deltaFailedAmountMinor = w.deltaFailed * 10L,
-      deltaActiveWipBytes = 0L,
+      deltaInFlightAmountMinor = w.deltaInFlightAmountMinor,
+      deltaUncertainHeldAmountMinor = w.deltaUncertainHeldAmountMinor,
+      deltaPendingBreakpointAmountMinor = w.deltaPendingBreakpointAmountMinor,
+      deltaCompletedAmountMinor = w.deltaCompletedAmountMinor,
+      deltaFailedAmountMinor = w.deltaFailedAmountMinor,
+      deltaActiveWipBytes = w.deltaActiveWipBytes,
       replyTo = probe.ref
     )
     val outcome = probe.receiveMessage() match {
