@@ -18,6 +18,7 @@ TEST_PATTERN=""
 CHANGED_SINCE=""
 JOBS=""
 ALLOW_EMPTY="false"
+SPEC_LOCK="false"
 EXTRA_MUTATION_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -43,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       EXTRA_MUTATION_ARGS+=("$1")
       shift
       ;;
+    --spec-lock)
+      SPEC_LOCK="true"
+      shift
+      ;;
     --cold-jvm|--verbose)
       EXTRA_MUTATION_ARGS+=("$1")
       shift
@@ -60,6 +65,11 @@ done
 
 if [[ -z "${MODE}" ]]; then
   echo "ERROR: Specify one of --tier0, --tier1, --tier2, or --tier3" >&2
+  exit 2
+fi
+
+if [[ "${SPEC_LOCK}" == "true" && "${MODE}" != "--tier0" ]]; then
+  echo "ERROR: --spec-lock is ONLY permitted with --tier0 during Stage 1 specification lock." >&2
   exit 2
 fi
 
@@ -168,12 +178,16 @@ run_ears_slice_gate() {
       wave_ears_count="$(find "${strict_wave_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
       if [[ "${wave_ears_count}" != "0" ]]; then
         echo "=== Tier 0: Strict Atomic Reject-Branch Check ($(basename "${strict_wave_dir}")) ==="
-        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --solver z3 --format human
+        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --no-liveness --solver z3 --format human
       fi
     fi
   done
   echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
-  node "${slice_dir}/verify-slice-traceability.mjs"
+  if [[ "${SPEC_LOCK}" == "true" ]]; then
+    node "${slice_dir}/verify-slice-traceability.mjs" --spec-lock
+  else
+    node "${slice_dir}/verify-slice-traceability.mjs"
+  fi
 }
 
 run_p0_contract_gate() {

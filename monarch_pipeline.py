@@ -1,0 +1,1940 @@
+#!/usr/bin/env python3
+"""
+Monarch 0.4.0 Deterministic Outer Pipeline Orchestrator (v3 — Single-Source Harness)
+====================================================================================
+Zero-dependency Python 3.10+ outer scheduler for UB-Mode + Six-Ring Feedback Loop:
+  - Single-source gates: delegates 100% to authoritative repo gate scripts
+    (e.g. ./scripts/monarch-persistence-gate.sh --tier0 / --tier1 / --tier2).
+    Legacy built-in purity/weak-assertion checks are permanently retired.
+  - Auto-records `slice_start_sha` at slice start and substitutes `{slice_spec}`,
+    `{slice_start_sha}`, `{slice_id}`, `{stage}`, `{tier2_extra_args}` in gates.
+  - Native `agy` CLI stdin execution (`pass_assembled_via_stdin: true`, verified
+    model IDs from `agy models`, clean stdout/stderr).
+  - Stage-level Human Gate (`human_gate: true` / `--stop-after <stage>`) +
+    `approve <slice_id>` sign-off command.
+  - Cross-stage feedback accumulation (`.pipeline/round_feedback/<slice_id>.jsonl`)
+    feeding an end-of-round Ring 5 Attribution & Tooling/Gate/Skill Hardening
+    report + mandatory human discussion gate before marking a slice `done`.
+  - Cross-repo read-only diff (`extra_diff_repos`, e.g. `../knowledge_base/monarch`)
+    while restricting auto-commit strictly to the current code sub-repo.
+  - Single-source guardrails: directly reads repo `AGENTS.md` and
+    `monarch_guardrails_catalog.md` (`C-01..C-12`, `R-01..R-13`) with zero copy.
+
+Usage:
+  python3 monarch_pipeline.py init
+  python3 monarch_pipeline.py slice --spec ../knowledge_base/monarch/monarch_v0_4_rewrite_execution_plan.md --focus "Wave 2b1"
+  python3 monarch_pipeline.py status
+  python3 monarch_pipeline.py run --dry-run
+  python3 monarch_pipeline.py run --dry-run --simulate-approvals
+  python3 monarch_pipeline.py run --slice-id W2b1-01
+  python3 monarch_pipeline.py approve W2b1-01 --note "Step 1 EARS + Contract TCK approved"
+  python3 monarch_pipeline.py unblock W2b1-01
+  python3 monarch_pipeline.py retro W2b1-01
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Optional
+
+
+# =============================================================================
+# Constants & Paths
+# =============================================================================
+
+PIPELINE_DIR = pathlib.Path(".pipeline")
+CONFIG_FILE = PIPELINE_DIR / "pipeline_config.json"
+SLICES_FILE = PIPELINE_DIR / "slices.json"
+SLICE_PACKET_FILE = PIPELINE_DIR / "slice_packet.md"
+FEEDBACK_FILE = PIPELINE_DIR / "feedback.md"
+ROUND_FEEDBACK_DIR = PIPELINE_DIR / "round_feedback"
+RETRO_DIR = PIPELINE_DIR / "retro"
+RUNTIME_DIR = PIPELINE_DIR / "runtime"
+LOGS_DIR = PIPELINE_DIR / "logs"
+AUDIT_LOG_FILE = LOGS_DIR / "audit.jsonl"
+
+STAGES_ORDER = ("specify", "code", "harden")
+VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(APPROVE|REJECT)\s*$", re.IGNORECASE)
+
+SINGLE_SOURCE_GUARDRAILS = [
+    "AGENTS.md",
+    "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md",
+]
+
+
+# =============================================================================
+# Default Configuration (v3 — Native agy + Multi-Profile + Single-Source Gates)
+# =============================================================================
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "$schema_version": "monarch-pipeline-v3",
+    "default_profile": "scala-persistence",
+    "agent": {
+        "$comment": (
+            "Verified empirically against local `/Users/zhongdj/.local/bin/agy`: "
+            "`-p` requires an inline argument and ignores piped stdin, whereas "
+            "invoking `agy` without `-p` with piped stdin (`pass_assembled_via_stdin: true`) "
+            "automatically enters non-interactive print mode, exits 0, and emits clean text on stdout."
+        ),
+        "worker_command_template": [
+            "agy",
+            "--model",
+            "{model}",
+            "--mode",
+            "auto",
+            "--disable-slash-commands",
+            "--output-format",
+            "text",
+            "--print-timeout",
+            "{timeout_sec}s",
+        ],
+        "reviewer_command_template": [
+            "agy",
+            "--model",
+            "{model}",
+            "--disable-slash-commands",
+            "--output-format",
+            "text",
+            "--print-timeout",
+            "{timeout_sec}s",
+        ],
+        "pass_assembled_via_stdin": True,
+        "timeout_sec": 900,
+        "env": {},
+    },
+    "git": {
+        "require_clean_worktree": True,
+        "auto_commit": True,
+        "commit_prefix": "pipeline",
+        "extra_diff_repos": [
+            {
+                "label": "knowledge_base/monarch (parent repo, read-only diff — never auto-committed)",
+                "path": "../knowledge_base/monarch",
+            }
+        ],
+    },
+    "slicer": {
+        "model": "gemini-4-carbon-high",
+        "prompt_file": ".pipeline/prompts/slicer.md",
+        "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+    },
+    "ring5_retrospective": {
+        "enabled": True,
+        "trigger": "always",
+        "human_gate": True,
+        "model": "gemini-4-carbon-high",
+        "prompt_file": ".pipeline/prompts/ring5_retrospective.md",
+        "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+        "evolution_targets": [
+            "../metarch-truthsrc/lib/ears/",
+            "scripts/monarch-persistence-gate.sh",
+            "scripts/verify-p0-contract.mjs",
+            "../knowledge_base/monarch/slice_specs/verify-slice-traceability.mjs",
+            "../.agents/skills/ub-mode-workflow/SKILL.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md",
+            "AGENTS.md",
+        ],
+    },
+    "profiles": {
+        "scala-persistence": {
+            "description": "monarch-persistence Wave 2b1+ / monarch-control-plane (UB-Mode + Epoch 7 Six-Gate Authority)",
+            "stages": {
+                "specify": {
+                    "worker_prompt": ".pipeline/prompts/specifier.md",
+                    "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 300,
+                    "human_gate": True,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier0",
+                    ],
+                },
+                "code": {
+                    "worker_prompt": ".pipeline/prompts/coder.md",
+                    "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 900,
+                    "human_gate": False,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\"",
+                    ],
+                },
+                "harden": {
+                    "worker_prompt": ".pipeline/prompts/harden_qa.md",
+                    "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 1800,
+                    "human_gate": False,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}",
+                    ],
+                },
+            },
+        },
+        "readside-backend": {
+            "description": "Wave 2b2 monarch-readside projection fold, invariants I-1..I-10, SQLite WAL & read-only REST/SSE API",
+            "stages": {
+                "specify": {
+                    "worker_prompt": ".pipeline/prompts/specifier.md",
+                    "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 300,
+                    "human_gate": True,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier0",
+                    ],
+                },
+                "code": {
+                    "worker_prompt": ".pipeline/prompts/coder.md",
+                    "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 900,
+                    "human_gate": False,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\"",
+                    ],
+                },
+                "harden": {
+                    "worker_prompt": ".pipeline/prompts/harden_qa.md",
+                    "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                        "gemini-4-neon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 1800,
+                    "human_gate": False,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}",
+                    ],
+                },
+            },
+        },
+        "monitor-frontend": {
+            "description": "Wave 2b2 monitoring/control UI state-machine & protocol layer (4K layout verified via browser screenshots)",
+            "stages": {
+                "specify": {
+                    "worker_prompt": ".pipeline/prompts/specifier.md",
+                    "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-4-neon-high",
+                        "gemini-4-carbon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 300,
+                    "human_gate": True,
+                    "gates": [
+                        "./scripts/monarch-persistence-gate.sh --tier0",
+                    ],
+                },
+                "code": {
+                    "worker_prompt": ".pipeline/prompts/coder.md",
+                    "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 600,
+                    "human_gate": False,
+                    "gates": [
+                        "npm --prefix monitor-ui run typecheck",
+                        "npm --prefix monitor-ui run test -- {slice_spec}",
+                    ],
+                },
+                "harden": {
+                    "worker_prompt": ".pipeline/prompts/harden_qa.md",
+                    "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+                    "guardrails_files": SINGLE_SOURCE_GUARDRAILS,
+                    "worker_models": [
+                        "gemini-helium-medium",
+                        "gemini-4-neon-high",
+                    ],
+                    "reviewer_model": "gemini-4-neon-high",
+                    "max_retries": 3,
+                    "gate_timeout_sec": 900,
+                    "human_gate": True,
+                    "gates": [
+                        "npm --prefix monitor-ui run lint",
+                        "npm --prefix monitor-ui run test:e2e -- --grep {slice_spec}",
+                    ],
+                },
+            },
+        },
+    },
+}
+
+SAMPLE_SLICES: list[dict[str, Any]] = [
+    {
+        "id": "W2b1-01",
+        "profile": "scala-persistence",
+        "title": "WorkOrderEntity (P3 activation/tombstone, passive Feeder cursor & CONWIP ledger)",
+        "status": "pending",
+        "depends_on": [],
+        "slice_spec": "WorkOrder*Spec",
+        "tier2_extra_args": "",
+        "reqs": ["REQ-3.1", "REQ-3.2", "REQ-6.1"],
+        "anti_regression": ["F-04", "F-06", "C-06", "R-11", "R-12", "R-13"],
+        "target_files": [
+            "src/main/protobuf/work_order.proto",
+            "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntity.scala",
+            "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializer.scala",
+            "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntitySpec.scala",
+            "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializerSpec.scala",
+        ],
+        "ears_focus": "WorkOrder durable/transient split, TombstoneTimerTick clock-skew auto-rearm, passive Feeder cursor & CONWIP closure",
+        "slice_start_sha": None,
+        "completed_stages": [],
+        "approved_gates": [],
+        "pending_human_gate": None,
+        "retro_report": None,
+        "round_feedback_count": 0,
+        "last_commit": None,
+        "blocked_reason": None,
+        "human_signoff_log": [],
+    },
+    {
+        "id": "W2b1-02",
+        "profile": "scala-persistence",
+        "title": "LotEntity (S2 conservation, Multi-Hold, Breakpoint dispatch gate, ApplyDisposition & Topology edges)",
+        "status": "pending",
+        "depends_on": ["W2b1-01"],
+        "slice_spec": "Lot*Spec",
+        "tier2_extra_args": "",
+        "reqs": ["REQ-3.3", "REQ-3.9", "REQ-3.10", "REQ-4.1"],
+        "anti_regression": ["F-03", "F-11", "F-13", "C-08", "C-09", "C-10", "C-11", "R-11", "R-12", "R-13"],
+        "target_files": [
+            "src/main/protobuf/lot.proto",
+            "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
+            "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala",
+            "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala",
+            "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala",
+        ],
+        "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
+        "slice_start_sha": None,
+        "completed_stages": [],
+        "approved_gates": [],
+        "pending_human_gate": None,
+        "retro_report": None,
+        "round_feedback_count": 0,
+        "last_commit": None,
+        "blocked_reason": None,
+        "human_signoff_log": [],
+    },
+    {
+        "id": "W2b1-03",
+        "profile": "scala-persistence",
+        "title": "monarch-control-plane standalone process & 15m/60m BreakpointWait escalation (never auto-release)",
+        "status": "pending",
+        "depends_on": ["W2b1-02"],
+        "slice_spec": "ControlPlane*Spec",
+        "tier2_extra_args": "",
+        "reqs": ["REQ-3.9", "REQ-3.10", "REQ-5.1"],
+        "anti_regression": ["F-13", "C-12", "R-02", "R-10", "R-12", "R-13"],
+        "target_files": [
+            "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActor.scala",
+            "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala",
+            "src/test/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActorSpec.scala",
+        ],
+        "ears_focus": "ControlPlane BreakpointWaitTimerTick 15m/60m escalation auto-rearm, private-key isolation, 3-tier authz & mandatory audit",
+        "slice_start_sha": None,
+        "completed_stages": [],
+        "approved_gates": [],
+        "pending_human_gate": None,
+        "retro_report": None,
+        "round_feedback_count": 0,
+        "last_commit": None,
+        "blocked_reason": None,
+        "human_signoff_log": [],
+    },
+]
+
+
+# =============================================================================
+# Utilities: Logging, Atomic I/O, Subprocess, Signals
+# =============================================================================
+
+class Ansi:
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    MAGENTA = "\033[35m"
+    BOLD = "\033[1m"
+    RESET = "\033[0m"
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def log(msg: str, level: str = "INFO") -> None:
+    ts = dt.datetime.now().strftime("%H:%M:%S")
+    prefix = f"[{ts}] [{level}]"
+    if use_color():
+        color = {
+            "INFO": Ansi.CYAN,
+            "OK": Ansi.GREEN,
+            "WARN": Ansi.YELLOW,
+            "ERROR": Ansi.RED,
+            "STAGE": Ansi.BOLD,
+            "GATE": Ansi.MAGENTA,
+        }.get(level, "")
+        print(f"{color}{prefix}{Ansi.RESET} {msg}", flush=True)
+    else:
+        print(f"{prefix} {msg}", flush=True)
+
+
+def atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def atomic_write_json(path: pathlib.Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def append_jsonl(path: pathlib.Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(), **record}
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def append_audit(record: dict[str, Any], dry_run: bool = False) -> None:
+    if dry_run:
+        return
+    append_jsonl(AUDIT_LOG_FILE, record)
+
+
+def round_feedback_path(slice_id: str) -> pathlib.Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", slice_id)
+    return ROUND_FEEDBACK_DIR / f"{safe_id}.jsonl"
+
+
+def record_round_feedback(
+    slice_id: str,
+    stage: str,
+    attempt: int,
+    source: str,
+    model: Optional[str],
+    detail_key: str,
+    body: str,
+    dry_run: bool = False,
+) -> None:
+    if dry_run:
+        return
+    append_jsonl(
+        round_feedback_path(slice_id),
+        {
+            "slice_id": slice_id,
+            "stage": stage,
+            "attempt": attempt,
+            "source": source,
+            "model": model,
+            "key": detail_key,
+            "excerpt": body[-24000:],
+        },
+    )
+
+
+def load_round_feedback(slice_id: str) -> list[dict[str, Any]]:
+    p = round_feedback_path(slice_id)
+    if not p.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            items.append({"raw": line})
+    return items
+
+
+def load_slice_audit(slice_id: str) -> list[dict[str, Any]]:
+    if not AUDIT_LOG_FILE.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in AUDIT_LOG_FILE.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+            if obj.get("slice_id") == slice_id:
+                rows.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_FILE.exists():
+        log(f"Config not found at {CONFIG_FILE}. Run `init` first.", "ERROR")
+        sys.exit(2)
+    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+
+
+def load_slices() -> list[dict[str, Any]]:
+    if not SLICES_FILE.exists():
+        log(f"Slices file not found at {SLICES_FILE}. Run `init` or `slice` first.", "ERROR")
+        sys.exit(2)
+    slices = json.loads(SLICES_FILE.read_text(encoding="utf-8"))
+    for s in slices:
+        s.setdefault("profile", None)
+        s.setdefault("slice_spec", "")
+        s.setdefault("tier2_extra_args", "")
+        s.setdefault("slice_start_sha", None)
+        s.setdefault("completed_stages", [])
+        s.setdefault("approved_gates", [])
+        s.setdefault("pending_human_gate", None)
+        s.setdefault("retro_report", None)
+        s.setdefault("round_feedback_count", 0)
+        s.setdefault("last_commit", None)
+        s.setdefault("blocked_reason", None)
+        s.setdefault("human_signoff_log", [])
+        s.setdefault("worker_sessions", {})
+    return slices
+
+
+def resolve_profile(config: dict[str, Any], slice_obj: dict[str, Any], cli_profile: Optional[str]) -> tuple[str, dict[str, Any]]:
+    profiles = config.get("profiles")
+    if profiles:
+        name = cli_profile or slice_obj.get("profile") or config.get("default_profile", "scala-persistence")
+        if name not in profiles:
+            log(f"Unknown profile '{name}'. Available: {sorted(profiles.keys())}", "ERROR")
+            sys.exit(2)
+        return name, profiles[name]
+    if "stages" in config:
+        return "legacy", {"stages": config["stages"]}
+    log("Invalid pipeline_config.json: missing `profiles` (or legacy `stages`).", "ERROR")
+    sys.exit(2)
+
+
+def resolve_guardrail_paths(cfg_section: dict[str, Any]) -> list[pathlib.Path]:
+    paths: list[str] = []
+    if "guardrails_files" in cfg_section and cfg_section["guardrails_files"]:
+        paths.extend(cfg_section["guardrails_files"])
+    elif "guardrails_file" in cfg_section and cfg_section["guardrails_file"]:
+        paths.append(cfg_section["guardrails_file"])
+    resolved: list[pathlib.Path] = []
+    for raw in paths:
+        p = pathlib.Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Single-source guardrail file missing: {p} (cwd={os.getcwd()})"
+            )
+        resolved.append(p)
+    return resolved
+
+
+def run_subprocess(
+    cmd: list[str],
+    timeout_sec: int,
+    stdin_text: Optional[str] = None,
+    extra_env: Optional[dict[str, str]] = None,
+) -> tuple[int, str, str, float]:
+    """Run subprocess in its own process group with clean timeout kill."""
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
+        elapsed = time.monotonic() - start
+        return proc.returncode, stdout, stderr, elapsed
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            time.sleep(2)
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        elapsed = time.monotonic() - start
+        return 124, stdout, stderr + f"\n[TIMEOUT after {timeout_sec}s]", elapsed
+    except KeyboardInterrupt:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        raise
+
+
+# =============================================================================
+# Git Helpers (Current Code Sub-Repo + Read-Only Extra Diff Repos)
+# =============================================================================
+
+def is_git_repo(cwd_path: Optional[pathlib.Path] = None) -> bool:
+    cmd = ["git"]
+    if cwd_path is not None:
+        cmd.extend(["-C", str(cwd_path)])
+    cmd.extend(["rev-parse", "--is-inside-work-tree"])
+    rc, _, _, _ = run_subprocess(cmd, timeout_sec=10)
+    return rc == 0
+
+
+def git_head_short_sha() -> Optional[str]:
+    rc, out, _, _ = run_subprocess(["git", "rev-parse", "--short", "HEAD"], timeout_sec=10)
+    if rc == 0 and out.strip():
+        return out.strip()
+    return None
+
+
+def git_is_clean() -> bool:
+    rc, out, _, _ = run_subprocess(["git", "status", "--porcelain"], timeout_sec=15)
+    if rc != 0:
+        return False
+    dirty = [
+        line for line in out.splitlines()
+        if line.strip() and not line[3:].startswith(".pipeline/")
+    ]
+    return len(dirty) == 0
+
+
+def _collect_untracked_manifest(repo_root: pathlib.Path, rel_scope: Optional[str], max_files: int = 120) -> str:
+    """List untracked files compactly (path + size/lines) instead of dumping full text into stdin."""
+    cmd = ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"]
+    if rel_scope and rel_scope != ".":
+        cmd.extend(["--", rel_scope])
+    rc, out, _, _ = run_subprocess(cmd, timeout_sec=15)
+    if rc != 0 or not out.strip():
+        return ""
+    rows: list[str] = []
+    for rel_file in sorted(out.splitlines()):
+        if (
+            rel_file.startswith(".pipeline/")
+            or "__pycache__/" in rel_file
+            or rel_file.endswith(".pyc")
+            or "/generated_bdd/" in rel_file
+            or rel_file.endswith(".feature")
+            or rel_file.endswith("monarch_pipeline.py")
+        ):
+            continue
+        full = repo_root / rel_file
+        if not full.is_file():
+            continue
+        try:
+            raw = full.read_bytes()
+            line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+            rows.append(f"- `{rel_file}` ({len(raw)} bytes, {line_count} lines)")
+        except OSError:
+            rows.append(f"- `{rel_file}`")
+        if len(rows) >= max_files:
+            rows.append(f"... [TRUNCATED after {max_files} untracked files]")
+            break
+    if not rows:
+        return ""
+    return (
+        "Untracked new files are listed by path/size below (NOT dumped inline to keep reviewer stdin lean). "
+        "Use read-only file reads to inspect the exact files relevant to this review:\n"
+        + "\n".join(rows)
+    )
+
+
+def collect_cross_repo_diff(
+    config: dict[str, Any],
+    base_ref: str = "HEAD",
+    max_chars: int = 48_000,
+) -> str:
+    """Collect lean unified diff + compact untracked manifest from sub-repo AND read-only extra_diff_repos."""
+    sections: list[str] = []
+
+    extra_entries = config.get("git", {}).get("extra_diff_repos", [])
+    per_section_budget = max(4000, max_chars // (1 + len(extra_entries)))
+
+    def trim_section(text: str, budget: int) -> str:
+        if len(text) > budget:
+            return text[:budget] + f"\n\n... [SECTION TRUNCATED: {len(text) - budget} chars omitted; inspect files directly]"
+        return text
+
+    # 1. Current code sub-repo
+    cwd = pathlib.Path.cwd().resolve()
+    rc_stat, stat_out, _, _ = run_subprocess(["git", "status", "--short"], timeout_sec=15)
+    rc_diff, diff_out, _, _ = run_subprocess(["git", "diff", base_ref], timeout_sec=30)
+    untracked_sub = _collect_untracked_manifest(cwd, None)
+    sub_body_parts = []
+    if rc_stat == 0 and stat_out.strip():
+        sub_body_parts.append(f"### git status --short\n```\n{stat_out.strip()}\n```")
+    if rc_diff == 0 and diff_out.strip():
+        sub_body_parts.append(f"### git diff {base_ref}\n```diff\n{diff_out.strip()}\n```")
+    if untracked_sub:
+        sub_body_parts.append(f"### Untracked New Files Manifest\n{untracked_sub}")
+    if not sub_body_parts:
+        sub_body_parts.append(f"(no diff against {base_ref} in current sub-repo)")
+    sections.append(trim_section(f"## Primary Code Sub-Repo (`{cwd.name}`)\n\n" + "\n\n".join(sub_body_parts), per_section_budget))
+
+    # 2. Extra read-only diff repos (directories or single files in parent repo)
+    for entry in extra_entries:
+        if isinstance(entry, str):
+            label = entry
+            raw_path = entry
+        else:
+            raw_path = entry["path"]
+            label = entry.get("label", raw_path)
+
+        target = pathlib.Path(raw_path).resolve()
+        if not target.exists():
+            sections.append(f"## Extra Diff Repo: {label} (`{raw_path}`)\n\n(path not found)")
+            continue
+
+        git_dir_arg = target if target.is_dir() else target.parent
+        rc_top, top_out, _, _ = run_subprocess(
+            ["git", "-C", str(git_dir_arg), "rev-parse", "--show-toplevel"],
+            timeout_sec=10,
+        )
+        if rc_top != 0 or not top_out.strip():
+            sections.append(f"## Extra Diff Repo: {label} (`{raw_path}`)\n\n(not inside a git repo)")
+            continue
+
+        top_root = pathlib.Path(top_out.strip()).resolve()
+        try:
+            rel_scope = str(target.relative_to(top_root))
+        except ValueError:
+            rel_scope = "."
+
+        status_cmd = ["git", "-C", str(top_root), "status", "--short", "--", rel_scope]
+        diff_cmd = ["git", "-C", str(top_root), "diff", "HEAD", "--", rel_scope]
+        rc_es, es_out, _, _ = run_subprocess(status_cmd, timeout_sec=15)
+        rc_ed, ed_out, _, _ = run_subprocess(diff_cmd, timeout_sec=30)
+        untracked_extra = _collect_untracked_manifest(top_root, rel_scope)
+
+        extra_parts = []
+        if rc_es == 0 and es_out.strip():
+            extra_parts.append(f"### git status --short -- {rel_scope}\n```\n{es_out.strip()}\n```")
+        if rc_ed == 0 and ed_out.strip():
+            extra_parts.append(f"### git diff HEAD -- {rel_scope}\n```diff\n{ed_out.strip()}\n```")
+        if untracked_extra:
+            extra_parts.append(f"### Untracked New Files Manifest under {rel_scope}\n{untracked_extra}")
+        if not extra_parts:
+            extra_parts.append("(no uncommitted changes)")
+        sections.append(trim_section(f"## Extra Read-Only Repo: {label} (`{raw_path}`)\n\n" + "\n\n".join(extra_parts), per_section_budget))
+
+    return "\n\n".join(sections)
+
+
+def git_commit_checkpoint(message: str, dry_run: bool) -> Optional[str]:
+    """Commit checkpoint STRICTLY in the current code sub-repo. Never touches extra_diff_repos."""
+    if dry_run:
+        log(f"[DRY-RUN] sub-repo-only git add & commit -m {message!r} (extra_diff_repos NEVER committed)", "INFO")
+        return "dry-run-sha"
+    run_subprocess(
+        [
+            "git",
+            "add",
+            "-A",
+            "--",
+            ".",
+            ":(exclude).pipeline/runtime",
+            ":(exclude).pipeline/logs",
+            ":(exclude).pipeline/round_feedback",
+            ":(exclude).pipeline/feedback.md",
+            ":(exclude).pipeline/slice_packet.md",
+        ],
+        timeout_sec=30,
+    )
+    rc, out, _, _ = run_subprocess(["git", "status", "--porcelain"], timeout_sec=15)
+    staged_or_changed = [
+        l for l in out.splitlines()
+        if l.strip() and not l[3:].startswith(".pipeline/")
+    ]
+    if not staged_or_changed:
+        log(
+            "No code sub-repo changes to commit (cross-repo edits under extra_diff_repos remain uncommitted by design); keeping current HEAD.",
+            "INFO",
+        )
+    else:
+        rc, out, err, _ = run_subprocess(["git", "commit", "-m", message], timeout_sec=30)
+        if rc != 0:
+            log(f"Git commit failed: {err or out}", "ERROR")
+            return None
+    return git_head_short_sha()
+
+
+# =============================================================================
+# Single-Source Deterministic Gate Runner (Zero Built-In Duplicates)
+# =============================================================================
+
+def expand_gate_template(gate_spec: str, slice_obj: dict[str, Any], stage_name: str) -> tuple[bool, str, list[str]]:
+    if gate_spec.startswith("builtin:"):
+        return (
+            False,
+            f"DEPRECATED_BUILTIN_GATE: '{gate_spec}' is disabled to preserve single-source truth. "
+            "Delegate to ./scripts/monarch-persistence-gate.sh (--tier0 / --tier1 / --tier2).",
+            [],
+        )
+
+    slice_spec = (slice_obj.get("slice_spec") or "").strip()
+    slice_start_sha = (slice_obj.get("slice_start_sha") or "").strip()
+    tier2_extra_args = (slice_obj.get("tier2_extra_args") or "").strip()
+
+    if "{slice_spec}" in gate_spec and not slice_spec:
+        return (
+            False,
+            f"MISSING_SLICE_PLACEHOLDER: slice '{slice_obj['id']}' must define non-empty `slice_spec` for gate: {gate_spec}",
+            [],
+        )
+    if "{slice_start_sha}" in gate_spec and not slice_start_sha:
+        return (
+            False,
+            f"MISSING_SLICE_PLACEHOLDER: slice '{slice_obj['id']}' has no recorded `slice_start_sha` for gate: {gate_spec}",
+            [],
+        )
+
+    rendered = gate_spec.format(
+        slice_id=slice_obj["id"],
+        stage=stage_name,
+        slice_spec=slice_spec,
+        slice_start_sha=slice_start_sha,
+        tier2_extra_args=tier2_extra_args,
+    ).strip()
+
+    cmd = shlex.split(rendered)
+    return True, rendered, cmd
+
+
+def run_gate(
+    gate_spec: str,
+    slice_obj: dict[str, Any],
+    stage_name: str,
+    timeout_sec: int,
+    dry_run: bool,
+) -> tuple[bool, str, float, str]:
+    start = time.monotonic()
+    ok_expand, rendered, cmd = expand_gate_template(gate_spec, slice_obj, stage_name)
+    if not ok_expand:
+        return False, rendered, time.monotonic() - start, gate_spec
+
+    if dry_run:
+        log(f"[DRY-RUN] Gate: {' '.join(shlex.quote(c) for c in cmd)}", "INFO")
+        return True, f"[DRY-RUN] skipped {rendered}", 0.0, rendered
+
+    rc, stdout, stderr, elapsed = run_subprocess(cmd, timeout_sec=timeout_sec)
+    combined = (stdout + ("\n--- STDERR ---\n" + stderr if stderr.strip() else "")).strip()
+    return rc == 0, combined, elapsed, rendered
+
+
+# =============================================================================
+# Agent Invocation & Verdict Parsing
+# =============================================================================
+
+def assemble_prompt(
+    role_prompt_path: pathlib.Path,
+    context_files: list[tuple[str, pathlib.Path]],
+    extra_sections: Optional[list[tuple[str, str]]] = None,
+    dry_run: bool = False,
+) -> tuple[pathlib.Path, str]:
+    parts: list[str] = []
+    if role_prompt_path.exists():
+        parts.append(role_prompt_path.read_text(encoding="utf-8").strip())
+    else:
+        raise FileNotFoundError(f"Role prompt not found: {role_prompt_path}")
+
+    for label, fpath in context_files:
+        if fpath.exists():
+            text = fpath.read_text(encoding="utf-8").strip()
+            if text:
+                parts.append(f"\n---\n## Context: {label} (`{fpath}`)\n\n{text}")
+        else:
+            raise FileNotFoundError(f"Context file not found: {fpath}")
+
+    if extra_sections:
+        for label, body in extra_sections:
+            if body.strip():
+                parts.append(f"\n---\n## {label}\n\n{body.strip()}")
+
+    full_text = "\n\n".join(parts) + "\n"
+    assembled_path = RUNTIME_DIR / "assembled_prompt.md"
+    if not dry_run:
+        atomic_write_text(assembled_path, full_text)
+    return assembled_path, full_text
+
+
+def parse_agy_json_output(raw_stdout: str) -> tuple[str, dict[str, Any]]:
+    """Parse `agy --output-format json` payload, gracefully falling back to plain text."""
+    stripped = raw_stdout.strip()
+    if not stripped:
+        return "", {}
+    try:
+        obj = json.loads(stripped)
+        if isinstance(obj, dict) and "response" in obj:
+            meta: dict[str, Any] = {}
+            if obj.get("conversation_id"):
+                meta["conversation_id"] = obj["conversation_id"]
+            if obj.get("num_turns") is not None:
+                meta["num_turns"] = obj["num_turns"]
+            if isinstance(obj.get("usage"), dict):
+                meta["usage"] = obj["usage"]
+            if obj.get("status"):
+                meta["status"] = obj["status"]
+            if obj.get("error"):
+                meta["error"] = obj["error"]
+            if isinstance(obj.get("denied_actions"), list) and obj["denied_actions"]:
+                meta["denied_actions"] = obj["denied_actions"]
+            return str(obj.get("response") or ""), meta
+    except json.JSONDecodeError:
+        pass
+    return raw_stdout, {}
+
+
+def run_agent(
+    config: dict[str, Any],
+    model: str,
+    role_prompt_path: pathlib.Path,
+    context_files: list[tuple[str, pathlib.Path]],
+    extra_sections: Optional[list[tuple[str, str]]] = None,
+    log_tag: str = "agent",
+    is_reviewer: bool = False,
+    resume_conversation_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> tuple[int, str, float, dict[str, Any]]:
+    # Reviewers MUST NEVER resume a prior conversation (guarantees zero author blind spots).
+    effective_resume_id = None if is_reviewer else resume_conversation_id
+
+    if effective_resume_id:
+        parts = [
+            "# Incremental Fix Turn (Resumed Persistent Stage Worker Session)\n"
+            "You already hold the full role rules, Slice Packet, and single-source guardrails in this conversation.\n"
+            "Address ONLY the new gate/review feedback below cleanly, preserve all previous fixes, and verify the stage gate."
+        ]
+        if extra_sections:
+            for label, body in extra_sections:
+                if body.strip():
+                    parts.append(f"\n---\n## {label}\n\n{body.strip()}")
+        full_text = "\n\n".join(parts) + "\n"
+        assembled_path = RUNTIME_DIR / "assembled_prompt.md"
+        if not dry_run:
+            atomic_write_text(assembled_path, full_text)
+    else:
+        assembled_path, full_text = assemble_prompt(
+            role_prompt_path,
+            context_files,
+            extra_sections,
+            dry_run=dry_run,
+        )
+
+    agent_cfg = config["agent"]
+    timeout_sec = int(agent_cfg.get("timeout_sec", 1200))
+    if is_reviewer and "reviewer_command_template" in agent_cfg:
+        template = agent_cfg["reviewer_command_template"]
+    elif not is_reviewer and "worker_command_template" in agent_cfg:
+        template = agent_cfg["worker_command_template"]
+    else:
+        template = agent_cfg["command_template"]
+
+    cmd = [
+        arg.format(
+            model=model,
+            assembled_prompt_file=str(assembled_path),
+            role_prompt_file=str(role_prompt_path),
+            timeout_sec=timeout_sec,
+        )
+        for arg in template
+    ]
+    if effective_resume_id and cmd:
+        cmd = [cmd[0], "--resume", effective_resume_id] + cmd[1:]
+
+    use_stdin = bool(agent_cfg.get("pass_assembled_via_stdin", True))
+    stdin_text = full_text if use_stdin else None
+
+    if dry_run:
+        mode_hint = "stdin=assembled_prompt" if use_stdin else f"file={assembled_path}"
+        role_kind = "Reviewer/Fresh" if is_reviewer else (f"Worker/Resume:{effective_resume_id[:8]}" if effective_resume_id else "Worker/New")
+        log(
+            f"[DRY-RUN] Agent [{role_kind}] ({model}, {mode_hint}, {len(full_text)} chars): "
+            f"{' '.join(shlex.quote(c) for c in cmd)}",
+            "INFO",
+        )
+        if is_reviewer:
+            return 0, "[DRY-RUN]\nVERDICT: APPROVE\n", 0.0, {"conversation_id": "dry-run-reviewer-conv"}
+        return 0, "[DRY-RUN] worker completed\n", 0.0, {"conversation_id": effective_resume_id or "dry-run-worker-conv"}
+
+    rc, stdout, stderr, elapsed = run_subprocess(
+        cmd,
+        timeout_sec=timeout_sec,
+        stdin_text=stdin_text,
+        extra_env=agent_cfg.get("env") or None,
+    )
+    expect_json = agent_cfg.get("output_format") == "json" or "--output-format" in cmd and "json" in cmd
+    parsed_text, meta = parse_agy_json_output(stdout) if expect_json else (stdout, {})
+    final_text = parsed_text if parsed_text.strip() else (stdout if stdout.strip() else stderr)
+
+    # Fail closed on headless permission denials or explicit JSON ERROR payloads even if agy exited 0
+    denied_actions = meta.get("denied_actions") or []
+    if rc == 0 and (denied_actions or meta.get("status") == "ERROR"):
+        rc = 2
+        reason = (
+            f"denied_actions={json.dumps(denied_actions, ensure_ascii=False)}"
+            if denied_actions
+            else f"status=ERROR error={meta.get('error', '')}"
+        )
+        log(f"[FAIL-CLOSED] Agent '{log_tag}' exited rc=0 but aborted ({reason}); overriding rc -> 2.", "ERR")
+        final_text = f"[AGENT_ABORTED_FAIL_CLOSED: {reason}]\n{final_text}\n{stderr}".strip()
+
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", model)
+    log_file = LOGS_DIR / f"{ts}_{log_tag}_{safe_model}.log"
+    usage_line = json.dumps(meta.get("usage")) if meta.get("usage") else "N/A"
+    atomic_write_text(
+        log_file,
+        f"CMD: {cmd}\nSTDIN: {use_stdin} ({len(full_text)} chars)\n"
+        f"CONVERSATION_ID: {meta.get('conversation_id', 'N/A')} (resumed={effective_resume_id or 'none'}, turns={meta.get('num_turns', 'N/A')})\n"
+        f"USAGE: {usage_line}\nRC: {rc}\nELAPSED: {elapsed:.2f}s\n\n"
+        f"=== RESPONSE ===\n{final_text}\n\n=== STDERR ===\n{stderr}\n",
+    )
+    return rc, final_text, elapsed, meta
+
+
+def parse_verdict(output: str) -> tuple[bool, str]:
+    """Fail-closed verdict parser: checks last 5 non-empty lines for VERDICT: APPROVE|REJECT."""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    for ln in reversed(lines[-5:]):
+        m = VERDICT_RE.match(ln)
+        if m:
+            verdict = m.group(1).upper()
+            return (verdict == "APPROVE", verdict)
+    return (False, "MISSING_VERDICT_FAIL_CLOSED")
+
+
+# =============================================================================
+# Core Pipeline Execution (3 Stages + Human Gate + Ring 5 Retrospective)
+# =============================================================================
+
+def render_slice_packet(s: dict[str, Any], profile_name: str, dry_run: bool = False) -> str:
+    content = (
+        f"# Slice Packet: {s['id']} — {s['title']}\n\n"
+        f"- **Profile**: `{profile_name}`\n"
+        f"- **Slice Base Commit (`slice_start_sha`)**: `{s.get('slice_start_sha') or 'pending'}`\n"
+        f"- **Target Test Spec Pattern (`slice_spec`)**: `{s.get('slice_spec') or 'N/A'}`\n"
+        f"- **Associated REQs**: {', '.join(s.get('reqs', [])) or 'N/A'}\n"
+        f"- **Anti-Regression Rules (MUST NOT VIOLATE)**: {', '.join(s.get('anti_regression', [])) or 'N/A'}\n"
+        f"- **Target Files**:\n"
+        + "".join(f"  - `{f}`\n" for f in s.get("target_files", []))
+        + f"- **EARS / Z3 / Contract TCK Focus**: {s.get('ears_focus', 'N/A')}\n"
+    )
+    if not dry_run:
+        atomic_write_text(SLICE_PACKET_FILE, content)
+    return content
+
+
+def select_model(models: list[str], attempt: int) -> str:
+    idx = min(max(attempt - 1, 0), len(models) - 1)
+    return models[idx]
+
+
+def run_stage(
+    slice_obj: dict[str, Any],
+    profile_name: str,
+    profile_cfg: dict[str, Any],
+    stage_name: str,
+    config: dict[str, Any],
+    slice_packet_text: str,
+    dry_run: bool,
+    no_git_commit: bool,
+    start_at_gate: bool = False,
+    review_base: str = "HEAD",
+    seed_feedback_text: Optional[str] = None,
+    persist_cb: Optional[Any] = None,
+) -> tuple[bool, Optional[str], Optional[str]]:
+    stage_cfg = profile_cfg["stages"][stage_name]
+    max_retries = int(stage_cfg.get("max_retries", 3))
+    gate_timeout = int(stage_cfg.get("gate_timeout_sec", 600))
+    worker_models: list[str] = stage_cfg["worker_models"]
+    reviewer_model: str = stage_cfg["reviewer_model"]
+
+    worker_prompt = pathlib.Path(stage_cfg["worker_prompt"])
+    reviewer_prompt = pathlib.Path(stage_cfg["reviewer_prompt"])
+    guardrail_paths = resolve_guardrail_paths(stage_cfg)
+    gates: list[str] = stage_cfg.get("gates", [])
+
+    guardrail_contexts = [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths]
+    resume_enabled = bool(config.get("agent", {}).get("resume_worker_sessions", True))
+    worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
+
+    if not dry_run:
+        atomic_write_text(FEEDBACK_FILE, seed_feedback_text or "")
+
+    for attempt in range(1, max_retries + 1):
+        if start_at_gate and attempt == 1:
+            model = "handoff-existing"
+            log(
+                f"[{slice_obj['id']}:{stage_name}] Attempt {attempt}/{max_retries} — "
+                f"Handoff (--start-at-gate): skipping Worker, running gates + Adversarial Reviewer directly "
+                f"(review_base={review_base})",
+                "STAGE",
+            )
+        else:
+            model = select_model(worker_models, attempt)
+            active_conv_id = worker_sessions.get(stage_name) if resume_enabled else None
+            resume_label = f", resume={active_conv_id[:8]}" if active_conv_id else ", new-session"
+            log(f"[{slice_obj['id']}:{stage_name}] Attempt {attempt}/{max_retries} — Worker ({model}{resume_label})", "STAGE")
+
+            worker_extra: list[tuple[str, str]] = []
+            if not active_conv_id:
+                worker_extra.append(("Slice Packet", slice_packet_text))
+            if not dry_run and FEEDBACK_FILE.exists():
+                fb_text = FEEDBACK_FILE.read_text(encoding="utf-8").strip()
+                if fb_text:
+                    worker_extra.append(("Previous Gate/Review Feedback", fb_text))
+            elif dry_run and seed_feedback_text:
+                worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
+
+            rc, worker_out, w_elapsed, w_meta = run_agent(
+                config=config,
+                model=model,
+                role_prompt_path=worker_prompt,
+                context_files=guardrail_contexts,
+                extra_sections=worker_extra,
+                log_tag=f"{slice_obj['id']}_{stage_name}_worker_a{attempt}",
+                is_reviewer=False,
+                resume_conversation_id=active_conv_id,
+                dry_run=dry_run,
+            )
+            if resume_enabled and w_meta.get("conversation_id"):
+                worker_sessions[stage_name] = w_meta["conversation_id"]
+                if persist_cb and not dry_run:
+                    persist_cb()
+
+            audit_rec: dict[str, Any] = {
+                "slice_id": slice_obj["id"],
+                "profile": profile_name,
+                "stage": stage_name,
+                "phase": "worker",
+                "attempt": attempt,
+                "model": model,
+                "resumed": bool(active_conv_id),
+                "conversation_id": w_meta.get("conversation_id"),
+                "rc": rc,
+                "elapsed_sec": round(w_elapsed, 2),
+            }
+            if w_meta.get("usage"):
+                audit_rec["usage"] = w_meta["usage"]
+            append_audit(audit_rec, dry_run=dry_run)
+
+            if rc == 124:
+                log(
+                    f"[{slice_obj['id']}:{stage_name}] Worker hit timeout (rc=124) after {w_elapsed:.1f}s — "
+                    "checking deterministic gates on disk before retrying (preserves completed edits)...",
+                    "WARN",
+                )
+            elif rc != 0:
+                msg = f"Worker process exited with code {rc} (model={model}):\n{worker_out[-4000:]}"
+                if not dry_run:
+                    existing_fb = FEEDBACK_FILE.read_text(encoding="utf-8").strip() if FEEDBACK_FILE.exists() else ""
+                    combined_fb = f"{msg}\n\n---\n{existing_fb}" if existing_fb else msg
+                    atomic_write_text(FEEDBACK_FILE, combined_fb)
+                record_round_feedback(
+                    slice_obj["id"], stage_name, attempt, "worker_error", model, f"rc={rc}", msg, dry_run=dry_run
+                )
+                log(f"[{slice_obj['id']}:{stage_name}] Worker failed (rc={rc}), retrying...", "WARN")
+                continue
+
+        # 1. Deterministic Hard Gates (Single-Source Delegation)
+        gate_failed = False
+        gate_summaries: list[str] = []
+        for g in gates:
+            ok, g_out, g_elapsed, rendered_gate = run_gate(
+                g, slice_obj, stage_name, gate_timeout, dry_run
+            )
+            append_audit(
+                {
+                    "slice_id": slice_obj["id"],
+                    "profile": profile_name,
+                    "stage": stage_name,
+                    "phase": "gate",
+                    "attempt": attempt,
+                    "gate": rendered_gate,
+                    "ok": ok,
+                    "elapsed_sec": round(g_elapsed, 2),
+                },
+                dry_run=dry_run,
+            )
+            if not ok:
+                log(f"[{slice_obj['id']}:{stage_name}] Gate FAILED: {rendered_gate} ({g_elapsed:.1f}s)", "WARN")
+                fb_body = f"# GATE FAILED: `{rendered_gate}`\n\n```\n{g_out[-24000:]}\n```\n"
+                if not dry_run:
+                    atomic_write_text(FEEDBACK_FILE, fb_body)
+                record_round_feedback(
+                    slice_obj["id"], stage_name, attempt, "gate_fail", model, rendered_gate, g_out, dry_run=dry_run
+                )
+                gate_failed = True
+                break
+            log(f"[{slice_obj['id']}:{stage_name}] Gate PASSED: {rendered_gate} ({g_elapsed:.1f}s)", "OK")
+            gate_summaries.append(f"- `{rendered_gate}`: PASS ({g_elapsed:.1f}s)")
+
+        if gate_failed:
+            continue
+
+        # 2. Adversarial Reviewer (ALWAYS Fresh Read-Only Context + Lean Cross-Repo Diff)
+        extra_repos = [
+            e["path"] if isinstance(e, dict) else e
+            for e in config.get("git", {}).get("extra_diff_repos", [])
+        ]
+        log(
+            f"[{slice_obj['id']}:{stage_name}] All gates green. Launching Fresh Adversarial Reviewer "
+            f"({reviewer_model}, review_base={review_base}, extra_diff_repos={extra_repos})...",
+            "INFO",
+        )
+        diff_text = (
+            f"(dry-run lean cross-repo diff: sub-repo vs {review_base} + {extra_repos})"
+            if dry_run
+            else collect_cross_repo_diff(config, base_ref=review_base)
+        )
+        r_rc, review_out, r_elapsed, r_meta = run_agent(
+            config=config,
+            model=reviewer_model,
+            role_prompt_path=reviewer_prompt,
+            context_files=guardrail_contexts,
+            extra_sections=[
+                ("Slice Packet", slice_packet_text),
+                ("Deterministic Gates Passed", "\n".join(gate_summaries)),
+                ("Lean Cross-Repo Diff & Untracked Manifest", diff_text),
+            ],
+            log_tag=f"{slice_obj['id']}_{stage_name}_reviewer_a{attempt}",
+            is_reviewer=True,
+            resume_conversation_id=None,
+            dry_run=dry_run,
+        )
+        approved, verdict_label = parse_verdict(review_out) if r_rc == 0 else (False, f"REVIEWER_RC_{r_rc}")
+        r_audit: dict[str, Any] = {
+            "slice_id": slice_obj["id"],
+            "profile": profile_name,
+            "stage": stage_name,
+            "phase": "reviewer",
+            "attempt": attempt,
+            "model": reviewer_model,
+            "conversation_id": r_meta.get("conversation_id"),
+            "rc": r_rc,
+            "verdict": verdict_label,
+            "elapsed_sec": round(r_elapsed, 2),
+        }
+        if r_meta.get("usage"):
+            r_audit["usage"] = r_meta["usage"]
+        append_audit(r_audit, dry_run=dry_run)
+
+        if approved:
+            log(f"[{slice_obj['id']}:{stage_name}] Reviewer APPROVED ({r_elapsed:.1f}s).", "OK")
+            sha: Optional[str] = None
+            if config["git"].get("auto_commit", True) and not no_git_commit and (dry_run or is_git_repo()):
+                prefix = config["git"].get("commit_prefix", "pipeline")
+                msg = f"{prefix}({slice_obj['id']}/{stage_name}): verified"
+                sha = git_commit_checkpoint(msg, dry_run=dry_run)
+                if sha is None:
+                    return False, None, f"git commit failed at {stage_name}"
+            if not dry_run:
+                atomic_write_text(FEEDBACK_FILE, "")
+            return True, sha, None
+
+        log(f"[{slice_obj['id']}:{stage_name}] Reviewer REJECTED ({verdict_label}). Recording & feeding back...", "WARN")
+        fb_body = f"# ADVERSARIAL REVIEWER REJECTED ({verdict_label})\n\n{review_out[-40000:]}\n"
+        if not dry_run:
+            atomic_write_text(FEEDBACK_FILE, fb_body)
+        record_round_feedback(
+            slice_obj["id"], stage_name, attempt, "reviewer_reject", reviewer_model, verdict_label, review_out, dry_run=dry_run
+        )
+
+    reason = f"Circuit breaker tripped at stage '{stage_name}' after {max_retries} attempts. See {FEEDBACK_FILE}"
+    log(f"[{slice_obj['id']}:{stage_name}] {reason}", "ERROR")
+    return False, None, reason
+
+
+def run_ring5_retrospective(
+    slice_obj: dict[str, Any],
+    profile_name: str,
+    config: dict[str, Any],
+    slice_packet_text: str,
+    dry_run: bool,
+) -> tuple[bool, Optional[pathlib.Path], int, Optional[str]]:
+    """End-of-round Ring 5 cross-stage attribution & harness hardening proposal."""
+    retro_cfg = config.get("ring5_retrospective", {})
+    if not retro_cfg.get("enabled", True):
+        return True, None, 0, None
+
+    feedback_items = load_round_feedback(slice_obj["id"])
+    trigger = retro_cfg.get("trigger", "always")
+    if trigger == "on_feedback" and not feedback_items:
+        log(f"[{slice_obj['id']}:ring5_retro] 0 accumulated feedback items and trigger=on_feedback; skipping.", "INFO")
+        return True, None, 0, None
+
+    model = retro_cfg.get("model", "gemini-4-carbon-high")
+    prompt_file = pathlib.Path(retro_cfg["prompt_file"])
+    guardrail_paths = resolve_guardrail_paths(retro_cfg)
+    guardrail_contexts = [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths]
+
+    audit_items = load_slice_audit(slice_obj["id"])
+    evolution_targets = "\n".join(f"- `{t}`" for t in retro_cfg.get("evolution_targets", []))
+    base_sha = slice_obj.get("slice_start_sha") or "HEAD"
+    diff_text = (
+        f"(dry-run full-slice diff from {base_sha}..HEAD + extra_diff_repos)"
+        if dry_run
+        else collect_cross_repo_diff(config, base_ref=base_sha)
+    )
+
+    feedback_markdown = (
+        json.dumps(feedback_items, indent=2, ensure_ascii=False)
+        if feedback_items
+        else "(0 gate/reviewer failures recorded during this 3-stage round; focus on latent risks, assertion strength, and workflow/tooling efficiency.)"
+    )
+    audit_markdown = (
+        json.dumps(audit_items, indent=2, ensure_ascii=False)
+        if audit_items
+        else "(no audit records yet / dry-run)"
+    )
+
+    log(
+        f"[{slice_obj['id']}:ring5_retro] Running End-of-Round Ring 5 Attribution & Tooling Evolution "
+        f"({model}, accumulated_feedback={len(feedback_items)})...",
+        "STAGE",
+    )
+    rc, retro_out, elapsed, retro_meta = run_agent(
+        config=config,
+        model=model,
+        role_prompt_path=prompt_file,
+        context_files=guardrail_contexts,
+        extra_sections=[
+            ("Slice Packet", slice_packet_text),
+            ("Accumulated 3-Stage Round Feedback Ledger", f"```json\n{feedback_markdown}\n```"),
+            ("Slice Audit Telemetry", f"```json\n{audit_markdown}\n```"),
+            ("Authorized Harness / Tooling / Skill Hardening Targets", evolution_targets),
+            (f"Full Slice Cross-Repo Diff (from `{base_sha}`)", diff_text),
+        ],
+        log_tag=f"{slice_obj['id']}_ring5_retro",
+        is_reviewer=True,
+        dry_run=dry_run,
+    )
+    retro_audit: dict[str, Any] = {
+        "slice_id": slice_obj["id"],
+        "profile": profile_name,
+        "stage": "ring5_retro",
+        "phase": "retrospective",
+        "attempt": 1,
+        "model": model,
+        "conversation_id": retro_meta.get("conversation_id"),
+        "rc": rc,
+        "feedback_count": len(feedback_items),
+        "elapsed_sec": round(elapsed, 2),
+    }
+    if retro_meta.get("usage"):
+        retro_audit["usage"] = retro_meta["usage"]
+    append_audit(retro_audit, dry_run=dry_run)
+    if rc != 0:
+        return False, None, len(feedback_items), f"Ring 5 retrospective failed (rc={rc}): {retro_out[-1000:]}"
+
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", slice_obj["id"])
+    report_path = RETRO_DIR / f"{safe_id}_ring5_attribution.md"
+    if dry_run:
+        log(f"[DRY-RUN] Would write Ring 5 Attribution & Hardening Proposal to {report_path}", "OK")
+    else:
+        header = (
+            f"# Ring 5 Round Attribution & Harness Hardening Proposal — {slice_obj['id']}\n\n"
+            f"- **Generated At**: {dt.datetime.now(dt.timezone.utc).isoformat()}\n"
+            f"- **Profile**: `{profile_name}`\n"
+            f"- **Slice Base SHA**: `{base_sha}`\n"
+            f"- **Accumulated Cross-Stage Feedback Count**: {len(feedback_items)}\n"
+            f"- **Status**: Awaiting Human Discussion & Tooling/Gate/Skill Sign-Off\n\n---\n\n"
+        )
+        atomic_write_text(report_path, header + retro_out.strip() + "\n")
+        log(f"[{slice_obj['id']}:ring5_retro] Proposal saved to {report_path} ({elapsed:.1f}s).", "OK")
+
+    return True, report_path, len(feedback_items), None
+
+
+# =============================================================================
+# CLI Commands
+# =============================================================================
+
+def cmd_init(_args: argparse.Namespace) -> None:
+    (PIPELINE_DIR / "prompts").mkdir(parents=True, exist_ok=True)
+    ROUND_FEEDBACK_DIR.mkdir(parents=True, exist_ok=True)
+    RETRO_DIR.mkdir(parents=True, exist_ok=True)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    if not CONFIG_FILE.exists():
+        atomic_write_json(CONFIG_FILE, DEFAULT_CONFIG)
+        log(f"Created {CONFIG_FILE}", "OK")
+    else:
+        log(f"Kept existing {CONFIG_FILE}", "INFO")
+
+    if not SLICES_FILE.exists():
+        atomic_write_json(SLICES_FILE, SAMPLE_SLICES)
+        log(f"Created sample {SLICES_FILE}", "OK")
+    else:
+        log(f"Kept existing {SLICES_FILE}", "INFO")
+
+    log(
+        "Initialization complete. Guardrails are referenced directly from AGENTS.md and "
+        "monarch_guardrails_catalog.md (zero duplicate copy).",
+        "OK",
+    )
+
+
+def cmd_slice(args: argparse.Namespace) -> None:
+    config = load_config()
+    spec_path = pathlib.Path(args.spec)
+    if not spec_path.exists():
+        log(f"Spec file not found: {spec_path}", "ERROR")
+        sys.exit(2)
+
+    slicer_cfg = config["slicer"]
+    model = slicer_cfg["model"]
+    prompt_file = pathlib.Path(slicer_cfg["prompt_file"])
+    guardrail_paths = resolve_guardrail_paths(slicer_cfg)
+
+    log(f"Launching Slicer ({model}) on {spec_path} (focus: {args.focus})...", "STAGE")
+    rc, out, elapsed, _ = run_agent(
+        config=config,
+        model=model,
+        role_prompt_path=prompt_file,
+        context_files=[("Baseline / Execution Plan", spec_path)]
+        + [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths],
+        extra_sections=[("Target Wave / Focus", args.focus)],
+        log_tag="slicer",
+        is_reviewer=True,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        return
+    if rc != 0:
+        log(f"Slicer failed (rc={rc}):\n{out[-2000:]}", "ERROR")
+        sys.exit(1)
+
+    m = re.search(r"```json\s*(\[.*?\])\s*```", out, re.DOTALL)
+    raw_json = m.group(1) if m else out.strip()
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, list):
+            raise ValueError("Expected a JSON array of slices")
+        for s in parsed:
+            s.setdefault("profile", config.get("default_profile", "scala-persistence"))
+            s.setdefault("status", "pending")
+            s.setdefault("depends_on", [])
+            s.setdefault("slice_spec", "")
+            s.setdefault("tier2_extra_args", "")
+            s.setdefault("slice_start_sha", None)
+            s.setdefault("completed_stages", [])
+            s.setdefault("approved_gates", [])
+            s.setdefault("pending_human_gate", None)
+            s.setdefault("retro_report", None)
+            s.setdefault("round_feedback_count", 0)
+            s.setdefault("last_commit", None)
+            s.setdefault("blocked_reason", None)
+            s.setdefault("human_signoff_log", [])
+    except Exception as e:
+        raw_out_path = RUNTIME_DIR / "slicer_raw_output.txt"
+        atomic_write_text(raw_out_path, out)
+        log(f"Failed to parse Slicer JSON ({e}). Raw output saved to {raw_out_path}", "ERROR")
+        sys.exit(1)
+
+    atomic_write_json(SLICES_FILE, parsed)
+    log(f"Generated {len(parsed)} slices in {SLICES_FILE} ({elapsed:.1f}s).", "OK")
+    log("HUMAN GATE: Review & approve .pipeline/slices.json before running `run`.", "GATE")
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    slices = load_slices()
+    print(f"\n{'ID':<10} {'PROFILE':<18} {'STATUS':<21} {'BASE':<9} {'STAGES':<20} {'COMMIT':<9} TITLE")
+    print("-" * 116)
+    for s in slices:
+        prof = s.get("profile") or "default"
+        stages = ",".join(s.get("completed_stages", [])) or "-"
+        base = s.get("slice_start_sha") or "-"
+        sha = s.get("last_commit") or "-"
+        print(f"{s['id']:<10} {prof:<18} {s['status']:<21} {base:<9} {stages:<20} {sha:<9} {s['title']}")
+        if s.get("pending_human_gate"):
+            print(f"           └─ HUMAN GATE PENDING: {s['pending_human_gate']} (approve via: python3 monarch_pipeline.py approve {s['id']})")
+        if s.get("retro_report"):
+            print(f"           └─ RING 5 RETRO REPORT: {s['retro_report']} (round_feedback={s.get('round_feedback_count', 0)})")
+        if s.get("blocked_reason"):
+            print(f"           └─ BLOCKED: {s['blocked_reason']}")
+    print()
+
+
+def cmd_approve(args: argparse.Namespace) -> None:
+    slices = load_slices()
+    target: Optional[dict[str, Any]] = None
+    for s in slices:
+        if s["id"] == args.slice_id:
+            target = s
+            break
+    if target is None:
+        log(f"Slice '{args.slice_id}' not found.", "ERROR")
+        sys.exit(2)
+
+    gate = target.get("pending_human_gate")
+    if target["status"] not in ("awaiting_human_gate", "awaiting_ring5_review") or not gate:
+        log(
+            f"Slice '{args.slice_id}' is not paused at a human gate (status={target['status']}, pending_human_gate={gate}).",
+            "ERROR",
+        )
+        sys.exit(2)
+
+    approved = list(target.get("approved_gates", []))
+    if gate not in approved:
+        approved.append(gate)
+    target["approved_gates"] = approved
+    target["pending_human_gate"] = None
+    target.setdefault("human_signoff_log", []).append(
+        {
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "gate": gate,
+            "note": args.note or "Approved by human operator",
+        }
+    )
+
+    slice_stages = list(target.get("stages") or STAGES_ORDER)
+    completed = list(target.get("completed_stages", []))
+    remaining_stages = [st for st in slice_stages if st not in completed]
+
+    if gate == "ring5_retro" or (not remaining_stages and "harden" not in slice_stages):
+        target["status"] = "done"
+        next_hint = "Slice marked DONE. Run `python3 monarch_pipeline.py run` to continue to downstream slices."
+    else:
+        target["status"] = "pending"
+        next_hint = f"Stage '{gate}' human gate approved. Run `python3 monarch_pipeline.py run --slice-id {args.slice_id}` to proceed."
+
+    atomic_write_json(SLICES_FILE, slices)
+    append_audit(
+        {
+            "slice_id": args.slice_id,
+            "stage": gate,
+            "phase": "human_approve",
+            "note": args.note or "",
+            "new_status": target["status"],
+        },
+        dry_run=False,
+    )
+    log(f"Approved gate '{gate}' for slice '{args.slice_id}'. {next_hint}", "OK")
+
+
+def cmd_unblock(args: argparse.Namespace) -> None:
+    slices = load_slices()
+    found = False
+    for s in slices:
+        if s["id"] == args.slice_id:
+            s["status"] = "pending"
+            s["blocked_reason"] = None
+            s["pending_human_gate"] = None
+            if args.reset_stages:
+                s["completed_stages"] = []
+                s["approved_gates"] = []
+            if args.reset_base_sha:
+                s["slice_start_sha"] = None
+            if args.reset_sessions:
+                s["worker_sessions"] = {}
+            found = True
+            break
+    if not found:
+        log(f"Slice '{args.slice_id}' not found.", "ERROR")
+        sys.exit(2)
+    atomic_write_json(SLICES_FILE, slices)
+    log(f"Unblocked slice '{args.slice_id}' (status -> pending).", "OK")
+
+
+def cmd_retro(args: argparse.Namespace) -> None:
+    config = load_config()
+    slices = load_slices()
+    target = next((s for s in slices if s["id"] == args.slice_id), None)
+    if target is None:
+        log(f"Slice '{args.slice_id}' not found.", "ERROR")
+        sys.exit(2)
+    profile_name, _ = resolve_profile(config, target, args.profile)
+    packet = render_slice_packet(target, profile_name, dry_run=args.dry_run)
+    ok, report_path, fb_count, err = run_ring5_retrospective(
+        target, profile_name, config, packet, dry_run=args.dry_run
+    )
+    if not ok:
+        log(f"Retrospective failed: {err}", "ERROR")
+        sys.exit(1)
+    if not args.dry_run and report_path is not None:
+        target["retro_report"] = str(report_path)
+        target["round_feedback_count"] = fb_count
+        atomic_write_json(SLICES_FILE, slices)
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    config = load_config()
+    slices = load_slices()
+    working_slices = copy.deepcopy(slices) if args.dry_run else slices
+
+    if args.simulate_approvals and not args.dry_run:
+        log("--simulate-approvals is ONLY permitted together with --dry-run.", "ERROR")
+        sys.exit(2)
+
+    if not args.dry_run and config["git"].get("require_clean_worktree", True):
+        if args.start_at_gate or args.seed_feedback:
+            log(
+                "Handoff/Seed-Feedback mode: allowing existing uncommitted changes in working tree.",
+                "INFO",
+            )
+        elif is_git_repo() and not git_is_clean():
+            log("Git working tree is dirty in current sub-repo. Commit or stash changes before running pipeline.", "ERROR")
+            sys.exit(2)
+
+    def persist_slices() -> None:
+        if not args.dry_run:
+            atomic_write_json(SLICES_FILE, working_slices)
+
+    done_ids = {s["id"] for s in working_slices if s["status"] == "done"}
+
+    for s in working_slices:
+        if args.slice_id and s["id"] != args.slice_id:
+            continue
+        if s["status"] == "done":
+            continue
+        if s["status"] in ("awaiting_human_gate", "awaiting_ring5_review"):
+            gate = s.get("pending_human_gate")
+            log(
+                f"Slice {s['id']} is PAUSED at human gate '{gate}' (status={s['status']}). "
+                f"Review & run `python3 monarch_pipeline.py approve {s['id']}` before resuming.",
+                "GATE",
+            )
+            sys.exit(0)
+        if s["status"] == "blocked":
+            log(f"Slice {s['id']} is BLOCKED ({s.get('blocked_reason')}). Fix & run `unblock {s['id']}`.", "ERROR")
+            sys.exit(1)
+
+        missing_deps = set(s.get("depends_on", [])) - done_ids
+        if missing_deps:
+            log(f"Skipping {s['id']}: waiting on {sorted(missing_deps)}", "INFO")
+            continue
+
+        profile_name, profile_cfg = resolve_profile(config, s, args.profile)
+
+        # Auto-record slice_start_sha once at slice start (preserved across resumes)
+        if not s.get("slice_start_sha"):
+            detected_sha = git_head_short_sha()
+            if detected_sha:
+                s["slice_start_sha"] = detected_sha
+                log(
+                    f"[{s['id']}] Recorded slice_start_sha={detected_sha} "
+                    f"({'in-memory dry-run' if args.dry_run else 'persisted to slices.json'})",
+                    "INFO",
+                )
+            elif args.dry_run:
+                s["slice_start_sha"] = "dry-run-base-sha"
+                log(
+                    f"[{s['id']}] [DRY-RUN] git HEAD unavailable in current environment; "
+                    "using placeholder slice_start_sha=dry-run-base-sha",
+                    "INFO",
+                )
+            else:
+                log(
+                    f"[{s['id']}] Cannot resolve git HEAD for slice_start_sha. Ensure you run inside a git repo.",
+                    "ERROR",
+                )
+                sys.exit(2)
+
+        log(
+            f"================ Starting Slice {s['id']} (profile={profile_name}, base={s['slice_start_sha']}): "
+            f"{s['title']} ================",
+            "STAGE",
+        )
+        s["status"] = "in_progress"
+        s["blocked_reason"] = None
+        persist_slices()
+        slice_packet_text = render_slice_packet(s, profile_name, dry_run=args.dry_run)
+
+        completed: list[str] = list(s.get("completed_stages", []))
+        approved_gates: list[str] = list(s.get("approved_gates", []))
+        slice_stages: list[str] = list(s.get("stages") or STAGES_ORDER)
+        start_idx = STAGES_ORDER.index(args.from_stage) if args.from_stage else 0
+        pending_start_at_gate = bool(args.start_at_gate)
+        pending_seed_feedback: Optional[str] = None
+        if args.seed_feedback:
+            seed_path = pathlib.Path(args.seed_feedback)
+            if not seed_path.exists():
+                log(f"Seed feedback file not found: {seed_path}", "ERROR")
+                sys.exit(2)
+            pending_seed_feedback = seed_path.read_text(encoding="utf-8")
+
+        try:
+            for idx, stage_name in enumerate(STAGES_ORDER):
+                if stage_name not in slice_stages:
+                    continue
+                if idx < start_idx:
+                    continue
+                if not args.from_stage and stage_name in completed:
+                    log(f"[{s['id']}:{stage_name}] Already completed, skipping.", "INFO")
+                    continue
+
+                stage_start_at_gate = pending_start_at_gate
+                stage_review_base = args.review_base if stage_start_at_gate else "HEAD"
+                stage_seed_feedback = pending_seed_feedback
+                pending_start_at_gate = False
+                pending_seed_feedback = None
+
+                ok, sha, err = run_stage(
+                    slice_obj=s,
+                    profile_name=profile_name,
+                    profile_cfg=profile_cfg,
+                    stage_name=stage_name,
+                    config=config,
+                    slice_packet_text=slice_packet_text,
+                    dry_run=args.dry_run,
+                    no_git_commit=args.no_git_commit,
+                    start_at_gate=stage_start_at_gate,
+                    review_base=stage_review_base,
+                    seed_feedback_text=stage_seed_feedback,
+                    persist_cb=persist_slices,
+                )
+                if not ok:
+                    s["status"] = "blocked"
+                    s["blocked_reason"] = err
+                    persist_slices()
+                    sys.exit(1)
+
+                if stage_name not in completed:
+                    completed.append(stage_name)
+                s["completed_stages"] = completed
+                if sha:
+                    s["last_commit"] = sha
+                persist_slices()
+
+                stage_human_gate = bool(profile_cfg["stages"][stage_name].get("human_gate", False))
+                forced_stop = args.stop_after == stage_name
+                if (stage_human_gate or forced_stop) and stage_name not in approved_gates:
+                    if args.dry_run and args.simulate_approvals:
+                        log(
+                            f"[DRY-RUN] Stage '{stage_name}' HUMAN GATE triggered (simulated approval via --simulate-approvals).",
+                            "GATE",
+                        )
+                        approved_gates.append(stage_name)
+                        s["approved_gates"] = approved_gates
+                    else:
+                        s["status"] = "awaiting_human_gate"
+                        s["pending_human_gate"] = stage_name
+                        persist_slices()
+                        log(
+                            f"HUMAN GATE PAUSE after '{stage_name}' for slice {s['id']}!\n"
+                            f"  Review artifacts (EARS, monarch_types.json, locked *EarsContractSpec.scala, --tier0 output).\n"
+                            f"  Once signed off, run:\n"
+                            f"    python3 monarch_pipeline.py approve {s['id']} --note \"Step 1 spec approved\"\n"
+                            f"    python3 monarch_pipeline.py run --slice-id {s['id']}",
+                            "GATE",
+                        )
+                        return
+
+            # End-of-Round Ring 5 Attribution & Tooling/Gate/Skill Hardening Gate
+            # (Runs after full implementation rounds containing `harden`; skipped for spec-only lock slices)
+            if "harden" in slice_stages:
+                ok_retro, report_path, fb_count, retro_err = run_ring5_retrospective(
+                    slice_obj=s,
+                    profile_name=profile_name,
+                    config=config,
+                    slice_packet_text=slice_packet_text,
+                    dry_run=args.dry_run,
+                )
+                if not ok_retro:
+                    s["status"] = "blocked"
+                    s["blocked_reason"] = retro_err
+                    persist_slices()
+                    sys.exit(1)
+
+                if report_path is not None:
+                    s["retro_report"] = str(report_path)
+                s["round_feedback_count"] = fb_count
+                persist_slices()
+
+                retro_human_gate = bool(config.get("ring5_retrospective", {}).get("human_gate", True))
+                if report_path is not None and retro_human_gate and "ring5_retro" not in approved_gates:
+                    if args.dry_run and args.simulate_approvals:
+                        log(
+                            f"[DRY-RUN] End-of-Round RING 5 HUMAN DISCUSSION GATE triggered "
+                            f"(report={report_path}; simulated approval via --simulate-approvals).",
+                            "GATE",
+                        )
+                        approved_gates.append("ring5_retro")
+                        s["approved_gates"] = approved_gates
+                    else:
+                        s["status"] = "awaiting_ring5_review"
+                        s["pending_human_gate"] = "ring5_retro"
+                        persist_slices()
+                        log(
+                            f"RING 5 HUMAN DISCUSSION GATE after 3-stage round for slice {s['id']}!\n"
+                            f"  Attribution & Hardening Proposal: {report_path}\n"
+                            f"  Discuss root causes & harden workflow/gates/compiler/skills (metarch-truthsrc, gate scripts, R-xx),\n"
+                            f"  then close this slice and unlock downstream slices via:\n"
+                            f"    python3 monarch_pipeline.py approve {s['id']} --note \"Ring 5 upgrades applied\"",
+                            "GATE",
+                        )
+                        return
+
+        except KeyboardInterrupt:
+            log(f"\nInterrupted during slice {s['id']}. Saving state as blocked.", "WARN")
+            s["status"] = "blocked"
+            s["blocked_reason"] = "Interrupted by user (SIGINT)"
+            persist_slices()
+            sys.exit(130)
+
+        s["status"] = "done"
+        s["pending_human_gate"] = None
+        done_ids.add(s["id"])
+        persist_slices()
+        log(f"================ Slice {s['id']} DONE ================\n", "OK")
+
+        if args.slice_id:
+            break
+
+    log("All eligible slices completed.", "OK")
+
+
+# =============================================================================
+# Argument Parser
+# =============================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="monarch_pipeline.py",
+        description="Monarch 0.4.0 Deterministic Outer Pipeline Orchestrator (v3)",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Scaffold .pipeline/ config and sample slices.json (zero duplicate guardrails)")
+
+    p_slice = sub.add_parser("slice", help="Run Slicer agent to generate .pipeline/slices.json")
+    p_slice.add_argument("--spec", required=True, help="Path to baseline/execution plan markdown")
+    p_slice.add_argument("--focus", required=True, help="Wave or section focus (e.g. 'Wave 2b1')")
+    p_slice.add_argument("--dry-run", action="store_true", help="Print command without invoking agent")
+
+    sub.add_parser("status", help="Show backlog slice statuses, base SHAs, pending human gates, and Ring 5 reports")
+
+    p_approve = sub.add_parser("approve", help="Approve a paused stage Human Gate or Ring 5 Attribution Gate")
+    p_approve.add_argument("slice_id", help="Slice ID to approve (e.g. W2b1-01)")
+    p_approve.add_argument("--note", default="", help="Human sign-off note / hardening decision summary")
+
+    p_unblock = sub.add_parser("unblock", help="Reset a blocked slice back to pending after manual fix")
+    p_unblock.add_argument("slice_id", help="Slice ID to unblock (e.g. W2b1-01)")
+    p_unblock.add_argument("--reset-stages", action="store_true", help="Also clear completed_stages and approved_gates")
+    p_unblock.add_argument("--reset-base-sha", action="store_true", help="Also clear slice_start_sha so next run captures fresh HEAD")
+    p_unblock.add_argument("--reset-sessions", action="store_true", help="Also clear saved persistent worker conversation IDs")
+
+    p_retro = sub.add_parser("retro", help="Run Ring 5 Attribution & Hardening analysis for a slice")
+    p_retro.add_argument("slice_id", help="Slice ID to analyze")
+    p_retro.add_argument("--profile", help="Override profile name")
+    p_retro.add_argument("--dry-run", action="store_true", help="Simulate without invoking agent")
+
+    p_run = sub.add_parser("run", help="Execute backlog slices through Specify -> [Human Gate] -> Code -> Harden -> Ring 5 Retro")
+    p_run.add_argument("--slice-id", help="Run only a specific slice ID")
+    p_run.add_argument("--profile", help="Override config profile (e.g. scala-persistence, readside-backend, monitor-frontend)")
+    p_run.add_argument("--from-stage", choices=STAGES_ORDER, help="Force start from a specific stage")
+    p_run.add_argument("--stop-after", choices=STAGES_ORDER, help="Force a Human Gate pause after the given stage")
+    p_run.add_argument(
+        "--start-at-gate",
+        action="store_true",
+        help="Handoff mode: skip Attempt 1 Worker on the first stage and jump straight to Gates + Adversarial Reviewer (allows dirty worktree)",
+    )
+    p_run.add_argument(
+        "--review-base",
+        default="HEAD",
+        help="Git base ref for primary sub-repo diff when using --start-at-gate (default: HEAD; use e.g. HEAD~1 if changes were already committed)",
+    )
+    p_run.add_argument(
+        "--seed-feedback",
+        help="Seed initial feedback markdown file into Attempt 1 Worker (allows dirty worktree)",
+    )
+    p_run.add_argument("--dry-run", action="store_true", help="Simulate pipeline without invoking agents, gates, or disk writes")
+    p_run.add_argument(
+        "--simulate-approvals",
+        action="store_true",
+        help="With --dry-run only: simulate human gate approvals to preview the full 3-stage + Ring 5 flow",
+    )
+    p_run.add_argument("--no-git-commit", action="store_true", help="Skip automatic sub-repo git checkpoint commits")
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    handlers = {
+        "init": cmd_init,
+        "slice": cmd_slice,
+        "status": cmd_status,
+        "approve": cmd_approve,
+        "unblock": cmd_unblock,
+        "retro": cmd_retro,
+        "run": cmd_run,
+    }
+    handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

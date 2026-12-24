@@ -1,0 +1,289 @@
+{
+  "$schema_version": "monarch-pipeline-v3",
+  "default_profile": "scala-persistence",
+  "agent": {
+    "$comment": "Verified empirically against local /Users/zhongdj/.local/bin/agy: piped stdin without `-p` enters non-interactive print mode; `--output-format json` returns `conversation_id` + exact token/cache `usage`, and `--resume <conversation_id>` continues per-stage Worker sessions with ~74% prefix cache hit while Reviewers ALWAYS stay fresh (never resumed).",
+    "output_format": "json",
+    "resume_worker_sessions": true,
+    "worker_command_template": [
+      "agy",
+      "--model",
+      "{model}",
+      "--mode",
+      "auto",
+      "--add-dir",
+      "../knowledge_base/monarch",
+      "--add-dir",
+      "../metarch-truthsrc",
+      "--add-dir",
+      "../.agents",
+      "--disable-slash-commands",
+      "--output-format",
+      "json",
+      "--print-timeout",
+      "{timeout_sec}s"
+    ],
+    "reviewer_command_template": [
+      "agy",
+      "--model",
+      "{model}",
+      "--add-dir",
+      "../knowledge_base/monarch",
+      "--add-dir",
+      "../metarch-truthsrc",
+      "--add-dir",
+      "../.agents",
+      "--disable-slash-commands",
+      "--output-format",
+      "json",
+      "--print-timeout",
+      "{timeout_sec}s"
+    ],
+    "pass_assembled_via_stdin": true,
+    "timeout_sec": 1200,
+    "env": {}
+  },
+  "git": {
+    "require_clean_worktree": true,
+    "auto_commit": true,
+    "commit_prefix": "pipeline",
+    "extra_diff_repos": [
+      {
+        "label": "knowledge_base/monarch/slice_specs/wave_2b1 (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/wave_2b1"
+      },
+      {
+        "label": "knowledge_base/monarch/slice_specs/wave_2a2/control_plane_on_recovery_completed.ears (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/wave_2a2/control_plane_on_recovery_completed.ears"
+      },
+      {
+        "label": "knowledge_base/monarch/slice_specs/monarch_types.json (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/monarch_types.json"
+      }
+    ]
+  },
+  "slicer": {
+    "model": "gemini-4-neon-high",
+    "prompt_file": ".pipeline/prompts/slicer.md",
+    "guardrails_files": [
+      "AGENTS.md",
+      "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+    ]
+  },
+  "ring5_retrospective": {
+    "enabled": true,
+    "trigger": "always",
+    "human_gate": true,
+    "model": "gemini-4-neon-high",
+    "prompt_file": ".pipeline/prompts/ring5_retrospective.md",
+    "guardrails_files": [
+      "AGENTS.md",
+      "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+    ],
+    "evolution_targets": [
+      "../metarch-truthsrc/lib/ears/",
+      "scripts/monarch-persistence-gate.sh",
+      "scripts/verify-p0-contract.mjs",
+      "../knowledge_base/monarch/slice_specs/verify-slice-traceability.mjs",
+      "../.agents/skills/ub-mode-workflow/SKILL.md",
+      "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md",
+      "AGENTS.md"
+    ]
+  },
+  "profiles": {
+    "scala-persistence": {
+      "description": "monarch-persistence Wave 2b1+ & monarch-control-plane (delegates 100% to scripts/monarch-persistence-gate.sh)",
+      "stages": {
+        "specify": {
+          "worker_prompt": ".pipeline/prompts/specifier.md",
+          "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 300,
+          "human_gate": true,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
+          ]
+        },
+        "code": {
+          "worker_prompt": ".pipeline/prompts/coder.md",
+          "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 900,
+          "human_gate": false,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\""
+          ]
+        },
+        "harden": {
+          "worker_prompt": ".pipeline/prompts/harden_qa.md",
+          "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 1800,
+          "human_gate": false,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}"
+          ]
+        }
+      }
+    },
+    "readside-backend": {
+      "description": "Wave 2b2 monarch-readside projection fold, invariants I-1..I-10, SQLite WAL & read-only REST/SSE API",
+      "stages": {
+        "specify": {
+          "worker_prompt": ".pipeline/prompts/specifier.md",
+          "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 300,
+          "human_gate": true,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
+          ]
+        },
+        "code": {
+          "worker_prompt": ".pipeline/prompts/coder.md",
+          "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 900,
+          "human_gate": false,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*{slice_spec}\""
+          ]
+        },
+        "harden": {
+          "worker_prompt": ".pipeline/prompts/harden_qa.md",
+          "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 1800,
+          "human_gate": false,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}"
+          ]
+        }
+      }
+    },
+    "monitor-frontend": {
+      "description": "Wave 2b2 monitoring/control UI state-machine & protocol layer (4K layout verified via browser screenshots)",
+      "stages": {
+        "specify": {
+          "worker_prompt": ".pipeline/prompts/specifier.md",
+          "reviewer_prompt": ".pipeline/prompts/spec_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 300,
+          "human_gate": true,
+          "gates": [
+            "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
+          ]
+        },
+        "code": {
+          "worker_prompt": ".pipeline/prompts/coder.md",
+          "reviewer_prompt": ".pipeline/prompts/code_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 600,
+          "human_gate": false,
+          "gates": [
+            "npm --prefix monitor-ui run typecheck",
+            "npm --prefix monitor-ui run test -- {slice_spec}"
+          ]
+        },
+        "harden": {
+          "worker_prompt": ".pipeline/prompts/harden_qa.md",
+          "reviewer_prompt": ".pipeline/prompts/final_reviewer.md",
+          "guardrails_files": [
+            "AGENTS.md",
+            "../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md"
+          ],
+          "worker_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-high"
+          ],
+          "reviewer_model": "gemini-4-neon-high",
+          "max_retries": 3,
+          "gate_timeout_sec": 900,
+          "human_gate": true,
+          "gates": [
+            "npm --prefix monitor-ui run lint",
+            "npm --prefix monitor-ui run test:e2e -- --grep {slice_spec}"
+          ]
+        }
+      }
+    }
+  }
+}

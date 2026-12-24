@@ -1,0 +1,213 @@
+[
+  {
+    "id": "W2b1-00",
+    "profile": "scala-persistence",
+    "stages": [
+      "specify"
+    ],
+    "title": "Wave 2b1 Stage 1 Spec Lock (WorkOrder + Lot + ControlPlane EARS, monarch_types.json & 27 Locked Contract TCKs)",
+    "status": "done",
+    "depends_on": [],
+    "slice_spec": "*EarsContractSpec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.1",
+      "REQ-3.2",
+      "REQ-3.3",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.1",
+      "REQ-5.1",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-03",
+      "F-04",
+      "F-06",
+      "F-11",
+      "F-13",
+      "C-06",
+      "C-08",
+      "C-09",
+      "C-10",
+      "C-11",
+      "C-12",
+      "R-02",
+      "R-10",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "target_files": [
+      "../knowledge_base/monarch/slice_specs/monarch_types.json",
+      "../knowledge_base/monarch/slice_specs/wave_2b1/*.ears",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/controlplane/*EarsContractSpec.scala"
+    ],
+    "ears_focus": "Wave-wide Stage 1 EARS + ES durable/transient + implicit Crash liveness + atomic reject branches + locked 4-step Contract TCKs for WorkOrder, Lot, and ControlPlane BreakpointWait",
+    "slice_start_sha": "35dfd5b",
+    "completed_stages": [
+      "specify"
+    ],
+    "approved_gates": [
+      "specify"
+    ],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T05:14:34.603179+00:00",
+        "gate": "specify",
+        "note": "Step 1 spec approved (26 wave_2b1 EARS + 27 locked 4-step Contract TCKs, fresh Neon-High Reviewer APPROVED)"
+      }
+    ],
+    "worker_sessions": {
+      "specify": "8b634460-39ee-4468-9d00-844d5147f9e1"
+    }
+  },
+  {
+    "id": "W2b1-01",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "WorkOrderEntity (P3 activation/tombstone, passive Feeder cursor & CONWIP ledger)",
+    "status": "pending",
+    "depends_on": [
+      "W2b1-00"
+    ],
+    "slice_spec": "WorkOrder*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.1",
+      "REQ-3.2",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-04",
+      "F-06",
+      "C-06",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "target_files": [
+      "src/main/protobuf/work_order.proto",
+      "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntity.scala",
+      "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntitySpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializerSpec.scala"
+    ],
+    "ears_focus": "WorkOrder durable/transient split, TombstoneTimerTick clock-skew auto-rearm, passive Feeder cursor & CONWIP closure",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {}
+  },
+  {
+    "id": "W2b1-02",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "LotEntity (S2 conservation, Multi-Hold, Breakpoint dispatch gate, ApplyDisposition & Topology edges)",
+    "status": "pending",
+    "depends_on": [
+      "W2b1-01"
+    ],
+    "slice_spec": "Lot*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.3",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.1"
+    ],
+    "anti_regression": [
+      "F-03",
+      "F-11",
+      "F-13",
+      "C-08",
+      "C-09",
+      "C-10",
+      "C-11",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "target_files": [
+      "src/main/protobuf/lot.proto",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala"
+    ],
+    "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {}
+  },
+  {
+    "id": "W2b1-03",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "monarch-control-plane standalone process & 15m/60m BreakpointWait escalation (never auto-release)",
+    "status": "pending",
+    "depends_on": [
+      "W2b1-02"
+    ],
+    "slice_spec": "ControlPlane*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-5.1"
+    ],
+    "anti_regression": [
+      "F-13",
+      "C-12",
+      "R-02",
+      "R-10",
+      "R-12",
+      "R-13"
+    ],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActor.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala",
+      "src/test/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActorSpec.scala"
+    ],
+    "ears_focus": "ControlPlane BreakpointWaitTimerTick 15m/60m escalation auto-rearm, private-key isolation, 3-tier authz & mandatory audit",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {}
+  }
+]
