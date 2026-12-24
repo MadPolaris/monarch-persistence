@@ -1,6 +1,7 @@
 <!doctype html><meta charset=utf-8><title>Monarch Pipeline</title>
 <style>body{font:14px -apple-system,system-ui,sans-serif;background:#0d1626;color:#dbe4f0;margin:24px}h1{font-size:22px;color:#fff}.card{background:#111a2e;border:1px solid #26334d;border-radius:12px;padding:16px;margin:16px 0}h2{margin:0 0 10px;font-size:16px}pre{font:12px ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:0}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #26334d;padding:6px 10px;text-align:left}#stages{display:flex;gap:12px}.stage{flex:1;padding:14px;border-radius:10px;border:2px solid #334455;opacity:.5}.stage.on{border-color:#ffb020;opacity:1;background:#2a2008}</style>
 <h1 id=now>loading…</h1><div id=meta></div><div id=stages style="margin:16px 0"></div>
+<div class=card><h2>Metrics</h2><table id=metrics></table></div>
 <div class=card><h2>Running processes</h2><pre id=procs></pre></div>
 <div class=card><h2>Slice statistics</h2><table id=slices></table></div>
 <div class=card><h2>Recent events (newest first, system time)</h2><pre id=events></pre></div>
@@ -17,6 +18,18 @@ now.textContent="NOW "+cur.id+" "+(le.stage||"")+"/"+le.phase+" attempt "+(le.at
 meta.textContent=cur.title+" · "+new Date().toLocaleTimeString([],{hour12:false});
 const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);
 stages.innerHTML=order.map((s,i)=>"<div class='stage"+(i===idx?" on":"")+"'><b>"+s+"</b><br>"+(i<idx?"done":i===idx?"● now "+le.phase+" a"+(le.attempt??"-"):"todo")+"</div>").join("");
+const rv=d.audit.filter(a=>a.phase==="reviewer"&&(a.verdict==="APPROVE"||a.verdict==="REJECT"));
+const gt=d.audit.filter(a=>a.phase==="gate"||a.phase==="pre_gate_baseline");
+const wk=d.audit.filter(a=>a.phase==="worker");
+const tok=d.audit.reduce((s,a)=>s+((a.usage&&a.usage.input_tokens)||0),0);
+const mins=d.audit.reduce((s,a)=>s+(a.elapsed_sec||0),0)/60;
+metrics.innerHTML="<tr><th>metric</th><th>value</th></tr>"
++"<tr><td>reviewer yield</td><td>"+rv.filter(a=>a.verdict==="APPROVE").length+"/"+rv.length+"</td></tr>"
++"<tr><td>gate pass</td><td>"+gt.filter(a=>a.ok).length+"/"+gt.length+"</td></tr>"
++"<tr><td>worker rc=0 / timeout / quota</td><td>"+wk.filter(a=>a.rc===0).length+" / "+wk.filter(a=>a.rc===124).length+" / "+wk.filter(a=>a.rc===3).length+"</td></tr>"
++"<tr><td>uncached input tokens</td><td>"+tok.toLocaleString()+"</td></tr>"
++"<tr><td>total elapsed (audit)</td><td>"+Math.round(mins)+" min</td></tr>"
++d.slices.map(s=>{const ev=d.audit.filter(a=>a.slice_id===s.id);return "<tr><td>"+s.id+" attempts/elapsed</td><td>"+ev.filter(a=>a.phase==="worker").length+" / "+Math.round(ev.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60)+" min</td></tr>"}).join("");
 procs.textContent=d.procs.join("\n")||"—";
 slices.innerHTML="<tr><th>slice</th><th>status</th><th>ears</th><th>title</th></tr>"+d.slices.map(s=>"<tr><td>"+s.id+"</td><td>"+s.status+"</td><td>"+(s.ears_files?s.ears_files.length:0)+"</td><td>"+s.title+"</td></tr>").join("");
 events.textContent=d.audit.slice(-12).reverse().map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+" "+(a.slice_id||a.log_tag||"")+" "+(a.stage||"")+"/"+a.phase+" a"+(a.attempt||"-")+" "+(a.verdict||(a.ok!=null?(a.ok?"PASS":"FAIL"):"rc="+a.rc))+" "+(a.elapsed_sec?Math.round(a.elapsed_sec)+"s":"")).join("\n");
