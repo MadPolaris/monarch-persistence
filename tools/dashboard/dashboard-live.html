@@ -235,7 +235,6 @@
         </div>
 </div>
 </section>
-<!-- 3. Two Columns: Running processes & Recently changed files | git working tree -->
 <section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
 <!-- Left Column (7 cols) -->
 <div class="lg:col-span-7 flex flex-col gap-gutter">
@@ -319,7 +318,7 @@
 <th class="py-1.5 px-2 font-medium text-right">workerRuns</th>
 <th class="py-1.5 px-2 font-medium text-right">reviewerRuns</th>
 <th class="py-1.5 px-2 font-medium text-right">gate pass/runs</th>
-<th class="py-1.5 px-2 font-medium text-right">elapsedMin</th>
+<th class="py-1.5 px-2 font-medium text-right">elapsedMin</th><th class="py-1.5 px-2 font-medium text-right">stageMin s/c/h/r5</th><th class="py-1.5 px-2 font-medium text-right">rounds s/c/h</th>
 <th class="py-1.5 px-2 font-medium text-right">uncachedInput</th>
 <th class="py-1.5 px-2 font-medium text-right">cacheRead</th>
 <th class="py-1.5 px-2 font-medium text-right">output</th>
@@ -400,7 +399,7 @@
 <!-- 5. Table: EARS by wave -->
 <section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
 <div class="flex items-center justify-between mb-space-sm">
-<h2 class="font-headline-sm text-headline-sm text-on-surface">EARS by wave</h2>
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Acceptance rules by wave <span style="font-weight:normal;font-size:11px;opacity:.7">EARS</span></h2>
 <span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 waves</span>
 </div>
 <div class="overflow-x-auto">
@@ -585,20 +584,23 @@ async function upd(){try{const d=await(await fetch('/api')).json();
  const tb=document.querySelectorAll('tbody');
  if(tb[0])tb[0].innerHTML=d.slices.map(s=>{const ev=d.audit.filter(a=>a.slice_id===s.id);
   const sum=f=>ev.reduce((x,a)=>x+(f(a)||0),0);
-  return '<tr class="'+(s.status!=='done'&&s.status!=='pending'?'bg-surface-container/60 ':'')+'hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+s.id+'</td><td class="py-1.5 px-2"><span class="inline-flex items-center px-1.5 py-0.5 rounded-lg border font-label-sm text-label-sm '+(s.status==='done'?'bg-secondary/10 border-secondary/30 text-secondary':s.status==='pending'?'bg-surface-container-highest border-outline-variant text-on-surface-variant':'bg-primary-container/15 border-primary/40 text-primary')+'">'+s.status+'</span></td><td>'+(s.id.endsWith('-00')?'define':'implement')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.length)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.axioms,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='worker').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='reviewer').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'/'+ev.filter(a=>a.phase==='gate').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(sum(a=>a.elapsed_sec)/60).toFixed(1)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===124).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===3).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.verdict==='REJECT').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?(sum(a=>a.elapsed_sec)/60/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0))).toFixed(2):'-')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?sum(a=>a.usage&&a.usage.input_tokens)/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0)):0)+'</td></tr>'}).join('');
+  return '<tr class="'+(s.status!=='done'&&s.status!=='pending'?'bg-surface-container/60 ':'')+'hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+s.id+'</td><td class="py-1.5 px-2"><span class="inline-flex items-center px-1.5 py-0.5 rounded-lg border font-label-sm text-label-sm '+(s.status==='done'?'bg-secondary/10 border-secondary/30 text-secondary':s.status==='pending'?'bg-surface-container-highest border-outline-variant text-on-surface-variant':'bg-primary-container/15 border-primary/40 text-primary')+'">'+s.status+'</span></td><td>'+(s.id.endsWith('-00')?'define':'implement')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.length)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.axioms,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='worker').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='reviewer').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'/'+ev.filter(a=>a.phase==='gate').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(sum(a=>a.elapsed_sec)/60).toFixed(1)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden','ring5_retro'].map(st=>(ev.filter(a=>a.stage===st).reduce((x,a)=>x+(a.elapsed_sec||0),0)/60).toFixed(0)).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden'].map(st=>ev.filter(a=>a.stage===st&&a.phase==='worker').length).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===124).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===3).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden'].map(st=>ev.filter(a=>a.verdict==='REJECT'&&a.stage===st).length).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?(sum(a=>a.elapsed_sec)/60/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0))).toFixed(2):'-')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?sum(a=>a.usage&&a.usage.input_tokens)/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0)):0)+'</td></tr>'}).join('');
  if(tb[1])tb[1].innerHTML=Object.entries(d.ears).filter(([w,e])=>e.files).map(([w,e])=>'<tr class="'+(w==='wave_2b1'?'bg-surface-container/60 ':'')+'hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+w+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.files+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(e.lines)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.rules+'</td><td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">'+e.axioms+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.reject+'</td><td class="py-1.5 px-2 text-right text-secondary">'+e.emit+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(e.rules/e.files).toFixed(2)+'</td></tr>').join('');
  const cur=d.slices.find(s=>s.status==='in_progress');const le=d.audit[d.audit.length-1]||{};
  document.title="Monarch Pipeline";
  const h=document.querySelector('header')||document.body;
  let bar=document.getElementById('livebar');
- if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:10px 18px;font:500 13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ffc266;background:#0d1626;border-bottom:1px solid rgba(255,255,255,.08);letter-spacing:.01em';h.after(bar)}
- const ago=Math.round((Date.now()-new Date(le.ts))/60000);bar.innerHTML="<b style=font-size:17px;color:#fff>NOW "+(cur?cur.id:"")+" "+(le.stage||le.log_tag||"")+"/"+le.phase+" attempt "+(le.attempt??"-")+"</b> 上一事件 "+ago+" 分钟前 · "+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc))+" · 进程 "+d.procs.length+" · dirty "+d.git.length;
+ if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='margin:14px 18px 0;padding:10px 16px;border-radius:12px;font:500 13px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9fb3c8;background:rgba(20,32,54,.55);border:1px solid rgba(138,180,255,.22);letter-spacing:.01em';h.after(bar)}
+ document.querySelectorAll('header span').forEach(e=>{if(/^W\w+-\d+$/.test(e.textContent.trim()))e.textContent=cur?cur.id:e.textContent;if(e.textContent.includes('— live'))e.textContent=(cur?cur.title.split('(')[0].trim():'')+' — live'});
+ document.querySelectorAll('div').forEach(e=>{if(e.children.length===0&&/^\s*slice: W/.test(e.textContent))e.textContent='slice: '+(cur?cur.id:'-')+' · wave: wave_2b1'});
+ const ago=Math.round((Date.now()-new Date(le.ts))/60000);const vc=(le.verdict==='REJECT'||le.ok===false)?'#ff7a7a':'#7ee787';
+ bar.innerHTML="<b style=font-size:17px;color:#fff>NOW <span style=color:#8ab4ff>"+(cur?cur.id:"")+"</span> <span style=color:#ffc266>"+(le.stage||le.log_tag||"")+"/"+le.phase+"</span> attempt <span style=color:#d2a8ff>"+(le.attempt??"-")+"</span></b> 上一完成 <span style=color:#79c0ff>"+ago+" 分钟前</span> · <span style=color:"+vc+">"+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc))+"</span> · 进程 <span style=color:#ffa657>"+d.procs.length+"</span> · dirty <span style=color:#f778ba>"+d.git.length+"</span>";
  const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
  const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
- bar.textContent+=' · specify per rule: '+(sm/rules).toFixed(2)+' min, '+F(su/rules)+' uncached tok';
+ bar.innerHTML+=' · [W2b1-00 定义] 每 rule <span style=color:#79c0ff>'+(sm/rules).toFixed(2)+'min</span> <span style=color:#d2a8ff>'+F(su/rules)+' tok</span>';
  const rv=d.audit.filter(a=>a.phase==='reviewer'&&(a.verdict==='APPROVE'||a.verdict==='REJECT'));
  const ap=rv.filter(a=>a.verdict==='APPROVE').length;
- bar.textContent+=' · yield reviewer approve '+ap+'/'+rv.length+' ('+Math.round(ap/rv.length*100)+'%)';
+ bar.innerHTML+=' · [wave_2b1 全 slice] 良率 reviewer approve <span style=color:#7ee787>'+ap+'</span>/<span style=color:#79c0ff>'+rv.length+'</span> (<span style=color:#ffc266>'+Math.round(ap/rv.length*100)+'%</span>)';
   const panel=(title,lines)=>{
    const els=[...document.querySelectorAll('div,span,h2,h3')].filter(e=>e.children.length===0&&e.textContent.trim().toLowerCase().startsWith(title.toLowerCase()));
    if(!els.length)return;let card=els[0];
@@ -613,7 +615,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
      const leaf=[...n.querySelectorAll('*')].filter(e=>e.children.length===0);
      if(l.startsWith('== ')){n.style.fontWeight='700';l=l.slice(3)} if(leaf.length>1){const parts=l.split(/\s{2,}/);leaf.forEach((e,i)=>e.textContent=i<leaf.length-1?(parts[i]||''):parts.slice(i).join('  '))}else if(leaf.length)leaf[0].textContent=l;else n.textContent=l;
      box.appendChild(n)})};
-  panel('Running processes',(d.procs||[]).map(l=>{const p=l.trim().split(/\s+/);return 'pid '+p[1]+'  '+p.slice(10).join(' ')}));
+  panel('Running processes',(()=>{const ps=(d.procs||[]).map(l=>{const p=l.trim().split(/\s+/);return{pid:+p[0],ppid:+p[1],cmd:p.slice(2).join(' ')}});const ids=new Set(ps.map(x=>x.pid));const out=[];const walk=(pp,dep)=>ps.filter(x=>x.ppid===pp).sort((a,b)=>b.pid-a.pid).forEach(x=>{out.push('　'.repeat(dep)+(dep?'└ ':'')+'pid '+x.pid+'  '+x.cmd);walk(x.pid,dep+1)});ps.filter(x=>!ids.has(x.ppid)).sort((a,b)=>b.pid-a.pid).forEach(x=>{out.push('pid '+x.pid+'  '+x.cmd);walk(x.pid,1)});return out})());
   {const tm={};(d.recent||[]).forEach(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);if(m)tm[m[2]]=m[1]});
    panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)+'  '+(tm[l.slice(3)]||'—')).sort((a,b)=>(b.split('  ')[2]||'').localeCompare(a.split('  ')[2]||'')));
    const rh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recently changed'));
@@ -650,8 +652,8 @@ async function upd(){try{const d=await(await fetch('/api')).json();
      const st=lf[2].cloneNode(true);lf[2].before(st);
      const all=[...n.querySelectorAll('span')];
      const tg=(a.log_tag||'').match(/^(W\w+-\d+)_(\w+)_(\w+)_a\d+$/);
-     const vals=[new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||(tg?tg[1]:'-')),(a.stage||(tg?tg[2]:'-')),(a.phase||(tg?tg[3]:'-')),(a.rc!=null?a.rc:'-'),(a.ok!=null?a.ok:(a.verdict||'-')),(a.elapsed_sec?a.elapsed_sec.toFixed(1)+'s':'-')];
-     all.forEach((e,i)=>{e.textContent=vals[i]||'';e.style.cssText='overflow:hidden;text-overflow:ellipsis';e.title=vals[i]||''});
+     const vals=[new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||(tg?tg[1]:'-')),(a.stage||(tg?tg[2]:'-')),((a.phase||(tg?tg[3]:'-'))+(a.gate&&a.gate.match(/--tier\d/)?' '+a.gate.match(/--tier\d/)[0].slice(2):'')),(a.rc!=null?a.rc:'-'),(a.ok!=null?a.ok:(a.verdict||'-')),(a.elapsed_sec?a.elapsed_sec.toFixed(1)+'s':'-')];
+     all.forEach((e,i)=>{e.textContent=(vals[i]==null?'':vals[i]);e.style.cssText='overflow:hidden;text-overflow:ellipsis';e.title=(vals[i]==null?'':vals[i])});
      [...n.childNodes].forEach(x=>{if(x.nodeType===3)x.remove()});
      box.appendChild(n)})}}}}
 }catch(e){}}

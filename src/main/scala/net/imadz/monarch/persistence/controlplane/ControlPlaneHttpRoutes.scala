@@ -153,58 +153,59 @@ final class ControlPlaneHttpRoutes(
   private val KindByName: Map[String, LifecycleCommandKind] =
     LifecycleCommandKind.all.map(k => k.name -> k).toMap
 
+  private val ExactRoutes: Map[(String, String), ControlHttpRequest => Future[ControlHttpResponse]] = Map(
+    ("GET", "/control/health") -> (_ => Future.successful(okJson(Map("status" -> "ok", "controlPlaneId" -> controlPlaneId)))),
+    ("GET", "/control/state") -> (req => withAuth(req)(_ => handleGetState())),
+    ("GET", "/control/breakpoint-waits") -> (req => withAuth(req)(_ => handleGetBreakpointWaits())),
+    ("GET", "/control/tokens/audits") -> (req => withAuth(req)(_ => handleGetTokenAudits())),
+    ("POST", "/control/tokens/issue") -> (req => withAuth(req)(op => handleIssueToken(op, req))),
+    ("POST", "/control/rotations/initiate") -> (req => withAuth(req)(op => handleInitiateRotation(op, req))),
+    ("POST", "/control/rotations/supersede") -> (req => withAuth(req)(op => handleSupersedeRotation(op, req))),
+    ("POST", "/control/rotations/unlock-with-exclusions") -> (req => withAuth(req)(op => handleUnlockWithExclusions(op, req))),
+    ("POST", "/control/breakpoints/policies") -> (req => withAuth(req)(op => handleUpsertBreakpointPolicy(op, req)))
+  )
+
+  private val KnownControlPaths: Set[String] = ExactRoutes.keySet.map(_._2)
+
   def handle(req: ControlHttpRequest): Future[ControlHttpResponse] = {
     val method = req.method.trim.toUpperCase
     val path   = req.path.trim
-    (method, path) match {
-      case ("GET", "/control/health") =>
-        Future.successful(okJson(Map("status" -> "ok", "controlPlaneId" -> controlPlaneId)))
-      case ("GET", "/control/state") =>
-        withAuth(req)(_ => handleGetState())
-      case ("GET", "/control/breakpoint-waits") =>
-        withAuth(req)(_ => handleGetBreakpointWaits())
-      case ("GET", "/control/tokens/audits") =>
-        withAuth(req)(_ => handleGetTokenAudits())
-      case ("POST", "/control/tokens/issue") =>
-        withAuth(req)(op => handleIssueToken(op, req))
-      case ("POST", "/control/rotations/initiate") =>
-        withAuth(req)(op => handleInitiateRotation(op, req))
-      case ("POST", "/control/rotations/supersede") =>
-        withAuth(req)(op => handleSupersedeRotation(op, req))
-      case ("POST", "/control/rotations/unlock-with-exclusions") =>
-        withAuth(req)(op => handleUnlockWithExclusions(op, req))
-      case ("POST", "/control/breakpoints/policies") =>
-        withAuth(req)(op => handleUpsertBreakpointPolicy(op, req))
-      case ("DELETE", p) if p.startsWith("/control/breakpoints/policies/") =>
-        val ruleId = p.stripPrefix("/control/breakpoints/policies/").trim
-        withAuth(req)(op => handleRemoveBreakpointPolicy(op, ruleId, req))
-      case ("POST", p) if p.startsWith("/control/lots/") && p.endsWith("/breakpoints/release") =>
-        val lotId = extractLotId(p, "/breakpoints/release")
-        withAuth(req)(op => handleLotBreakpointRelease(op, lotId, stepToNext = false, req))
-      case ("POST", p) if p.startsWith("/control/lots/") && p.endsWith("/breakpoints/step-next") =>
-        val lotId = extractLotId(p, "/breakpoints/step-next")
-        withAuth(req)(op => handleLotBreakpointRelease(op, lotId, stepToNext = true, req))
-      case ("POST", p) if p.startsWith("/control/lots/") && p.endsWith("/breakpoints/disposition") =>
-        val lotId = extractLotId(p, "/breakpoints/disposition")
-        withAuth(req)(op => handleLotBreakpointDisposition(op, lotId, req))
-      case (_, p) if KnownControlPaths.contains(p) =>
-        Future.successful(errorResponse(405, "METHOD_NOT_ALLOWED", s"Method $method not allowed for $path"))
-      case _ =>
-        Future.successful(errorResponse(404, "NOT_FOUND", s"Unknown control-plane route: $method $path"))
-    }
+    ExactRoutes
+      .get((method, path))
+      .map(_(req))
+      .orElse(routeDynamic(method, path, req))
+      .getOrElse {
+        if (KnownControlPaths.contains(path)) {
+          Future.successful(errorResponse(405, "METHOD_NOT_ALLOWED", s"Method $method not allowed for $path"))
+        } else {
+          Future.successful(errorResponse(404, "NOT_FOUND", s"Unknown control-plane route: $method $path"))
+        }
+      }
   }
 
-  private val KnownControlPaths: Set[String] = Set(
-    "/control/health",
-    "/control/state",
-    "/control/breakpoint-waits",
-    "/control/tokens/audits",
-    "/control/tokens/issue",
-    "/control/rotations/initiate",
-    "/control/rotations/supersede",
-    "/control/rotations/unlock-with-exclusions",
-    "/control/breakpoints/policies"
-  )
+  private def routeDynamic(method: String, path: String, req: ControlHttpRequest): Option[Future[ControlHttpResponse]] =
+    if (method == "DELETE" && path.startsWith("/control/breakpoints/policies/")) {
+      val ruleId = path.stripPrefix("/control/breakpoints/policies/").trim
+      Some(withAuth(req)(op => handleRemoveBreakpointPolicy(op, ruleId, req)))
+    } else if (method == "POST" && path.startsWith("/control/lots/")) {
+      routeLotBreakpoint(path, req)
+    } else {
+      None
+    }
+
+  private def routeLotBreakpoint(path: String, req: ControlHttpRequest): Option[Future[ControlHttpResponse]] =
+    if (path.endsWith("/breakpoints/release")) {
+      val lotId = extractLotId(path, "/breakpoints/release")
+      Some(withAuth(req)(op => handleLotBreakpointRelease(op, lotId, stepToNext = false, req)))
+    } else if (path.endsWith("/breakpoints/step-next")) {
+      val lotId = extractLotId(path, "/breakpoints/step-next")
+      Some(withAuth(req)(op => handleLotBreakpointRelease(op, lotId, stepToNext = true, req)))
+    } else if (path.endsWith("/breakpoints/disposition")) {
+      val lotId = extractLotId(path, "/breakpoints/disposition")
+      Some(withAuth(req)(op => handleLotBreakpointDisposition(op, lotId, req)))
+    } else {
+      None
+    }
 
   private def withAuth(req: ControlHttpRequest)(fn: AuthenticatedOperator => Future[ControlHttpResponse]): Future[ControlHttpResponse] =
     authenticator.authenticate(req.header("Authorization")) match {
@@ -620,15 +621,23 @@ final class ControlPlaneHttpRoutes(
     errorResponse(status, code.businessCode, code.businessCode)
   }
 
+  private val ForbiddenRejectCodes: Set[String] = Set(
+    CoreRejectCodes.ControlPermissionDenied,
+    CoreRejectCodes.ControlAdminRequired
+  )
+
+  private val BadRequestRejectCodes: Set[String] = Set(
+    CoreRejectCodes.ControlAuditRequired,
+    CoreRejectCodes.InvalidState,
+    CoreRejectCodes.BreakpointGlobalScopeForbidden,
+    CoreRejectCodes.BreakpointEmptyLotScope,
+    CoreRejectCodes.BreakpointEmptyNodeScope
+  )
+
   private def statusForReject(businessCode: String): Int =
     if (businessCode == ControlPlaneRejectCodes.UnauthorizedControlToken) 401
-    else if (businessCode == CoreRejectCodes.ControlPermissionDenied || businessCode == CoreRejectCodes.ControlAdminRequired) 403
-    else if (businessCode == CoreRejectCodes.ControlAuditRequired ||
-      businessCode == CoreRejectCodes.InvalidState ||
-      businessCode == CoreRejectCodes.BreakpointGlobalScopeForbidden ||
-      businessCode == CoreRejectCodes.BreakpointEmptyLotScope ||
-      businessCode == CoreRejectCodes.BreakpointEmptyNodeScope ||
-      businessCode.startsWith("TOKEN_")) 400
+    else if (ForbiddenRejectCodes.contains(businessCode)) 403
+    else if (BadRequestRejectCodes.contains(businessCode) || businessCode.startsWith("TOKEN_")) 400
     else if (businessCode == CoreRejectCodes.BreakpointHoldNotFound ||
       businessCode.startsWith(CoreRejectCodes.BreakpointRuleNotFound)) 404
     else 409
@@ -643,14 +652,13 @@ final class ControlPlaneHttpRoutes(
     mapper.writeValueAsString(toJavaStructure(value))
 
   private def toJavaStructure(value: Any): AnyRef = value match {
-    case null        => null
-    case m: Map[_, _] => m.map { case (k, v) => k.toString -> toJavaStructure(v) }.asJava
-    case s: Seq[_]    => s.map(toJavaStructure).asJava
-    case s: Set[_]    => s.map(toJavaStructure).asJava
-    case b: Boolean   => java.lang.Boolean.valueOf(b)
-    case i: Int       => java.lang.Integer.valueOf(i)
-    case l: Long      => java.lang.Long.valueOf(l)
-    case other        => other.toString
+    case null          => null
+    case m: Map[_, _]  => m.map { case (k, v) => k.toString -> toJavaStructure(v) }.asJava
+    case s: Iterable[_] => s.map(toJavaStructure).toSeq.asJava
+    case b: Boolean    => java.lang.Boolean.valueOf(b)
+    case i: Int        => java.lang.Integer.valueOf(i)
+    case l: Long       => java.lang.Long.valueOf(l)
+    case other         => other.toString
   }
 }
 
@@ -680,7 +688,7 @@ object ControlPlaneHttpServer {
       "/control",
       (exchange: HttpExchange) => {
         val headers = exchange.getRequestHeaders.asScala.map { case (k, v) =>
-          k -> (if (v.isEmpty) "" else v.get(0))
+          k -> v.asScala.headOption.getOrElse("")
         }.toMap
         val bodyBytes = exchange.getRequestBody.readAllBytes()
         val req = ControlHttpRequest(

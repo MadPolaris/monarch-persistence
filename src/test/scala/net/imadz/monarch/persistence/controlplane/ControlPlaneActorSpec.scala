@@ -730,6 +730,24 @@ class ControlPlaneActorSpec
         )
       )
 
+      // Direct None -> Escalated60m exact boundary (elapsed == bpEscalate = 20s)
+      val hDirect = HoldId("hold-esc-direct-60m")
+      val directNow = new AtomicReference[Instant](baseTime)
+      val directCp = testKit.spawn(ControlPlaneActor(uniqueCpId("cp-bp-direct"), signer, settings, callbacks, () => directNow.get()))
+      directCp ! TrackBreakpointWaitCommand(wo1, lot1, hDirect, node1, baseTime.toEpochMilli, trackProbe.ref)
+      trackProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEntryView(wo1, lot1, hDirect, node1, baseTime.toEpochMilli, BreakpointWaitEscalationLevel.None, timerActive = true)
+      )
+      directNow.set(baseTime.plusSeconds(20))
+      directCp ! EscalateBreakpointWaitCommand(lot1, hDirect, escProbe.ref)
+      escProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEscalationResult(
+          BreakpointWaitEntryView(wo1, lot1, hDirect, node1, baseTime.toEpochMilli, BreakpointWaitEscalationLevel.Escalated60m, timerActive = false),
+          emitted = true
+        )
+      )
+      testKit.stop(directCp)
+
       // Explicit ClearBreakpointWait removes transient tracking while preserving durable level
       cp1 ! ClearBreakpointWaitCommand(lot1, h1, clearProbe.ref)
       clearProbe.receiveMessage() shouldBe true

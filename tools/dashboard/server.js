@@ -16,7 +16,7 @@ function earsStats(){const out={};let dirs=[];try{dirs=fs.readdirSync(EARS)}catc
  return out}
 function gitStatus(){try{return cp.execSync('git status --short',{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
 function recentFiles(){try{return cp.execSync(`find src -type f -mmin -30 -print0 | xargs -0 ls -lt 2>/dev/null | head -15`,{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
-function procs(){try{return cp.execSync(`ps aux | grep -E 'monarch_pipeline|agy |monarch-persistence-gate|sbt' | grep -v grep`,{timeout:5000}).toString().trim().split('\n').filter(Boolean).map(l=>l.replace(/\s+/g,' ').slice(0,180))}catch{return[]}}
+function procs(){try{const all=cp.execSync(`ps -ww -o pid,ppid,command`,{timeout:5000}).toString().trim().split('\n').slice(1).map(l=>{const m=l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);return m?{pid:+m[1],ppid:+m[2],cmd:m[3]}:null}).filter(Boolean);const root=all.find(x=>x.cmd.includes('monarch_pipeline'));const keep=new Set(root?[root.pid,root.ppid]:[]);const seed=root?root.pid:-1;let grew=true;while(grew){grew=false;for(const x of all)if((x.ppid===seed||(keep.has(x.ppid)&&x.ppid!==(root?root.ppid:-2)))&&!keep.has(x.pid)){keep.add(x.pid);grew=true}}return all.filter(x=>keep.has(x.pid)&&!x.cmd.includes('ps -ww')).map(x=>x.pid+' '+x.ppid+' '+x.cmd.replace(/\s+/g,' ').slice(0,160))}catch{return[]}}
 function data(){
  const slices=JSON.parse(read(path.join(PIPE,'slices.json'),'[]'));
  const audit=jsonl(path.join(PIPE,'logs/audit.jsonl'));
