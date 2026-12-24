@@ -18,6 +18,7 @@ TEST_PATTERN=""
 CHANGED_SINCE=""
 JOBS=""
 ALLOW_EMPTY="false"
+ALLOW_MISSING_KB="false"
 SPEC_LOCK="false"
 TCK_SCOPE=""
 EXTRA_MUTATION_ARGS=()
@@ -43,6 +44,10 @@ while [[ $# -gt 0 ]]; do
     --allow-empty)
       ALLOW_EMPTY="true"
       EXTRA_MUTATION_ARGS+=("$1")
+      shift
+      ;;
+    --allow-missing-kb)
+      ALLOW_MISSING_KB="true"
       shift
       ;;
     --spec-lock)
@@ -88,9 +93,14 @@ fail_if_grep_matches() {
   shift
   local hits
   set +e
-  hits="$(grep "$@" 2>/dev/null)"
+  hits="$(grep "$@" 2>&1)"
   local rc=$?
   set -e
+  if [[ ${rc} -gt 1 ]]; then
+    echo "FAIL [${label}]: grep error (rc=${rc}, refusing fail-open PASS):" >&2
+    echo "${hits}" >&2
+    exit 1
+  fi
   if [[ ${rc} -eq 0 && -n "${hits}" ]]; then
     echo "FAIL [${label}]: forbidden matches found:" >&2
     echo "${hits}" >&2
@@ -142,8 +152,12 @@ check_z3_signature() {
 run_z3_invariants() {
   local z3_dir="${REPO_ROOT}/../knowledge_base/monarch/z3_pilot"
   if [[ ! -d "${z3_dir}" ]]; then
-    echo "SKIP [z3]: ${z3_dir} not present"
-    return 0
+    if [[ "${ALLOW_MISSING_KB}" == "true" ]]; then
+      echo "SKIP [z3]: ${z3_dir} not present (--allow-missing-kb)"
+      return 0
+    fi
+    echo "FAIL [z3]: ${z3_dir} not found (fail-closed; pass --allow-missing-kb only in isolated CI)" >&2
+    exit 1
   fi
   if ! command -v z3 >/dev/null 2>&1; then
     echo "FAIL [z3]: z3 binary not found in PATH while ${z3_dir} exists" >&2
@@ -161,14 +175,22 @@ run_ears_slice_gate() {
   local types_file="${slice_dir}/monarch_types.json"
   local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
   if [[ ! -d "${slice_dir}" ]]; then
-    echo "SKIP [ears-slices]: ${slice_dir} not present"
-    return 0
+    if [[ "${ALLOW_MISSING_KB}" == "true" ]]; then
+      echo "SKIP [ears-slices]: ${slice_dir} not present (--allow-missing-kb)"
+      return 0
+    fi
+    echo "FAIL [ears-slices]: ${slice_dir} not found (fail-closed)" >&2
+    exit 1
   fi
   local ears_count
   ears_count="$(find "${slice_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
   if [[ "${ears_count}" == "0" ]]; then
-    echo "SKIP [ears-slices]: 0 .ears slice files under ${slice_dir}"
-    return 0
+    if [[ "${ALLOW_MISSING_KB}" == "true" ]]; then
+      echo "SKIP [ears-slices]: 0 .ears slice files under ${slice_dir} (--allow-missing-kb)"
+      return 0
+    fi
+    echo "FAIL [ears-slices]: 0 .ears slice files under ${slice_dir} (fail-closed)" >&2
+    exit 1
   fi
   if [[ ! -f "${truthsrc_bin}" ]]; then
     echo "FAIL [ears-slices]: ${truthsrc_bin} not found while ${ears_count} .ears slice files exist" >&2
@@ -199,14 +221,18 @@ run_ears_slice_gate() {
   elif [[ -n "${TCK_SCOPE}" ]]; then
     trace_args+=(--tck-scope "${TCK_SCOPE}")
   fi
-  node "${slice_dir}/verify-slice-traceability.mjs" "${trace_args[@]}"
+  node "${slice_dir}/verify-slice-traceability.mjs" ${trace_args[@]+"${trace_args[@]}"}
 }
 
 run_p0_contract_gate() {
   local p0_doc="${REPO_ROOT}/../knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md"
   if [[ ! -f "${p0_doc}" ]]; then
-    echo "SKIP [p0-contract]: ${p0_doc} not present"
-    return 0
+    if [[ "${ALLOW_MISSING_KB}" == "true" ]]; then
+      echo "SKIP [p0-contract]: ${p0_doc} not present (--allow-missing-kb)"
+      return 0
+    fi
+    echo "FAIL [p0-contract]: ${p0_doc} not found (fail-closed)" >&2
+    exit 1
   fi
   echo "=== Tier 0: P0 Contract & Event-Registry Alignment (< 0.2s) ==="
   node scripts/verify-p0-contract.mjs
@@ -234,14 +260,18 @@ run_tier0() {
 
   if [[ ${#v4_main_files[@]} -gt 0 ]]; then
     fail_if_grep_matches "v4-forbidden-business-words" \
-      -niE "recipe|wafer|foup|etch|sftp|salary|fundcode|tenant|quota|prebatch|bank|fab" \
+      -niE "\b(recipe|wafer|foup|etch|sftp|salary|fundcode|tenant|quota|prebatch|bank|fab)\b" \
       "${v4_main_files[@]}"
     fail_if_grep_matches "v4-no-private-key-leak" \
       -nE "PrivateKey|JcaAsymmetricProof\.generate" \
       "${v4_main_files[@]}"
+    fail_if_grep_matches "v4-no-in-memory-state-stores" \
+      -nE "class\s+InMemory[A-Za-z0-9_]*|extends\s+.*TestOnly[A-Za-z0-9_]*|with\s+TestOnly[A-Za-z0-9_]*" \
+      "${v4_main_files[@]}"
   else
     echo "PASS [v4-forbidden-business-words]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-private-key-leak]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-in-memory-state-stores]: 0 hits (0 v0.4 production files yet)"
   fi
 
   local v4_test_dirs=()
@@ -273,8 +303,13 @@ run_tier1() {
 }
 
 collect_v4_test_patterns() {
+  local scope_pkgs="$1" # optional space-separated list of v4 subpackages
+  local dirs=(equipment controlplane workorder lot slice)
+  if [[ -n "${scope_pkgs}" ]]; then
+    read -r -a dirs <<< "${scope_pkgs}"
+  fi
   local patterns=()
-  for d in equipment controlplane workorder lot slice; do
+  for d in "${dirs[@]}"; do
     if [[ -d "src/test/scala/net/imadz/monarch/persistence/${d}" ]]; then
       patterns+=("net.imadz.monarch.persistence.${d}.*Spec")
     fi
@@ -284,12 +319,34 @@ collect_v4_test_patterns() {
   fi
 }
 
+discover_changed_v4_packages() {
+  local base_ref="$1"
+  local pkgs=()
+  local changed_files
+  changed_files="$({ git diff --name-only "${base_ref}" 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u)"
+  for d in equipment controlplane workorder lot slice; do
+    if printf '%s\n' "${changed_files}" | grep -qE "^src/(main|test)/scala/net/imadz/monarch/persistence/${d}/"; then
+      pkgs+=("${d}")
+    fi
+  done
+  if [[ ${#pkgs[@]} -gt 0 ]]; then
+    printf '%s ' "${pkgs[@]}"
+  fi
+}
+
 run_coverage_crap_clean_test_and_mima() {
   local scope="$1" # "v4-fast" for --tier2, "full" for --tier3
   local test_cmd="test"
   if [[ "${scope}" == "v4-fast" ]]; then
+    local changed_pkgs=""
+    if [[ -n "${CHANGED_SINCE}" ]]; then
+      changed_pkgs="$(discover_changed_v4_packages "${CHANGED_SINCE}")"
+    fi
     local v4_patterns
-    v4_patterns="$(collect_v4_test_patterns)"
+    v4_patterns="$(collect_v4_test_patterns "${changed_pkgs}")"
+    if [[ -z "${v4_patterns}" ]]; then
+      v4_patterns="$(collect_v4_test_patterns "")"
+    fi
     if [[ -n "${v4_patterns}" ]]; then
       test_cmd="testOnly ${v4_patterns}"
     elif [[ "${ALLOW_EMPTY}" == "true" ]]; then
@@ -312,12 +369,22 @@ run_coverage_crap_clean_test_and_mima() {
   "${crap_cmd[@]}"
 
   echo "=== Clean Non-Instrumented Build, Test & MiMa (scope=${scope}: ${test_cmd}) ==="
+  local cp_tmp
+  cp_tmp="$(mktemp -t monarch-test-cp.XXXXXX)"
   sbt -batch "clean; ${test_cmd}; mimaReportBinaryIssues"
+  sbt -batch --error "export Test / fullClasspath" | tail -n 1 > "${cp_tmp}" || true
+  if grep -q "scala-library" "${cp_tmp}" 2>/dev/null; then
+    CACHED_TEST_CLASSPATH="$(cat "${cp_tmp}")"
+  fi
+  rm -f "${cp_tmp}"
 }
 
 run_mutation_gate() {
   local extra=("$@")
   local cmd=(node scripts/scala-mutation-gate.mjs --min-kill-rate 85 --max-compile-errors 0)
+  if [[ -n "${CACHED_TEST_CLASSPATH:-}" ]]; then
+    cmd+=(--classpath "${CACHED_TEST_CLASSPATH}")
+  fi
   if [[ -n "${JOBS}" ]]; then
     cmd+=(--jobs "${JOBS}")
   fi
@@ -350,7 +417,7 @@ case "${MODE}" in
   --tier3)
     run_tier0
     run_coverage_crap_clean_test_and_mima "full"
-    run_mutation_gate
+    run_mutation_gate --full-cross-package
     ;;
 esac
 

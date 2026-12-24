@@ -35,27 +35,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
 # =============================================================================
-# Constants & Paths
+# Constants & Paths (Anchored to Repository Root — Never CWD-Dependent)
 # =============================================================================
 
-PIPELINE_DIR = pathlib.Path(".pipeline")
+REPO_ROOT = pathlib.Path(__file__).resolve().parent
+PIPELINE_DIR = REPO_ROOT / ".pipeline"
 CONFIG_FILE = PIPELINE_DIR / "pipeline_config.json"
 SLICES_FILE = PIPELINE_DIR / "slices.json"
 SLICE_PACKET_FILE = PIPELINE_DIR / "slice_packet.md"
@@ -63,6 +67,7 @@ FEEDBACK_FILE = PIPELINE_DIR / "feedback.md"
 ROUND_FEEDBACK_DIR = PIPELINE_DIR / "round_feedback"
 RETRO_DIR = PIPELINE_DIR / "retro"
 RUNTIME_DIR = PIPELINE_DIR / "runtime"
+LOCK_FILE = RUNTIME_DIR / "pipeline.lock"
 KEY_POOL_STATE_FILE = RUNTIME_DIR / "key_pool_state.json"
 LOGS_DIR = PIPELINE_DIR / "logs"
 AUDIT_LOG_FILE = LOGS_DIR / "audit.jsonl"
@@ -71,9 +76,22 @@ GEMINI_CONFIG_FILE = pathlib.Path.home() / ".gemini" / "config" / "config.json"
 GEMINI_SETTINGS_FILE = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 _ACTIVE_SECRET_VALUES: set[str] = set()
+SECRET_REGEX_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+)
 
 STAGES_ORDER = ("specify", "code", "harden")
 VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(APPROVE|REJECT)\s*$", re.IGNORECASE)
+
+PROTECTED_HARNESS_PATHS = (
+    "monarch_pipeline.py",
+    ".pipeline/pipeline_config.json",
+    "scripts/monarch-persistence-gate.sh",
+    "scripts/scala-mutation-gate.mjs",
+    "scripts/scala-crap-gate.mjs",
+    "scripts/verify-p0-contract.mjs",
+)
 
 SINGLE_SOURCE_GUARDRAILS = [
     "AGENTS.md",
@@ -457,13 +475,81 @@ def redact_secrets(text: str, extra_secrets: Optional[list[str]] = None) -> str:
         for s in extra_secrets:
             if s and len(s) >= 8:
                 secrets.add(s)
-    if not secrets:
-        return text
     redacted = text
     for sec in sorted(secrets, key=len, reverse=True):
         if sec in redacted:
             redacted = redacted.replace(sec, "[REDACTED_API_KEY]")
+    for pat in SECRET_REGEX_PATTERNS:
+        redacted = pat.sub("[REDACTED_API_KEY]", redacted)
     return redacted
+
+
+@contextlib.contextmanager
+def acquire_pipeline_lock(enabled: bool = True) -> Iterator[None]:
+    """Exclusive non-blocking flock preventing concurrent runs or lost updates."""
+    if not enabled:
+        yield
+        return
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fh = LOCK_FILE.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.seek(0)
+            holder = lock_fh.read().strip() or "unknown pid"
+            log(
+                f"Another monarch_pipeline.py instance holds {LOCK_FILE} ({holder}). "
+                "Wait for it to exit before running mutating commands.",
+                "ERROR",
+            )
+            sys.exit(2)
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(f"pid={os.getpid()} ts={dt.datetime.now(dt.timezone.utc).isoformat()}\n")
+        lock_fh.flush()
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    if not path.exists() or not path.is_file():
+        return "MISSING"
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot_protected_files(stage_name: str) -> dict[str, str]:
+    """Capture SHA-256 of harness, gate scripts, prompts, and locked Contract TCKs before Worker runs."""
+    snap: dict[str, str] = {}
+    for rel in PROTECTED_HARNESS_PATHS:
+        p = REPO_ROOT / rel
+        if p.exists():
+            snap[rel] = sha256_file(p)
+    prompts_dir = PIPELINE_DIR / "prompts"
+    if prompts_dir.exists():
+        for pf in sorted(prompts_dir.glob("*.md")):
+            rel = str(pf.relative_to(REPO_ROOT))
+            snap[rel] = sha256_file(pf)
+    if stage_name in ("code", "harden"):
+        test_root = REPO_ROOT / "src" / "test" / "scala"
+        if test_root.exists():
+            for tck in sorted(test_root.rglob("*EarsContractSpec.scala")):
+                rel = str(tck.relative_to(REPO_ROOT))
+                snap[rel] = sha256_file(tck)
+    return snap
+
+
+def verify_protected_files_unchanged(before: dict[str, str]) -> list[str]:
+    violations: list[str] = []
+    for rel, prev_hash in before.items():
+        cur_hash = sha256_file(REPO_ROOT / rel)
+        if cur_hash != prev_hash:
+            violations.append(f"{rel} (before={prev_hash[:10]}, after={cur_hash[:10]})")
+    return violations
 
 
 def _redact_obj(obj: Any) -> Any:
@@ -596,12 +682,39 @@ def load_config() -> dict[str, Any]:
     return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
 
 
-def load_slices() -> list[dict[str, Any]]:
-    if not SLICES_FILE.exists():
-        log(f"Slices file not found at {SLICES_FILE}. Run `init` or `slice` first.", "ERROR")
-        sys.exit(2)
-    slices = json.loads(SLICES_FILE.read_text(encoding="utf-8"))
-    for s in slices:
+def validate_slices_schema(slices: Any, source_label: str = ".pipeline/slices.json") -> list[dict[str, Any]]:
+    if not isinstance(slices, list):
+        raise ValueError(f"{source_label}: root must be a JSON array")
+    seen_ids: set[str] = set()
+    for idx, s in enumerate(slices):
+        if not isinstance(s, dict):
+            raise ValueError(f"{source_label}[{idx}]: slice entry must be a JSON object")
+        sid = s.get("id")
+        title = s.get("title")
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError(f"{source_label}[{idx}]: missing non-empty string 'id'")
+        if sid in seen_ids:
+            raise ValueError(f"{source_label}[{idx}]: duplicate slice id '{sid}'")
+        seen_ids.add(sid)
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(f"{source_label}[{idx}] ({sid}): missing non-empty string 'title'")
+        valid_statuses = {
+            "pending",
+            "in_progress",
+            "awaiting_human_gate",
+            "awaiting_ring5_review",
+            "awaiting_quota",
+            "blocked",
+            "done",
+        }
+        status_val = s.get("status", "pending")
+        if status_val not in valid_statuses:
+            raise ValueError(f"{source_label}[{idx}] ({sid}): invalid 'status' {status_val!r}")
+        if "stages" in s and s["stages"] is not None:
+            if not isinstance(s["stages"], list) or not all(st in STAGES_ORDER for st in s["stages"]):
+                raise ValueError(f"{source_label}[{idx}] ({sid}): invalid 'stages' {s['stages']!r}")
+        if "depends_on" in s and not isinstance(s["depends_on"], list):
+            raise ValueError(f"{source_label}[{idx}] ({sid}): 'depends_on' must be a list")
         s.setdefault("profile", None)
         s.setdefault("slice_spec", "")
         s.setdefault("tier2_extra_args", "")
@@ -616,6 +729,32 @@ def load_slices() -> list[dict[str, Any]]:
         s.setdefault("human_signoff_log", [])
         s.setdefault("worker_sessions", {})
     return slices
+
+
+def load_slices() -> list[dict[str, Any]]:
+    if not SLICES_FILE.exists():
+        log(f"Slices file not found at {SLICES_FILE}. Run `init` or `slice` first.", "ERROR")
+        sys.exit(2)
+    try:
+        raw = json.loads(SLICES_FILE.read_text(encoding="utf-8"))
+        return validate_slices_schema(raw, str(SLICES_FILE))
+    except Exception as e:
+        log(f"Invalid slices ledger ({SLICES_FILE}): {e}", "ERROR")
+        sys.exit(2)
+
+
+def save_slice_merged(updated_slice: dict[str, Any]) -> None:
+    """Reload latest slices.json and update only the active slice to prevent lost updates."""
+    latest = load_slices() if SLICES_FILE.exists() else []
+    replaced = False
+    for i, item in enumerate(latest):
+        if item.get("id") == updated_slice.get("id"):
+            latest[i] = copy.deepcopy(updated_slice)
+            replaced = True
+            break
+    if not replaced:
+        latest.append(copy.deepcopy(updated_slice))
+    atomic_write_json(SLICES_FILE, latest)
 
 
 def resolve_profile(config: dict[str, Any], slice_obj: dict[str, Any], cli_profile: Optional[str]) -> tuple[str, dict[str, Any]]:
@@ -717,14 +856,30 @@ def git_head_short_sha() -> Optional[str]:
     return None
 
 
+def parse_git_porcelain_z(raw_out: str) -> list[str]:
+    """Parse `git status --porcelain -z` safely (handles renames & quoted/spaced paths)."""
+    paths: list[str] = []
+    entries = raw_out.split("\0")
+    i = 0
+    while i < len(entries):
+        rec = entries[i]
+        i += 1
+        if not rec or len(rec) < 4:
+            continue
+        status_xy = rec[:2]
+        path_a = rec[3:]
+        paths.append(path_a)
+        if "R" in status_xy or "C" in status_xy:
+            if i < len(entries):
+                i += 1
+    return paths
+
+
 def git_is_clean() -> bool:
-    rc, out, _, _ = run_subprocess(["git", "status", "--porcelain"], timeout_sec=15)
+    rc, out, _, _ = run_subprocess(["git", "status", "--porcelain", "-z"], timeout_sec=15)
     if rc != 0:
         return False
-    dirty = [
-        line for line in out.splitlines()
-        if line.strip() and not line[3:].startswith(".pipeline/")
-    ]
+    dirty = [p for p in parse_git_porcelain_z(out) if not p.startswith(".pipeline/")]
     return len(dirty) == 0
 
 
@@ -744,7 +899,6 @@ def _collect_untracked_manifest(repo_root: pathlib.Path, rel_scope: Optional[str
             or rel_file.endswith(".pyc")
             or "/generated_bdd/" in rel_file
             or rel_file.endswith(".feature")
-            or rel_file.endswith("monarch_pipeline.py")
         ):
             continue
         full = repo_root / rel_file
@@ -785,13 +939,16 @@ def collect_cross_repo_diff(
         return text
 
     # 1. Current code sub-repo
-    cwd = pathlib.Path.cwd().resolve()
+    cwd = REPO_ROOT
     rc_stat, stat_out, _, _ = run_subprocess(["git", "status", "--short"], timeout_sec=15)
+    rc_dstat, dstat_out, _, _ = run_subprocess(["git", "diff", "--stat", base_ref], timeout_sec=15)
     rc_diff, diff_out, _, _ = run_subprocess(["git", "diff", base_ref], timeout_sec=30)
     untracked_sub = _collect_untracked_manifest(cwd, None)
     sub_body_parts = []
     if rc_stat == 0 and stat_out.strip():
         sub_body_parts.append(f"### git status --short\n```\n{stat_out.strip()}\n```")
+    if rc_dstat == 0 and dstat_out.strip():
+        sub_body_parts.append(f"### git diff --stat {base_ref}\n```\n{dstat_out.strip()}\n```")
     if rc_diff == 0 and diff_out.strip():
         sub_body_parts.append(f"### git diff {base_ref}\n```diff\n{diff_out.strip()}\n```")
     if untracked_sub:
@@ -850,9 +1007,9 @@ def collect_cross_repo_diff(
 
 
 def git_commit_checkpoint(message: str, dry_run: bool) -> Optional[str]:
-    """Commit checkpoint STRICTLY in the current code sub-repo. Never touches extra_diff_repos."""
+    """Commit checkpoint STRICTLY in the current code sub-repo, excluding .pipeline/ and monarch_pipeline.py."""
     if dry_run:
-        log(f"[DRY-RUN] sub-repo-only git add & commit -m {message!r} (extra_diff_repos NEVER committed)", "INFO")
+        log(f"[DRY-RUN] sub-repo-only git add & commit -m {message!r} (extra_diff_repos & .pipeline/ NEVER committed)", "INFO")
         return "dry-run-sha"
     run_subprocess(
         [
@@ -861,22 +1018,16 @@ def git_commit_checkpoint(message: str, dry_run: bool) -> Optional[str]:
             "-A",
             "--",
             ".",
-            ":(exclude).pipeline/runtime",
-            ":(exclude).pipeline/logs",
-            ":(exclude).pipeline/round_feedback",
-            ":(exclude).pipeline/feedback.md",
-            ":(exclude).pipeline/slice_packet.md",
+            ":(exclude).pipeline",
+            ":(exclude)monarch_pipeline.py",
         ],
         timeout_sec=30,
     )
-    rc, out, _, _ = run_subprocess(["git", "status", "--porcelain"], timeout_sec=15)
-    staged_or_changed = [
-        l for l in out.splitlines()
-        if l.strip() and not l[3:].startswith(".pipeline/")
-    ]
-    if not staged_or_changed:
+    rc_staged, staged_out, _, _ = run_subprocess(["git", "diff", "--cached", "--name-only"], timeout_sec=15)
+    staged_files = [ln.strip() for ln in staged_out.splitlines() if ln.strip()] if rc_staged == 0 else []
+    if not staged_files:
         log(
-            "No code sub-repo changes to commit (cross-repo edits under extra_diff_repos remain uncommitted by design); keeping current HEAD.",
+            "No code sub-repo changes to commit (cross-repo edits & .pipeline/ remain uncommitted by design); keeping current HEAD.",
             "INFO",
         )
     else:
@@ -1492,15 +1643,17 @@ def run_agent(
             )
             if has_next:
                 continue
+            meta["all_slots_exhausted"] = True
+            last_result = (rc, final_text, total_elapsed, meta)
         return last_result
 
     return last_result
 
 
 def parse_verdict(output: str) -> tuple[bool, str]:
-    """Fail-closed verdict parser: checks last 5 non-empty lines for VERDICT: APPROVE|REJECT."""
+    """Fail-closed verdict parser: checks last 20 non-empty lines for VERDICT: APPROVE|REJECT."""
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
-    for ln in reversed(lines[-5:]):
+    for ln in reversed(lines[-20:]):
         m = VERDICT_RE.match(ln)
         if m:
             verdict = m.group(1).upper()
@@ -1547,7 +1700,14 @@ def run_stage(
     review_base: str = "HEAD",
     seed_feedback_text: Optional[str] = None,
     persist_cb: Optional[Any] = None,
-) -> tuple[bool, Optional[str], Optional[str]]:
+) -> tuple[str, Optional[str], Optional[str]]:
+    """Run a single pipeline stage.
+
+    Returns (outcome, commit_sha, error_or_reason) where outcome is one of:
+      - "ok": stage passed gates and Reviewer APPROVED
+      - "awaiting_quota": all auth slots are in cooldown (did NOT consume retries or block slice)
+      - "failed": circuit breaker or fatal error
+    """
     stage_cfg = profile_cfg["stages"][stage_name]
     max_retries = int(stage_cfg.get("max_retries", 3))
     gate_timeout = int(stage_cfg.get("gate_timeout_sec", 600))
@@ -1560,14 +1720,70 @@ def run_stage(
     gates: list[str] = stage_cfg.get("gates", [])
 
     guardrail_contexts = [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths]
+    snapshot_hashes = {
+        "config": sha256_file(CONFIG_FILE)[:12],
+        "guardrails": {str(p): sha256_file(p)[:12] for p in guardrail_paths},
+    }
     resume_enabled = bool(config.get("agent", {}).get("resume_worker_sessions", True))
     worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
 
     if not dry_run:
         atomic_write_text(FEEDBACK_FILE, seed_feedback_text or "")
 
+    # Optional Baseline Pre-Check (e.g. harden): run authoritative gate ONCE before Attempt 1 Worker.
+    # If already green, skip Attempt 1 Worker and jump straight to Final Reviewer; otherwise feed exact failures.
+    pre_gate_baseline = bool(stage_cfg.get("pre_gate_baseline", False))
+    pre_gate_passed_summaries: Optional[list[str]] = None
+    if pre_gate_baseline and not start_at_gate and not seed_feedback_text and gates:
+        log(
+            f"[{slice_obj['id']}:{stage_name}] Running baseline pre-gate check before Attempt 1 Worker...",
+            "INFO",
+        )
+        all_ok = True
+        pre_summaries: list[str] = []
+        for g in gates:
+            ok, g_out, g_elapsed, rendered_gate = run_gate(
+                g, slice_obj, stage_name, gate_timeout, dry_run
+            )
+            append_audit(
+                {
+                    "slice_id": slice_obj["id"],
+                    "profile": profile_name,
+                    "stage": stage_name,
+                    "phase": "pre_gate_baseline",
+                    "attempt": 0,
+                    "gate": rendered_gate,
+                    "ok": ok,
+                    "elapsed_sec": round(g_elapsed, 2),
+                },
+                dry_run=dry_run,
+            )
+            if not ok:
+                log(
+                    f"[{slice_obj['id']}:{stage_name}] Baseline pre-gate found gaps: {rendered_gate} ({g_elapsed:.1f}s) "
+                    "— seeding exact diagnostics into Attempt 1 Worker.",
+                    "INFO",
+                )
+                fb_body = f"# BASELINE PRE-GATE DIAGNOSTICS: `{rendered_gate}`\n\n```\n{g_out[-24000:]}\n```\n"
+                if not dry_run:
+                    atomic_write_text(FEEDBACK_FILE, fb_body)
+                all_ok = False
+                break
+            pre_summaries.append(f"- `{rendered_gate}`: PASS ({g_elapsed:.1f}s, baseline pre-check)")
+        if all_ok:
+            log(
+                f"[{slice_obj['id']}:{stage_name}] Baseline pre-gate ALREADY GREEN — skipping Attempt 1 Worker and jumping to Fresh Reviewer!",
+                "OK",
+            )
+            pre_gate_passed_summaries = pre_summaries
+
     for attempt in range(1, max_retries + 1):
-        if start_at_gate and attempt == 1:
+        worker_timed_out = False
+        skip_gate_run = False
+        if attempt == 1 and pre_gate_passed_summaries is not None:
+            model = "baseline-precheck-skip"
+            skip_gate_run = True
+        elif start_at_gate and attempt == 1:
             model = "handoff-existing"
             log(
                 f"[{slice_obj['id']}:{stage_name}] Attempt {attempt}/{max_retries} — "
@@ -1594,6 +1810,7 @@ def run_stage(
                 worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
                 full_worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
 
+            protected_before = {} if dry_run else snapshot_protected_files(stage_name)
             rc, worker_out, w_elapsed, w_meta = run_agent(
                 config=config,
                 model=model,
@@ -1622,6 +1839,7 @@ def run_stage(
                 "conversation_id": w_meta.get("conversation_id"),
                 "rc": rc,
                 "elapsed_sec": round(w_elapsed, 2),
+                "snapshot_hashes": snapshot_hashes,
             }
             if w_meta.get("usage"):
                 audit_rec["usage"] = w_meta["usage"]
@@ -1630,7 +1848,25 @@ def run_stage(
                 audit_rec["auth_fingerprint"] = w_meta.get("auth_fingerprint")
             append_audit(audit_rec, dry_run=dry_run)
 
+            # Enforce Worker filesystem boundary: fail-closed if harness, gates, prompts, or locked TCKs were modified
+            if not dry_run and protected_before:
+                tamper_violations = verify_protected_files_unchanged(protected_before)
+                if tamper_violations:
+                    err_msg = (
+                        "WORKER_PROTECTED_FILE_TAMPER: Worker modified protected harness/gate/locked-TCK file(s): "
+                        + ", ".join(tamper_violations)
+                    )
+                    log(f"[{slice_obj['id']}:{stage_name}] {err_msg}", "ERROR")
+                    record_round_feedback(
+                        slice_obj["id"], stage_name, attempt, "tamper_violation", model, "PROTECTED_FILE", err_msg, dry_run=dry_run
+                    )
+                    return "failed", None, err_msg
+
+            if w_meta.get("all_slots_exhausted"):
+                return "awaiting_quota", None, worker_out
+
             if rc == 124:
+                worker_timed_out = True
                 log(
                     f"[{slice_obj['id']}:{stage_name}] Worker hit timeout (rc=124) after {w_elapsed:.1f}s — "
                     "checking deterministic gates on disk before retrying (preserves completed edits)...",
@@ -1650,36 +1886,37 @@ def run_stage(
 
         # 1. Deterministic Hard Gates (Single-Source Delegation)
         gate_failed = False
-        gate_summaries: list[str] = []
-        for g in gates:
-            ok, g_out, g_elapsed, rendered_gate = run_gate(
-                g, slice_obj, stage_name, gate_timeout, dry_run
-            )
-            append_audit(
-                {
-                    "slice_id": slice_obj["id"],
-                    "profile": profile_name,
-                    "stage": stage_name,
-                    "phase": "gate",
-                    "attempt": attempt,
-                    "gate": rendered_gate,
-                    "ok": ok,
-                    "elapsed_sec": round(g_elapsed, 2),
-                },
-                dry_run=dry_run,
-            )
-            if not ok:
-                log(f"[{slice_obj['id']}:{stage_name}] Gate FAILED: {rendered_gate} ({g_elapsed:.1f}s)", "WARN")
-                fb_body = f"# GATE FAILED: `{rendered_gate}`\n\n```\n{g_out[-24000:]}\n```\n"
-                if not dry_run:
-                    atomic_write_text(FEEDBACK_FILE, fb_body)
-                record_round_feedback(
-                    slice_obj["id"], stage_name, attempt, "gate_fail", model, rendered_gate, g_out, dry_run=dry_run
+        gate_summaries: list[str] = list(pre_gate_passed_summaries) if skip_gate_run and pre_gate_passed_summaries else []
+        if not skip_gate_run:
+            for g in gates:
+                ok, g_out, g_elapsed, rendered_gate = run_gate(
+                    g, slice_obj, stage_name, gate_timeout, dry_run
                 )
-                gate_failed = True
-                break
-            log(f"[{slice_obj['id']}:{stage_name}] Gate PASSED: {rendered_gate} ({g_elapsed:.1f}s)", "OK")
-            gate_summaries.append(f"- `{rendered_gate}`: PASS ({g_elapsed:.1f}s)")
+                append_audit(
+                    {
+                        "slice_id": slice_obj["id"],
+                        "profile": profile_name,
+                        "stage": stage_name,
+                        "phase": "gate",
+                        "attempt": attempt,
+                        "gate": rendered_gate,
+                        "ok": ok,
+                        "elapsed_sec": round(g_elapsed, 2),
+                    },
+                    dry_run=dry_run,
+                )
+                if not ok:
+                    log(f"[{slice_obj['id']}:{stage_name}] Gate FAILED: {rendered_gate} ({g_elapsed:.1f}s)", "WARN")
+                    fb_body = f"# GATE FAILED: `{rendered_gate}`\n\n```\n{g_out[-24000:]}\n```\n"
+                    if not dry_run:
+                        atomic_write_text(FEEDBACK_FILE, fb_body)
+                    record_round_feedback(
+                        slice_obj["id"], stage_name, attempt, "gate_fail", model, rendered_gate, g_out, dry_run=dry_run
+                    )
+                    gate_failed = True
+                    break
+                log(f"[{slice_obj['id']}:{stage_name}] Gate PASSED: {rendered_gate} ({g_elapsed:.1f}s)", "OK")
+                gate_summaries.append(f"- `{rendered_gate}`: PASS ({g_elapsed:.1f}s)")
 
         if gate_failed:
             continue
@@ -1699,21 +1936,35 @@ def run_stage(
             if dry_run
             else collect_cross_repo_diff(config, base_ref=review_base)
         )
+        reviewer_extras: list[tuple[str, str]] = [
+            ("Slice Packet", slice_packet_text),
+            ("Deterministic Gates Passed", "\n".join(gate_summaries)),
+            ("Lean Cross-Repo Diff & Untracked Manifest", diff_text),
+        ]
+        if worker_timed_out:
+            reviewer_extras.insert(
+                1,
+                (
+                    "Worker Execution Notice [WORKER_TIMED_OUT_RC124]",
+                    "WARNING: The Worker process hit the hard timeout (rc=124) before exiting cleanly. "
+                    "Deterministic gates passed on disk, but inspect carefully for half-finished edits, "
+                    "abandoned refactors, or missing edge-case coverage.",
+                ),
+            )
         r_rc, review_out, r_elapsed, r_meta = run_agent(
             config=config,
             model=reviewer_model,
             role_prompt_path=reviewer_prompt,
             context_files=guardrail_contexts,
-            extra_sections=[
-                ("Slice Packet", slice_packet_text),
-                ("Deterministic Gates Passed", "\n".join(gate_summaries)),
-                ("Lean Cross-Repo Diff & Untracked Manifest", diff_text),
-            ],
+            extra_sections=reviewer_extras,
             log_tag=f"{slice_obj['id']}_{stage_name}_reviewer_a{attempt}",
             is_reviewer=True,
             resume_conversation_id=None,
             dry_run=dry_run,
         )
+        if r_meta.get("all_slots_exhausted"):
+            return "awaiting_quota", None, review_out
+
         approved, verdict_label = parse_verdict(review_out) if r_rc == 0 else (False, f"REVIEWER_RC_{r_rc}")
         r_audit: dict[str, Any] = {
             "slice_id": slice_obj["id"],
@@ -1726,6 +1977,7 @@ def run_stage(
             "rc": r_rc,
             "verdict": verdict_label,
             "elapsed_sec": round(r_elapsed, 2),
+            "snapshot_hashes": snapshot_hashes,
         }
         if r_meta.get("usage"):
             r_audit["usage"] = r_meta["usage"]
@@ -1742,10 +1994,10 @@ def run_stage(
                 msg = f"{prefix}({slice_obj['id']}/{stage_name}): verified"
                 sha = git_commit_checkpoint(msg, dry_run=dry_run)
                 if sha is None:
-                    return False, None, f"git commit failed at {stage_name}"
+                    return "failed", None, f"git commit failed at {stage_name}"
             if not dry_run:
                 atomic_write_text(FEEDBACK_FILE, "")
-            return True, sha, None
+            return "ok", sha, None
 
         log(f"[{slice_obj['id']}:{stage_name}] Reviewer REJECTED ({verdict_label}). Recording & feeding back...", "WARN")
         fb_body = f"# ADVERSARIAL REVIEWER REJECTED ({verdict_label})\n\n{review_out[-40000:]}\n"
@@ -1757,7 +2009,7 @@ def run_stage(
 
     reason = f"Circuit breaker tripped at stage '{stage_name}' after {max_retries} attempts. See {FEEDBACK_FILE}"
     log(f"[{slice_obj['id']}:{stage_name}] {reason}", "ERROR")
-    return False, None, reason
+    return "failed", None, reason
 
 
 def run_ring5_retrospective(
@@ -1792,13 +2044,19 @@ def run_ring5_retrospective(
         else collect_cross_repo_diff(config, base_ref=base_sha)
     )
 
+    feedback_json = json.dumps(feedback_items[-20:], indent=2, ensure_ascii=False)
+    if len(feedback_json) > 36_000:
+        feedback_json = feedback_json[-36_000:] + "\n... [TRUNCATED TO 36000 CHARS]"
     feedback_markdown = (
-        json.dumps(feedback_items, indent=2, ensure_ascii=False)
+        feedback_json
         if feedback_items
         else "(0 gate/reviewer failures recorded during this 3-stage round; focus on latent risks, assertion strength, and workflow/tooling efficiency.)"
     )
+    audit_json = json.dumps(audit_items[-60:], indent=2, ensure_ascii=False)
+    if len(audit_json) > 20_000:
+        audit_json = audit_json[-20_000:] + "\n... [TRUNCATED TO 20000 CHARS]"
     audit_markdown = (
-        json.dumps(audit_items, indent=2, ensure_ascii=False)
+        audit_json
         if audit_items
         else "(no audit records yet / dry-run)"
     )
@@ -1858,7 +2116,12 @@ def run_ring5_retrospective(
             f"- **Accumulated Cross-Stage Feedback Count**: {len(feedback_items)}\n"
             f"- **Status**: Awaiting Human Discussion & Tooling/Gate/Skill Sign-Off\n\n---\n\n"
         )
-        atomic_write_text(report_path, header + retro_out.strip() + "\n")
+        full_report = header + retro_out.strip() + "\n"
+        if report_path.exists():
+            ts_arch = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            archive_path = RETRO_DIR / f"{safe_id}_ring5_attribution_{ts_arch}.md"
+            shutil.copy2(report_path, archive_path)
+        atomic_write_text(report_path, full_report)
         log(f"[{slice_obj['id']}:ring5_retro] Proposal saved to {report_path} ({elapsed:.1f}s).", "OK")
 
     return True, report_path, len(feedback_items), None
@@ -1906,54 +2169,71 @@ def cmd_slice(args: argparse.Namespace) -> None:
     prompt_file = pathlib.Path(slicer_cfg["prompt_file"])
     guardrail_paths = resolve_guardrail_paths(slicer_cfg)
 
-    log(f"Launching Slicer ({model}) on {spec_path} (focus: {args.focus})...", "STAGE")
-    rc, out, elapsed, _ = run_agent(
-        config=config,
-        model=model,
-        role_prompt_path=prompt_file,
-        context_files=[("Baseline / Execution Plan", spec_path)]
-        + [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths],
-        extra_sections=[("Target Wave / Focus", args.focus)],
-        log_tag="slicer",
-        is_reviewer=True,
-        dry_run=args.dry_run,
-    )
-    if args.dry_run:
-        return
-    if rc != 0:
-        log(f"Slicer failed (rc={rc}):\n{out[-2000:]}", "ERROR")
-        sys.exit(1)
+    with acquire_pipeline_lock(enabled=not args.dry_run):
+        log(f"Launching Slicer ({model}) on {spec_path} (focus: {args.focus})...", "STAGE")
+        rc, out, elapsed, _ = run_agent(
+            config=config,
+            model=model,
+            role_prompt_path=prompt_file,
+            context_files=[("Baseline / Execution Plan", spec_path)]
+            + [(f"Single-Source Guardrail ({p})", p) for p in guardrail_paths],
+            extra_sections=[("Target Wave / Focus", args.focus)],
+            log_tag="slicer",
+            is_reviewer=True,
+            dry_run=args.dry_run,
+        )
+        if args.dry_run:
+            return
+        if rc != 0:
+            log(f"Slicer failed (rc={rc}):\n{out[-2000:]}", "ERROR")
+            sys.exit(1)
 
-    m = re.search(r"```json\s*(\[.*?\])\s*```", out, re.DOTALL)
-    raw_json = m.group(1) if m else out.strip()
-    try:
-        parsed = json.loads(raw_json)
-        if not isinstance(parsed, list):
-            raise ValueError("Expected a JSON array of slices")
-        for s in parsed:
-            s.setdefault("profile", config.get("default_profile", "scala-persistence"))
-            s.setdefault("status", "pending")
-            s.setdefault("depends_on", [])
-            s.setdefault("slice_spec", "")
-            s.setdefault("tier2_extra_args", "")
-            s.setdefault("slice_start_sha", None)
-            s.setdefault("completed_stages", [])
-            s.setdefault("approved_gates", [])
-            s.setdefault("pending_human_gate", None)
-            s.setdefault("retro_report", None)
-            s.setdefault("round_feedback_count", 0)
-            s.setdefault("last_commit", None)
-            s.setdefault("blocked_reason", None)
-            s.setdefault("human_signoff_log", [])
-    except Exception as e:
-        raw_out_path = RUNTIME_DIR / "slicer_raw_output.txt"
-        atomic_write_text(raw_out_path, out)
-        log(f"Failed to parse Slicer JSON ({e}). Raw output saved to {raw_out_path}", "ERROR")
-        sys.exit(1)
+        m = re.search(r"```json\s*(\[.*\])\s*```", out, re.DOTALL)
+        raw_json = m.group(1) if m else out.strip()
+        try:
+            if not m:
+                start_idx = raw_json.find("[")
+                if start_idx >= 0:
+                    parsed, _ = json.JSONDecoder().raw_decode(raw_json, start_idx)
+                else:
+                    parsed = json.loads(raw_json)
+            else:
+                parsed = json.loads(raw_json)
+            if not isinstance(parsed, list):
+                raise ValueError("Expected a JSON array of slices")
+            for s in parsed:
+                if not isinstance(s, dict):
+                    raise ValueError("Each slice entry must be a JSON object")
+                s.setdefault("profile", config.get("default_profile", "scala-persistence"))
+                s.setdefault("status", "pending")
+                s.setdefault("depends_on", [])
+                s.setdefault("slice_spec", "")
+                s.setdefault("tier2_extra_args", "")
+                s.setdefault("slice_start_sha", None)
+                s.setdefault("completed_stages", [])
+                s.setdefault("approved_gates", [])
+                s.setdefault("pending_human_gate", None)
+                s.setdefault("retro_report", None)
+                s.setdefault("round_feedback_count", 0)
+                s.setdefault("last_commit", None)
+                s.setdefault("blocked_reason", None)
+                s.setdefault("human_signoff_log", [])
+            validate_slices_schema(parsed)
+        except Exception as e:
+            raw_out_path = RUNTIME_DIR / "slicer_raw_output.txt"
+            atomic_write_text(raw_out_path, out)
+            log(f"Failed to parse/validate Slicer JSON ({e}). Raw output saved to {raw_out_path}", "ERROR")
+            sys.exit(1)
 
-    atomic_write_json(SLICES_FILE, parsed)
-    log(f"Generated {len(parsed)} slices in {SLICES_FILE} ({elapsed:.1f}s).", "OK")
-    log("HUMAN GATE: Review & approve .pipeline/slices.json before running `run`.", "GATE")
+        if SLICES_FILE.exists():
+            ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = RUNTIME_DIR / f"slices.json.bak.{ts}"
+            atomic_write_text(backup_path, SLICES_FILE.read_text(encoding="utf-8"))
+            log(f"Backed up existing slices.json to {backup_path}", "INFO")
+
+        atomic_write_json(SLICES_FILE, parsed)
+        log(f"Generated {len(parsed)} slices in {SLICES_FILE} ({elapsed:.1f}s).", "OK")
+        log("HUMAN GATE: Review & approve .pipeline/slices.json before running `run`.", "GATE")
 
 
 def cmd_key_status(args: argparse.Namespace) -> None:
@@ -2036,7 +2316,15 @@ def cmd_auth_mode(args: argparse.Namespace) -> None:
             sys.exit(2)
 
     _swap_config_pair(GEMINI_CONFIG_FILE, target_suffix, backup_suffix)
-    _swap_config_pair(GEMINI_SETTINGS_FILE, target_suffix, backup_suffix)
+    try:
+        _swap_config_pair(GEMINI_SETTINGS_FILE, target_suffix, backup_suffix)
+    except Exception as exc:
+        log(f"settings.json swap failed ({exc}); rolling back config.json swap.", "ERROR")
+        try:
+            _swap_config_pair(GEMINI_CONFIG_FILE, backup_suffix, target_suffix)
+        except Exception as rb_exc:
+            log(f"CRITICAL: config.json rollback also failed ({rb_exc}); inspect ~/.gemini/config/ manually.", "ERROR")
+        sys.exit(2)
     new_mode, _ = detect_gemini_config_mode()
     log(
         f"Switched Gemini CLI disk auth mode: {mode} -> {new_mode} "
@@ -2065,108 +2353,126 @@ def cmd_status(_args: argparse.Namespace) -> None:
 
 
 def cmd_approve(args: argparse.Namespace) -> None:
-    slices = load_slices()
-    target: Optional[dict[str, Any]] = None
-    for s in slices:
-        if s["id"] == args.slice_id:
-            target = s
-            break
-    if target is None:
-        log(f"Slice '{args.slice_id}' not found.", "ERROR")
-        sys.exit(2)
+    with acquire_pipeline_lock(enabled=True):
+        slices = load_slices()
+        target: Optional[dict[str, Any]] = None
+        for s in slices:
+            if s["id"] == args.slice_id:
+                target = s
+                break
+        if target is None:
+            log(f"Slice '{args.slice_id}' not found.", "ERROR")
+            sys.exit(2)
 
-    gate = target.get("pending_human_gate")
-    if target["status"] not in ("awaiting_human_gate", "awaiting_ring5_review") or not gate:
-        log(
-            f"Slice '{args.slice_id}' is not paused at a human gate (status={target['status']}, pending_human_gate={gate}).",
-            "ERROR",
+        gate = target.get("pending_human_gate")
+        if target["status"] not in ("awaiting_human_gate", "awaiting_ring5_review") or not gate:
+            log(
+                f"Slice '{args.slice_id}' is not paused at a human gate (status={target['status']}, pending_human_gate={gate}).",
+                "ERROR",
+            )
+            sys.exit(2)
+
+        approved = list(target.get("approved_gates", []))
+        if gate not in approved:
+            approved.append(gate)
+        target["approved_gates"] = approved
+        target["pending_human_gate"] = None
+        target.setdefault("human_signoff_log", []).append(
+            {
+                "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "gate": gate,
+                "note": args.note or "Approved by human operator",
+            }
         )
-        sys.exit(2)
 
-    approved = list(target.get("approved_gates", []))
-    if gate not in approved:
-        approved.append(gate)
-    target["approved_gates"] = approved
-    target["pending_human_gate"] = None
-    target.setdefault("human_signoff_log", []).append(
-        {
-            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "gate": gate,
-            "note": args.note or "Approved by human operator",
-        }
-    )
+        slice_stages = list(target.get("stages") or STAGES_ORDER)
+        completed = list(target.get("completed_stages", []))
+        remaining_stages = [st for st in slice_stages if st not in completed]
 
-    slice_stages = list(target.get("stages") or STAGES_ORDER)
-    completed = list(target.get("completed_stages", []))
-    remaining_stages = [st for st in slice_stages if st not in completed]
+        if gate == "ring5_retro" or (not remaining_stages and "harden" not in slice_stages):
+            target["status"] = "done"
+            next_hint = "Slice marked DONE. Run `python3 monarch_pipeline.py run` to continue to downstream slices."
+        else:
+            target["status"] = "pending"
+            next_hint = f"Stage '{gate}' human gate approved. Run `python3 monarch_pipeline.py run --slice-id {args.slice_id}` to proceed."
 
-    if gate == "ring5_retro" or (not remaining_stages and "harden" not in slice_stages):
-        target["status"] = "done"
-        next_hint = "Slice marked DONE. Run `python3 monarch_pipeline.py run` to continue to downstream slices."
-    else:
-        target["status"] = "pending"
-        next_hint = f"Stage '{gate}' human gate approved. Run `python3 monarch_pipeline.py run --slice-id {args.slice_id}` to proceed."
-
-    atomic_write_json(SLICES_FILE, slices)
-    append_audit(
-        {
-            "slice_id": args.slice_id,
-            "stage": gate,
-            "phase": "human_approve",
-            "note": args.note or "",
-            "new_status": target["status"],
-        },
-        dry_run=False,
-    )
-    log(f"Approved gate '{gate}' for slice '{args.slice_id}'. {next_hint}", "OK")
+        save_slice_merged(target)
+        append_audit(
+            {
+                "slice_id": args.slice_id,
+                "stage": gate,
+                "phase": "human_approve",
+                "note": args.note or "",
+                "new_status": target["status"],
+            },
+            dry_run=False,
+        )
+        log(f"Approved gate '{gate}' for slice '{args.slice_id}'. {next_hint}", "OK")
 
 
 def cmd_unblock(args: argparse.Namespace) -> None:
-    slices = load_slices()
-    found = False
-    for s in slices:
-        if s["id"] == args.slice_id:
-            s["status"] = "pending"
-            s["blocked_reason"] = None
-            s["pending_human_gate"] = None
-            if args.reset_stages:
-                s["completed_stages"] = []
-                s["approved_gates"] = []
-            if args.reset_base_sha:
-                s["slice_start_sha"] = None
-            if args.reset_sessions:
-                s["worker_sessions"] = {}
-            found = True
-            break
-    if not found:
-        log(f"Slice '{args.slice_id}' not found.", "ERROR")
-        sys.exit(2)
-    atomic_write_json(SLICES_FILE, slices)
-    log(f"Unblocked slice '{args.slice_id}' (status -> pending).", "OK")
+    with acquire_pipeline_lock(enabled=True):
+        slices = load_slices()
+        target: Optional[dict[str, Any]] = None
+        for s in slices:
+            if s["id"] == args.slice_id:
+                target = s
+                break
+        if target is None:
+            log(f"Slice '{args.slice_id}' not found.", "ERROR")
+            sys.exit(2)
+        if target.get("status") == "done" and not getattr(args, "force", False):
+            log(
+                f"Refusing to unblock DONE slice '{args.slice_id}' without --force "
+                "(protects completed slices from accidental reset).",
+                "ERROR",
+            )
+            sys.exit(2)
+        target["status"] = "pending"
+        target["blocked_reason"] = None
+        target["pending_human_gate"] = None
+        if args.reset_stages:
+            target["completed_stages"] = []
+            target["approved_gates"] = []
+            target["last_commit"] = None
+            target["retro_report"] = None
+            target["round_feedback_count"] = 0
+        if args.reset_base_sha:
+            target["slice_start_sha"] = None
+        if args.reset_sessions:
+            target["worker_sessions"] = {}
+        save_slice_merged(target)
+        log(f"Unblocked slice '{args.slice_id}' (status -> pending).", "OK")
 
 
 def cmd_retro(args: argparse.Namespace) -> None:
-    config = load_config()
-    slices = load_slices()
-    target = next((s for s in slices if s["id"] == args.slice_id), None)
-    if target is None:
-        log(f"Slice '{args.slice_id}' not found.", "ERROR")
-        sys.exit(2)
-    profile_name, _ = resolve_profile(config, target, args.profile)
-    packet = render_slice_packet(target, profile_name, dry_run=args.dry_run)
-    ok, report_path, fb_count, err = run_ring5_retrospective(
-        target, profile_name, config, packet, dry_run=args.dry_run
-    )
-    if not ok:
-        log(f"Retrospective failed: {err}", "ERROR")
-        sys.exit(1)
-    if not args.dry_run and report_path is not None:
-        target["retro_report"] = str(report_path)
-        target["round_feedback_count"] = fb_count
-        atomic_write_json(SLICES_FILE, slices)
+    with acquire_pipeline_lock(enabled=not args.dry_run):
+        config = load_config()
+        slices = load_slices()
+        target = next((s for s in slices if s["id"] == args.slice_id), None)
+        if target is None:
+            log(f"Slice '{args.slice_id}' not found.", "ERROR")
+            sys.exit(2)
+        profile_name, _ = resolve_profile(config, target, args.profile)
+        packet = render_slice_packet(target, profile_name, dry_run=args.dry_run)
+        ok, report_path, fb_count, err = run_ring5_retrospective(
+            target, profile_name, config, packet, dry_run=args.dry_run
+        )
+        if not ok:
+            log(f"Retrospective failed: {err}", "ERROR")
+            sys.exit(1)
+        if not args.dry_run and report_path is not None:
+            target["retro_report"] = str(report_path)
+            target["round_feedback_count"] = fb_count
+            save_slice_merged(target)
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    with acquire_pipeline_lock(enabled=not args.dry_run):
+        _cmd_run_locked(args)
+
+
+def _cmd_run_locked(args: argparse.Namespace) -> None:
     config = load_config()
     slices = load_slices()
     working_slices = copy.deepcopy(slices) if args.dry_run else slices
@@ -2184,10 +2490,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         elif is_git_repo() and not git_is_clean():
             log("Git working tree is dirty in current sub-repo. Commit or stash changes before running pipeline.", "ERROR")
             sys.exit(2)
-
-    def persist_slices() -> None:
-        if not args.dry_run:
-            atomic_write_json(SLICES_FILE, working_slices)
 
     done_ids = {s["id"] for s in working_slices if s["status"] == "done"}
 
@@ -2207,6 +2509,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         if s["status"] == "blocked":
             log(f"Slice {s['id']} is BLOCKED ({s.get('blocked_reason')}). Fix & run `unblock {s['id']}`.", "ERROR")
             sys.exit(1)
+        if s["status"] == "awaiting_quota":
+            log(f"Resuming slice {s['id']} from awaiting_quota...", "INFO")
+
+        def persist_slices(current_slice: dict[str, Any] = s) -> None:
+            if not args.dry_run:
+                save_slice_merged(current_slice)
 
         missing_deps = set(s.get("depends_on", [])) - done_ids
         if missing_deps:
@@ -2278,7 +2586,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 pending_start_at_gate = False
                 pending_seed_feedback = None
 
-                ok, sha, err = run_stage(
+                outcome, sha, err = run_stage(
                     slice_obj=s,
                     profile_name=profile_name,
                     profile_cfg=profile_cfg,
@@ -2292,7 +2600,17 @@ def cmd_run(args: argparse.Namespace) -> None:
                     seed_feedback_text=stage_seed_feedback,
                     persist_cb=persist_slices,
                 )
-                if not ok:
+                if outcome == "awaiting_quota":
+                    s["status"] = "awaiting_quota"
+                    s["blocked_reason"] = err
+                    persist_slices()
+                    log(
+                        f"[{s['id']}:{stage_name}] PAUSED (awaiting_quota): {err}\n"
+                        f"  Check `python3 monarch_pipeline.py key-status` and re-run `python3 monarch_pipeline.py run --slice-id {s['id']}` once a slot cools down.",
+                        "WARN",
+                    )
+                    sys.exit(3)
+                if outcome != "ok":
                     s["status"] = "blocked"
                     s["blocked_reason"] = err
                     persist_slices()
@@ -2425,7 +2743,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_unblock = sub.add_parser("unblock", help="Reset a blocked slice back to pending after manual fix")
     p_unblock.add_argument("slice_id", help="Slice ID to unblock (e.g. W2b1-01)")
-    p_unblock.add_argument("--reset-stages", action="store_true", help="Also clear completed_stages and approved_gates")
+    p_unblock.add_argument("--force", action="store_true", help="Allow unblocking a DONE slice (dangerous)")
+    p_unblock.add_argument("--reset-stages", action="store_true", help="Also clear completed_stages, approved_gates, last_commit, retro_report")
     p_unblock.add_argument("--reset-base-sha", action="store_true", help="Also clear slice_start_sha so next run captures fresh HEAD")
     p_unblock.add_argument("--reset-sessions", action="store_true", help="Also clear saved persistent worker conversation IDs")
 
@@ -2465,6 +2784,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    os.chdir(REPO_ROOT)
     parser = build_parser()
     args = parser.parse_args()
     handlers = {

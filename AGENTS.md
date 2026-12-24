@@ -8,7 +8,7 @@
 - **Slice Packet 喂料**：每次只做一个授权波次切片（严禁越波），开工仅加载 3 样：① 本切片 `REQ-*`；② 相关 `F-01..F-13` 反驳禁区；③ 目标源码路径。遵循 F-04/P6 真单轨退场节奏（未授权波次不得提前改造或误删旧轨）。
 
 ## 1. 绝对红线（运行时层，违背即 FAIL）
-1. **零阻塞与零退役概念**：全仓 `src/main/scala/` 严禁出现 `Await.result` / `Await.ready`、`FeederCredit`、`LotAPlusState`。
+1. **零阻塞、零退役概念与分布式 ES 纯净性**：全仓 `src/main/scala/` 严禁出现 `Await.result` / `Await.ready`、`FeederCredit`、`LotAPlusState`，严禁出现非事件溯源内存态存储（`class InMemory*` / `with TestOnly*`，内存替身仅允许位于 `src/test/scala/`，`R-15`）。
 2. **纯净度与设备区零耦合**：
    - 所有 v0.4 生产文件严禁出现 12 个业务禁词：`recipe|wafer|foup|etch|sftp|salary|fundcode|tenant|quota|prebatch|bank|fab`（随各波旧轨退场，Wave 2c 扩展至全仓 = 0）；
    - `src/main/scala/net/imadz/monarch/persistence/equipment/`（含 `EquipmentHost` / `EquipmentManager`）严禁出现任何 `breakpoint` / `singlestep` 概念（F-13）。
@@ -54,3 +54,5 @@
 - **`R-11`（Codec 零值样例盲区禁令）**：所有 `*SerializerSpec` 事件与快照往返样例**严禁**使用类型零值（`0`/`0L`/`false`/`None`/`Vector.empty`），每个带参字段必须填非零、非空、互相区分的哨兵值，杜绝丢字段撞默认值假绿。
 - **`R-12`（ES 持久/瞬态分离与过期 `GEN|v1` 防鬼魂扇出）**：`monarch_types.json` 显式区分 `persistence: "durable" | "transient"`（瞬态含 `resetValue`）；重启恢复禁止复活已过期 `GEN|v1` 历史扇出，`stillLive.isEmpty` 同步恢复 `admissionMode = Open`，扇出中途遇 `TOKEN_EXPIRED` 立即取消无效周期重试，唤醒追平不盲发过期 proof。
 - **`R-13`（一次性定时器时钟偏差重挂 + 1 拒因 1 Rule ID + 4 步锁定 Contract TCK）**：内部一次性定时器（`*TimerTick`）若遇墙钟/单调钟偏差提前触发（`elapsed < threshold`）必须自动重挂严禁静默丢弃；已 `heldForVerification` 批次禁止经 `AccountPrepareFailed` 绕过查证冻结释容；Wave 2b1+ 强制 `--strict-reject-branches` 并以 `--scala-mode contract-trait` 锁定 4 步可执行 `*EarsContractSpec.scala` 替代弱注释贴签。
+- **`R-14`（EARS 全维度守卫无静默投影 + 门禁零硬编码白名单 + 单字段扰动表）**：EARS 切片严禁静默省略 `REQ-*`/P0/`monarch-core` 中的任何守卫维度（如 `bytes`/`amountMinor`/身份匹配/非负总量），Spec Reviewer 强制做维度与身份核对；多字段并行守卫（`>= 3` 字段）单测必含单字段扰动表；门禁脚本与变异测试严禁硬编码实体/套件白名单。
+- **`R-15`（分布式 ES 铁律：生产代码零非 ES 内存态存储）**：Monarch 为分布式系统，`src/main/scala/` 严禁定义 `class InMemory*` 或 `extends/with TestOnly*` 非事件溯源内存存储（`--tier0` `v4-no-in-memory-state-stores` 静态阻断）；测试替身严格归位 `src/test/scala/`。

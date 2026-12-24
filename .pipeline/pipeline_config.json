@@ -175,6 +175,7 @@
           "max_retries": 3,
           "gate_timeout_sec": 1800,
           "human_gate": false,
+          "pre_gate_baseline": true,
           "gates": [
             "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}"
           ]
@@ -240,6 +241,7 @@
           "max_retries": 3,
           "gate_timeout_sec": 1800,
           "human_gate": false,
+          "pre_gate_baseline": true,
           "gates": [
             "./scripts/monarch-persistence-gate.sh --tier2 --changed-since {slice_start_sha} {tier2_extra_args}"
           ]

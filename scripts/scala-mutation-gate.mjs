@@ -33,46 +33,77 @@ function discoverProductionTargets(cwd) {
   return results;
 }
 
-function discoverV4Suites(cwd) {
+function discoverSuitesForSubpackage(cwd, sub) {
   const suites = [];
-  for (const sub of V4_SUBPACKAGES) {
-    const testDir = path.resolve(cwd, `src/test/scala/net/imadz/monarch/persistence/${sub}`);
-    if (!fs.existsSync(testDir)) continue;
-    const entries = fs.readdirSync(testDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith("Spec.scala")) {
-        suites.push(`net.imadz.monarch.persistence.${sub}.${entry.name.slice(0, -".scala".length)}`);
+  const testDir = path.resolve(cwd, `src/test/scala/net/imadz/monarch/persistence/${sub}`);
+  if (!fs.existsSync(testDir)) return suites;
+  const entries = fs.readdirSync(testDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.endsWith("Spec.scala")) {
+      const content = fs.readFileSync(path.join(testDir, entry.name), "utf8");
+      for (const m of content.matchAll(/^(?:final\s+)?class\s+([A-Za-z0-9_]+Spec)\b/gm)) {
+        suites.push(`net.imadz.monarch.persistence.${sub}.${m[1]}`);
       }
     }
   }
   return suites;
 }
 
-const PRIMARY_SUITE_BY_BASENAME = {
-  "EquipmentHost.scala": ["net.imadz.monarch.persistence.equipment.EquipmentHostSpec"],
-  "EquipmentHostProtocol.scala": ["net.imadz.monarch.persistence.equipment.EquipmentHostSpec"],
-  "EquipmentHostState.scala": ["net.imadz.monarch.persistence.equipment.EquipmentHostSpec"],
-  "EquipmentHostSerializer.scala": [
-    "net.imadz.monarch.persistence.equipment.EquipmentHostSerializerSpec",
-    "net.imadz.monarch.persistence.equipment.EquipmentHostSpec",
-  ],
-  "EquipmentManager.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
-  "EquipmentManagerProtocol.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
-  "EquipmentManagerState.scala": ["net.imadz.monarch.persistence.equipment.EquipmentManagerSpec"],
-  "EquipmentManagerSerializer.scala": [
-    "net.imadz.monarch.persistence.equipment.EquipmentManagerSerializerSpec",
-    "net.imadz.monarch.persistence.equipment.EquipmentManagerSpec",
-  ],
-  "ControlPlaneActor.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
-  "ControlPlaneProtocol.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
-  "ControlPlaneState.scala": ["net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec"],
-  "ControlPlaneSerializer.scala": [
-    "net.imadz.monarch.persistence.controlplane.ControlPlaneSerializerSpec",
-    "net.imadz.monarch.persistence.controlplane.ControlPlaneActorSpec",
-  ],
-  "InMemorySliceStore.scala": ["net.imadz.monarch.persistence.slice.InMemorySliceStoreSpec"],
-};
+function discoverV4Suites(cwd) {
+  const suites = [];
+  for (const sub of V4_SUBPACKAGES) {
+    suites.push(...discoverSuitesForSubpackage(cwd, sub));
+  }
+  return suites;
+}
+
+/**
+ * Dynamically resolve two-stage short-circuit suites for any production file:
+ *  - Stage 1 (primary): fast unit / serializer specs matching the file's aggregate stem in the same subpackage.
+ *  - Stage 2 (secondary): remaining suites in the same subpackage (e.g. *ContractDriverSpec).
+ *  When --full-cross-package is set (e.g. Tier 3), unrelated subpackages are also included in secondary.
+ * Zero hardcoded entity/suite whitelists!
+ */
+function resolveSuitesForMutantFile(relFile, availableSuites, fullCrossPackage) {
+  const posixPath = relFile.replace(/\\/g, "/");
+  const pkgMatch = posixPath.match(/net\/imadz\/monarch\/persistence\/([^/]+)\/([^/]+)\.scala$/);
+  if (!pkgMatch) {
+    return { primary: availableSuites, secondary: [] };
+  }
+  const sub = pkgMatch[1];
+  const baseNoExt = pkgMatch[2];
+  const pkgPrefix = `net.imadz.monarch.persistence.${sub}.`;
+  const samePkgSuites = availableSuites.filter((s) => s.startsWith(pkgPrefix));
+  const otherPkgSuites = fullCrossPackage ? availableSuites.filter((s) => !s.startsWith(pkgPrefix)) : [];
+
+  // Derive aggregate stem (e.g. WorkOrderEntity -> WorkOrder, EquipmentHostState -> EquipmentHost)
+  const stem = baseNoExt.replace(/(Entity|Actor|State|Protocol|Serializer|Routes|HttpRoutes|Settings)$/, "");
+  const isSerializer = baseNoExt.endsWith("Serializer");
+
+  const fastPrimary = [];
+  const remainingSamePkg = [];
+  for (const s of samePkgSuites) {
+    const simple = s.slice(pkgPrefix.length);
+    const isContractDriver = simple.includes("ContractDriver") || simple.includes("EarsContract");
+    const matchesStem = stem && simple.startsWith(stem);
+    if (isSerializer && simple === `${baseNoExt}Spec`) {
+      fastPrimary.unshift(s);
+    } else if (!isContractDriver && matchesStem) {
+      fastPrimary.push(s);
+    } else {
+      remainingSamePkg.push(s);
+    }
+  }
+
+  if (fastPrimary.length === 0) {
+    return { primary: samePkgSuites.length > 0 ? samePkgSuites : availableSuites, secondary: otherPkgSuites };
+  }
+  return {
+    primary: fastPrimary,
+    secondary: [...remainingSamePkg, ...otherPkgSuites],
+  };
+}
 
 function resolveGitBinary() {
   const cltGit = "/Library/Developer/CommandLineTools/usr/bin/git";
@@ -119,8 +150,9 @@ function parseArgs(argv) {
     suites: discoverV4Suites(cwd),
     classpath: null,
     scalac: null,
-    jobs: Math.max(1, Math.min(4, os.cpus().length)),
+    jobs: Math.min(6, Math.max(2, Math.floor(os.cpus().length / 2))),
     coldJvm: false,
+    fullCrossPackage: false,
     allowEmpty: false,
     minKillRate: 85,
     maxCompileErrors: 0,
@@ -139,6 +171,7 @@ function parseArgs(argv) {
     else if (arg === "--scalac" && argv[i + 1]) opts.scalac = argv[++i];
     else if (arg === "--jobs" && argv[i + 1]) opts.jobs = Math.max(1, Number(argv[++i]) || 1);
     else if (arg === "--cold-jvm") opts.coldJvm = true;
+    else if (arg === "--full-cross-package") opts.fullCrossPackage = true;
     else if (arg === "--allow-empty") opts.allowEmpty = true;
     else if (arg === "--min-kill-rate" && argv[i + 1]) opts.minKillRate = Number(argv[++i]);
     else if (arg === "--max-compile-errors" && argv[i + 1]) opts.maxCompileErrors = Number(argv[++i]);
@@ -911,7 +944,14 @@ async function main() {
         warmWorkers.push(new WarmJvmWorker(workerClassesDir, compilerCp, compileClasspath, testClasspath, cwd));
       }
 
-      const baselineResp = await warmWorkers[0].request(`BASELINE\t${opts.suites.join(",")}`);
+      const relevantSuites = new Set();
+      for (const relFile of opts.targets) {
+        const routed = resolveSuitesForMutantFile(relFile, opts.suites, opts.fullCrossPackage);
+        for (const s of routed.primary) relevantSuites.add(s);
+        for (const s of routed.secondary) relevantSuites.add(s);
+      }
+      const baselineSuites = relevantSuites.size > 0 ? Array.from(relevantSuites) : opts.suites;
+      const baselineResp = await warmWorkers[0].request(`BASELINE\t${baselineSuites.join(",")}`);
       if (!baselineResp.startsWith("BASELINE_OK")) {
         console.error(`Baseline test execution FAILED in warm JVM worker: ${baselineResp}`);
         process.exit(1);
@@ -936,12 +976,9 @@ async function main() {
             const mutatedFile = path.join(srcDir, path.basename(mutant.file));
             fs.writeFileSync(mutatedFile, mutatedSrc, "utf8");
 
-            const primaryList = (PRIMARY_SUITE_BY_BASENAME[path.basename(mutant.file)] || []).filter((s) =>
-              opts.suites.includes(s)
-            );
-            const secondaryList = opts.suites.filter((s) => !primaryList.includes(s));
-            const pCsv = primaryList.length > 0 ? primaryList.join(",") : opts.suites.join(",");
-            const sCsv = primaryList.length > 0 ? secondaryList.join(",") : "";
+            const routed = resolveSuitesForMutantFile(mutant.file, opts.suites, opts.fullCrossPackage);
+            const pCsv = routed.primary.join(",");
+            const sCsv = routed.secondary.join(",");
 
             const resp = await worker.request(`EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`);
             const tabIdx = resp.indexOf("\t");

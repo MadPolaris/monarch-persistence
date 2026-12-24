@@ -19,25 +19,11 @@ const WORKSPACE_ROOT = path.resolve(PERSISTENCE_ROOT, "..");
 
 const P0_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md");
 const TYPES_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/slice_specs/monarch_types.json");
-const HOST_STATE_PATH = path.resolve(
-  PERSISTENCE_ROOT,
-  "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostState.scala"
-);
-const MANAGER_STATE_PATH = path.resolve(
-  PERSISTENCE_ROOT,
-  "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerState.scala"
-);
-const CONTROL_PLANE_STATE_PATH = path.resolve(
-  PERSISTENCE_ROOT,
-  "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneState.scala"
-);
-const WORK_ORDER_STATE_PATH = path.resolve(
-  PERSISTENCE_ROOT,
-  "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderState.scala"
-);
+const V4_PERSISTENCE_ROOT = path.resolve(PERSISTENCE_ROOT, "src/main/scala/net/imadz/monarch/persistence");
+const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
 
-// Events explicitly scheduled for Wave 2b1 in P0 §2 (must not be fabricated in Wave 2a2 code).
-const DEFERRED_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
+// Events explicitly scheduled for Wave 2b1 in P0 §2 (auto-cleared once implemented in ControlPlaneState.scala).
+const OPTIONAL_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
 
 const AGGREGATE_PREFIX = {
   WorkOrder: "wo",
@@ -46,6 +32,32 @@ const AGGREGATE_PREFIX = {
   EquipmentHost: "host",
   ControlPlane: "cp",
 };
+
+function discoverImplementedStateFiles() {
+  const discovered = [];
+  for (const sub of V4_SUBPACKAGES) {
+    const dir = path.join(V4_PERSISTENCE_ROOT, sub);
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || !entry.name.endsWith("State.scala")) continue;
+      const aggName = entry.name.slice(0, -"State.scala".length);
+      const prefix = AGGREGATE_PREFIX[aggName];
+      if (!prefix) continue;
+      const isHost = aggName === "EquipmentHost";
+      discovered.push({
+        aggName,
+        label: entry.name,
+        scalaPath: path.join(dir, entry.name),
+        objectName: `${aggName}Event`,
+        traitRegex: isHost ? "Host[A-Za-z0-9_]*Event" : `${aggName}Event`,
+        prefix,
+        toCanonical: isHost ? canonicalHostEventName : (n) => `${prefix}.${n}.v1`,
+        optionalEvents: aggName === "ControlPlane" ? OPTIONAL_2B1_CP_EVENTS : new Set(),
+      });
+    }
+  }
+  return discovered;
+}
 
 const CANONICAL_LANES = new Set(["PHYSICAL", "JUDGMENT", "CONTROL"]);
 
@@ -165,38 +177,45 @@ function canonicalHostEventName(scalaName) {
   return `host.${stripped}.v1`;
 }
 
-function verifyCodeAggregateAlignment(label, scalaPath, objectName, traitRegex, prefix, toCanonical, registrySet, deferredSet = new Set()) {
+function verifyCodeAggregateAlignment(label, scalaPath, objectName, traitRegex, prefix, toCanonical, registrySet, optionalSet = new Set()) {
   if (!fs.existsSync(scalaPath)) {
     fail("MISSING_FILE", `${label} not found at ${scalaPath}`);
-    return 0;
+    return { count: 0, total: registrySet.size, optionalMissing: 0 };
   }
   const text = fs.readFileSync(scalaPath, "utf8");
   const scalaEvents = extractObjectScalaEvents(text, objectName, traitRegex);
   if (scalaEvents.length === 0) {
     fail("CODE_SCAN_EMPTY", `No ${objectName} case classes found in ${path.basename(scalaPath)}.`);
-    return 0;
+    return { count: 0, total: registrySet.size, optionalMissing: 0 };
   }
   const codeSet = new Set(scalaEvents.map(toCanonical));
   for (const ev of codeSet) {
     if (!registrySet.has(ev)) {
       fail("P0_MISSING_CODE_EVENT", `Scala ${objectName} maps to '${ev}', which is NOT registered in P0 §2.`);
     }
-    if (deferredSet.has(ev)) {
-      fail("P0_PREMATURE_DEFERRED_EVENT", `Scala ${objectName} defines '${ev}', which is explicitly deferred to Wave 2b1.`);
-    }
   }
+  let optionalMissing = 0;
   for (const ev of registrySet) {
-    if (!deferredSet.has(ev) && !codeSet.has(ev)) {
-      fail("P0_ORPHAN_CODE_EVENT", `P0 §2 registers '${ev}', which has no matching ${objectName} in ${path.basename(scalaPath)}.`);
+    if (!codeSet.has(ev)) {
+      if (optionalSet.has(ev)) {
+        optionalMissing++;
+      } else {
+        fail("P0_ORPHAN_CODE_EVENT", `P0 §2 registers '${ev}', which has no matching ${objectName} in ${path.basename(scalaPath)}.`);
+      }
     }
   }
-  return scalaEvents.length;
+  return { count: scalaEvents.length, total: registrySet.size, optionalMissing };
 }
 
 function main() {
   const p0Text = readRequired(P0_PATH, "P0 contract document");
-  const hostStateText = readRequired(HOST_STATE_PATH, "EquipmentHostState.scala");
-  if (!p0Text || !hostStateText) {
+  const discoveredAggs = discoverImplementedStateFiles();
+  if (!p0Text) {
+    reportAndExit();
+    return;
+  }
+  if (discoveredAggs.length === 0) {
+    fail("NO_IMPLEMENTED_AGGREGATES", `No *State.scala files discovered under ${V4_PERSISTENCE_ROOT}/{${V4_SUBPACKAGES.join(",")}}.`);
     reportAndExit();
     return;
   }
@@ -208,10 +227,7 @@ function main() {
 
   // Rule 1: One versioned event per row, strictly unique
   const seenEvents = new Map();
-  const hostRegistryEvents = new Set();
-  const areaRegistryEvents = new Set();
-  const cpRegistryEvents = new Set();
-  const woRegistryEvents = new Set();
+  const registryByPrefix = new Map();
 
   for (const row of rows) {
     const names = extractEventNames(row.eventCell);
@@ -229,10 +245,9 @@ function main() {
       } else {
         seenEvents.set(ev, row.seq);
       }
-      if (ev.startsWith("host.")) hostRegistryEvents.add(ev);
-      if (ev.startsWith("area.")) areaRegistryEvents.add(ev);
-      if (ev.startsWith("cp.")) cpRegistryEvents.add(ev);
-      if (ev.startsWith("wo.")) woRegistryEvents.add(ev);
+      const pfx = ev.split(".")[0];
+      if (!registryByPrefix.has(pfx)) registryByPrefix.set(pfx, new Set());
+      registryByPrefix.get(pfx).add(ev);
     }
 
     // Rule 4a: Canonical timeline lane vocabulary in §2
@@ -250,44 +265,23 @@ function main() {
     }
   }
 
-  // Rule 2: 1:1 coverage between Scala persistent events and P0 §2 (Host=25, Manager=7, ControlPlane=11 + 1 deferred 2b1, WorkOrder=5)
-  const hostCodeCount = verifyCodeAggregateAlignment(
-    "EquipmentHostState.scala",
-    HOST_STATE_PATH,
-    "EquipmentHostEvent",
-    "Host[A-Za-z0-9_]*Event",
-    "host",
-    canonicalHostEventName,
-    hostRegistryEvents
-  );
-  const managerCodeCount = verifyCodeAggregateAlignment(
-    "EquipmentManagerState.scala",
-    MANAGER_STATE_PATH,
-    "EquipmentManagerEvent",
-    "EquipmentManagerEvent",
-    "area",
-    (n) => `area.${n}.v1`,
-    areaRegistryEvents
-  );
-  const cpCodeCount = verifyCodeAggregateAlignment(
-    "ControlPlaneState.scala",
-    CONTROL_PLANE_STATE_PATH,
-    "ControlPlaneEvent",
-    "ControlPlaneEvent",
-    "cp",
-    (n) => `cp.${n}.v1`,
-    cpRegistryEvents,
-    DEFERRED_2B1_CP_EVENTS
-  );
-  const woCodeCount = verifyCodeAggregateAlignment(
-    "WorkOrderState.scala",
-    WORK_ORDER_STATE_PATH,
-    "WorkOrderEvent",
-    "WorkOrderEvent",
-    "wo",
-    (n) => `wo.${n}.v1`,
-    woRegistryEvents
-  );
+  // Rule 2: Auto-discovered 1:1 coverage between every implemented *State.scala and P0 §2 (zero hardcoded whitelist)
+  const aggSummaries = [];
+  for (const agg of discoveredAggs) {
+    const regSet = registryByPrefix.get(agg.prefix) || new Set();
+    const res = verifyCodeAggregateAlignment(
+      agg.label,
+      agg.scalaPath,
+      agg.objectName,
+      agg.traitRegex,
+      agg.prefix,
+      agg.toCanonical,
+      regSet,
+      agg.optionalEvents
+    );
+    const optNote = res.optionalMissing > 0 ? ` + ${res.optionalMissing} deferred 2b1` : "";
+    aggSummaries.push(`${agg.aggName}(${res.count}/${res.total - res.optionalMissing}${optNote})`);
+  }
 
   // Rule 2b: 3-way alignment with Tier-1 EARS symbol table (monarch_types.json)
   let typesAlignedCount = 0;
@@ -373,21 +367,18 @@ function main() {
     }
   }
 
-  reportAndExit(rows.length, seenEvents.size, hostCodeCount, managerCodeCount, cpCodeCount, woCodeCount, typesAlignedCount);
+  reportAndExit(rows.length, seenEvents.size, aggSummaries, typesAlignedCount);
 }
 
 function reportAndExit(
   rowCount = 0,
   eventCount = 0,
-  hostCodeEventCount = 0,
-  managerCodeEventCount = 0,
-  cpCodeEventCount = 0,
-  woCodeEventCount = 0,
+  aggSummaries = [],
   typesAlignedCount = 0
 ) {
   if (failures.length === 0) {
     console.log(
-      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, Host(${hostCodeEventCount}/25) + Manager(${managerCodeEventCount}/7) + ControlPlane(${cpCodeEventCount}/11 + 1 deferred 2b1) + WorkOrder(${woCodeEventCount}/5) & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
+      `PASS [p0-contract]: ${rowCount} rows, ${eventCount} unique versioned events, ${aggSummaries.join(" + ")} & ${typesAlignedCount} EARS types.json events aligned, canonical lanes & U-3/I-1..I-10/DTOs OK.`
     );
     process.exit(0);
   }
