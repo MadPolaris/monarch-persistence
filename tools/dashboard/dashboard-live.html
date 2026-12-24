@@ -1,42 +1,628 @@
-<!doctype html><meta charset=utf-8><title>Monarch Pipeline</title>
-<style>body{font:14px -apple-system,system-ui,sans-serif;background:#0d1626;color:#dbe4f0;margin:24px}h1{font-size:22px;color:#fff}.card{background:#111a2e;border:1px solid #26334d;border-radius:12px;padding:16px;margin:16px 0}h2{margin:0 0 10px;font-size:16px}pre{font:12px ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:0}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #26334d;padding:6px 10px;text-align:left}#stages{display:flex;gap:12px}.stage{flex:1;padding:14px;border-radius:10px;border:2px solid #334455;opacity:.5}.stage.on{border-color:#ffb020;opacity:1;background:#2a2008}</style>
-<h1 id=now>loading…</h1><div id=meta></div><div id=stages style="margin:16px 0"></div>
-<div class=card><h2>Metrics</h2><table id=metrics></table></div>
-<div class=card><h2>Running processes</h2><pre id=procs></pre></div>
-<div class=card><h2>Slice statistics</h2><table id=slices></table></div>
-<div class=card><h2>Recent events (newest first, system time)</h2><pre id=events></pre></div>
-<div class=card><h2>EARS by wave</h2><table id=ears></table></div>
-<div class=card><h2>Toolchain commits</h2><pre id=commits></pre></div>
-<div class=card><h2>Skills</h2><table id=skills></table></div>
-<div class=card><h2>Recently changed files</h2><pre id=recent></pre></div>
-<div class=card><h2>git working tree</h2><pre id=git></pre></div>
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Monarch Pipeline Dashboard</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-container": "#f59e0b",
+            "on-tertiary-container": "#8d0012",
+            "on-surface-variant": "#d8c3ad",
+            "tertiary": "#ffbcb7",
+            "surface-bright": "#31394d",
+            "on-primary-fixed": "#2a1700",
+            "inverse-on-surface": "#283044",
+            "on-tertiary-fixed": "#410004",
+            "on-secondary-fixed": "#002113",
+            "on-background": "#dae2fd",
+            "primary-fixed-dim": "#ffb95f",
+            "background": "#0b1326",
+            "on-primary-container": "#613b00",
+            "surface-container": "#171f33",
+            "surface": "#0b1326",
+            "surface-dim": "#0b1326",
+            "tertiary-fixed": "#ffdad7",
+            "inverse-surface": "#dae2fd",
+            "secondary-container": "#00a572",
+            "on-error": "#690005",
+            "inverse-primary": "#855300",
+            "outline-variant": "#534434",
+            "secondary": "#4edea3",
+            "secondary-fixed": "#6ffbbe",
+            "primary": "#ffc174",
+            "surface-container-high": "#222a3d",
+            "on-primary": "#472a00",
+            "surface-container-highest": "#2d3449",
+            "surface-container-lowest": "#060e20",
+            "on-primary-fixed-variant": "#653e00",
+            "surface-tint": "#ffb95f",
+            "error-container": "#93000a",
+            "primary-fixed": "#ffddb8",
+            "on-secondary-fixed-variant": "#005236",
+            "on-secondary": "#003824",
+            "on-tertiary-fixed-variant": "#930013",
+            "on-secondary-container": "#00311f",
+            "secondary-fixed-dim": "#4edea3",
+            "on-error-container": "#ffdad6",
+            "surface-variant": "#2d3449",
+            "on-tertiary": "#68000a",
+            "error": "#ffb4ab",
+            "surface-container-low": "#131b2e",
+            "tertiary-container": "#ff938c",
+            "outline": "#a08e7a",
+            "on-surface": "#dae2fd",
+            "tertiary-fixed-dim": "#ffb3ad"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1rem",
+            "space-md": "0.5rem",
+            "space-lg": "0.75rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.375rem"
+          },
+          "fontFamily": {
+            "label-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-lg": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .material-symbols-outlined { font-size: 16px; line-height: 1; vertical-align: middle; }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-primary-container">
+<!-- 1. Header Bar / TopNavBar -->
+<header class="sticky top-0 z-30 docked full-width bg-surface-container dark:bg-surface-container border-b border-outline-variant dark:border-outline-variant">
+<div class="flex justify-between items-center w-full px-margin h-12">
+<!-- Left: Brand + Active Slice Context + Nav -->
+<div class="flex items-center gap-4 min-w-0">
+<div class="flex items-center gap-2.5 shrink-0">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<span class="text-headline-md font-headline-md text-on-surface dark:text-on-surface tracking-tight">Monarch Pipeline Dashboard</span>
+</div>
+<div class="hidden xl:flex items-center gap-2 pl-3 border-l border-outline-variant min-w-0">
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/40 text-primary font-label-md text-label-md tabular-nums shrink-0">W2b1-02</span>
+<span class="text-body-md font-body-md text-on-surface-variant truncate">LotEntity hardening — live</span>
+</div>
+<nav class="hidden md:flex items-center gap-5 ml-4">
+<a class="border-b-2 border-primary text-primary font-label-lg text-label-lg pb-1 dark:border-primary dark:text-primary transition-colors duration-150" href="#">Overview</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface px-1.5 py-0.5 rounded-lg transition-colors duration-150" href="#">Pipelines</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface px-1.5 py-0.5 rounded-lg transition-colors duration-150" href="#">Logs</a>
+</nav>
+</div>
+<!-- Right: Live Clock + Auto-Refresh + Actions -->
+<div class="flex items-center gap-3 shrink-0">
+<div class="flex items-center gap-1.5 text-on-surface-variant font-label-md text-label-md tabular-nums">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="schedule">schedule</span>
+<span id="live-clock">--</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-secondary">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-secondary opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-secondary"></span>
+</span>
+<span>Auto-Refresh: 5s</span>
+</div>
+<button class="p-1 rounded-lg bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-primary transition-colors duration-150" id="refresh-btn" title="Manual refresh">
+<span class="material-symbols-outlined" data-icon="refresh">refresh</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Telemetry Canvas -->
+<main class="w-full px-margin py-space-lg space-y-space-lg">
+<!-- 2. Flow Diagram Row -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="grid grid-cols-1 md:grid-cols-4 gap-gutter items-stretch">
+<!-- Node 1: specify (done) -->
+<div class="relative flex flex-col justify-between bg-surface-container border border-secondary/40 rounded-lg p-space-md">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary" data-icon="check_circle">check_circle</span>
+<span class="font-label-lg text-label-lg text-on-surface">specify</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            spec_hash: 9f41c0a · 00:01:48
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-secondary bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 2: code (now) -->
+<div class="relative flex flex-col justify-between bg-surface-container-high border-2 border-primary-container rounded-lg p-space-md">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label-lg text-label-lg text-primary">code</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/50 text-primary font-label-sm text-label-sm">now</span>
+</div>
+<div class="mt-1.5 flex items-center gap-3 font-label-sm text-label-sm text-on-surface tabular-nums">
+<span>attempt: <strong class="text-primary">2</strong></span>
+<span>phase: <strong class="text-primary">gate</strong></span>
+</div>
+<div class="mt-1 font-label-sm text-label-sm text-on-surface-variant tabular-nums truncate">
+            lastEvent: ts 14:31:42 | rc: 0 | ok: true | elapsed: 42.8s
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-on-surface-variant bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 3: harden (todo) -->
+<div class="relative flex flex-col justify-between bg-surface-container border border-outline-variant rounded-lg p-space-md opacity-70">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">harden</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">todo</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-outline tabular-nums">
+            awaiting code gate pass
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-outline bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 4: ring5_retro (todo) -->
+<div class="flex flex-col justify-between bg-surface-container border border-outline-variant rounded-lg p-space-md opacity-70">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">ring5_retro</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">todo</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-outline tabular-nums">
+            awaiting harden completion
+          </div>
+</div>
+</div>
+<!-- Phase order strip -->
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant">
+<div class="flex items-center gap-2">
+<span class="text-outline">phase order:</span>
+<span>worker</span>
+<span class="text-outline">-&gt;</span>
+<span class="px-1.5 py-0.5 rounded bg-primary-container/20 border border-primary/40 text-primary font-medium">gate</span>
+<span class="text-outline">-&gt;</span>
+<span>reviewer</span>
+</div>
+<div class="tabular-nums text-outline">
+          slice: W2b1-02 · wave: wave_2b1
+        </div>
+</div>
+</section>
+<!-- 3. Two Columns: Running processes & Recently changed files | git working tree -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
+<!-- Left Column (7 cols) -->
+<div class="lg:col-span-7 flex flex-col gap-gutter">
+<!-- Running processes -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Running processes</h2>
+<span class="font-label-sm text-label-sm text-secondary tabular-nums">2 active</span>
+</div>
+<div class="space-y-1 font-label-md text-label-md tabular-nums">
+<div class="flex items-center gap-2 px-2 py-1 rounded bg-surface-container border border-outline-variant/60 overflow-x-auto whitespace-nowrap">
+<span class="text-primary shrink-0">pid 48192</span>
+<span class="text-on-surface">node scripts/gate-runner.mjs --slice W2b1-02 --attempt 2</span>
+</div>
+<div class="flex items-center gap-2 px-2 py-1 rounded bg-surface-container border border-outline-variant/60 overflow-x-auto whitespace-nowrap">
+<span class="text-primary shrink-0">pid 48204</span>
+<span class="text-on-surface">cargo test --package monarch-core --lib ears_validator</span>
+</div>
+</div>
+</div>
+<!-- Recently changed files (30 min) -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Recently changed files (30 min)</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">3 files</span>
+</div>
+<div class="divide-y divide-outline-variant/50 font-label-md text-label-md tabular-nums">
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">src/ears/validator.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:31:39</span>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">src/ears/emit.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:29:12</span>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">tests/wave_2b1_ears.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:26:04</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Right Column (5 cols): git working tree -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg flex flex-col">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">git working tree</h2>
+<span class="font-label-sm text-label-sm text-primary tabular-nums">4 dirty</span>
+</div>
+<div class="flex-1 bg-surface-container-lowest border border-outline-variant/70 rounded-lg p-space-md font-label-md text-label-md tabular-nums space-y-1.5 overflow-x-auto">
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-primary w-5 inline-block">M</span>
+<span class="text-on-surface">monarch-core/src/ears/validator.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-primary w-5 inline-block">M</span>
+<span class="text-on-surface">monarch-core/src/ears/emit.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-secondary w-5 inline-block">A</span>
+<span class="text-on-surface">monarch-core/tests/wave_2b1_ears.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-on-surface-variant w-5 inline-block">??</span>
+<span class="text-on-surface-variant">.monarch/run_state.json</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. Table: Slice statistics -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Slice statistics</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">wave_2b1 · 4 slices</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse font-label-md text-label-md tabular-nums">
+<thead>
+<tr class="border-b border-outline-variant text-on-surface-variant">
+<th class="py-1.5 pr-3 font-medium">sliceId</th>
+<th class="py-1.5 px-2 font-medium">status</th><th class="py-1.5 px-2 font-medium text-right">ears</th><th class="py-1.5 px-2 font-medium text-right">rules</th>
+<th class="py-1.5 px-2 font-medium text-right">workerRuns</th>
+<th class="py-1.5 px-2 font-medium text-right">reviewerRuns</th>
+<th class="py-1.5 px-2 font-medium text-right">gate pass/runs</th>
+<th class="py-1.5 px-2 font-medium text-right">elapsedMin</th>
+<th class="py-1.5 px-2 font-medium text-right">uncachedInput</th>
+<th class="py-1.5 px-2 font-medium text-right">cacheRead</th>
+<th class="py-1.5 px-2 font-medium text-right">output</th>
+<th class="py-1.5 px-2 font-medium text-right">timeouts</th>
+<th class="py-1.5 px-2 font-medium text-right">quota</th>
+<th class="py-1.5 pl-2 font-medium text-right">rejects</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/50">
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">W2b1-00</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2/2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">11.4</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18,420</td>
+<td class="py-1.5 px-2 text-right text-on-surface">142,800</td>
+<td class="py-1.5 px-2 text-right text-on-surface">4,110</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">W2b1-01</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">3/4</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18.7</td>
+<td class="py-1.5 px-2 text-right text-on-surface">24,190</td>
+<td class="py-1.5 px-2 text-right text-on-surface">198,450</td>
+<td class="py-1.5 px-2 text-right text-on-surface">6,320</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-primary">1</td>
+</tr>
+<tr class="bg-surface-container/60 hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-primary font-medium">W2b1-02</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/40 text-primary font-label-sm text-label-sm">in_progress</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1/2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">14.2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">21,050</td>
+<td class="py-1.5 px-2 text-right text-on-surface">164,200</td>
+<td class="py-1.5 px-2 text-right text-on-surface">5,180</td>
+<td class="py-1.5 px-2 text-right text-error font-semibold">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors opacity-70">
+<td class="py-1.5 pr-3 text-on-surface-variant font-medium">W2b1-03</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">pending</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0/0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0.0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- 5. Table: EARS by wave -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">EARS by wave</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 waves</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse font-label-md text-label-md tabular-nums">
+<thead>
+<tr class="border-b border-outline-variant text-on-surface-variant">
+<th class="py-1.5 pr-3 font-medium">wave</th>
+<th class="py-1.5 px-2 font-medium text-right">files</th>
+<th class="py-1.5 px-2 font-medium text-right">lines</th>
+<th class="py-1.5 px-2 font-medium text-right">rules</th>
+<th class="py-1.5 px-3 font-medium text-right bg-primary-container/10 text-primary border-x border-primary/20">axioms</th>
+<th class="py-1.5 px-2 font-medium text-right">reject</th>
+<th class="py-1.5 px-2 font-medium text-right">emit</th>
+<th class="py-1.5 pl-2 font-medium text-right">rulesPerFile</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/50">
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_1_5</td>
+<td class="py-1.5 px-2 text-right text-on-surface">12</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1,420</td>
+<td class="py-1.5 px-2 text-right text-on-surface">148</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">19</td>
+<td class="py-1.5 px-2 text-right text-on-surface">4</td>
+<td class="py-1.5 px-2 text-right text-secondary">144</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">12.33</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_2a1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2,190</td>
+<td class="py-1.5 px-2 text-right text-on-surface">241</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">34</td>
+<td class="py-1.5 px-2 text-right text-on-surface">7</td>
+<td class="py-1.5 px-2 text-right text-secondary">234</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">13.39</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_2a2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">21</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2,680</td>
+<td class="py-1.5 px-2 text-right text-on-surface">295</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">48</td>
+<td class="py-1.5 px-2 text-right text-on-surface">9</td>
+<td class="py-1.5 px-2 text-right text-secondary">286</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">14.05</td>
+</tr>
+<tr class="bg-surface-container/60 hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-primary font-medium">wave_2b1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">26</td>
+<td class="py-1.5 px-2 text-right text-on-surface">3,412</td>
+<td class="py-1.5 px-2 text-right text-on-surface">377</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/15 text-primary border-x border-primary/30 font-semibold">67</td>
+<td class="py-1.5 px-2 text-right text-on-surface">11</td>
+<td class="py-1.5 px-2 text-right text-secondary">366</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">14.50</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- 6. Bottom Two Columns + Recent Events Strip -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
+<!-- Left: Toolchain commits -->
+<div class="lg:col-span-7 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Toolchain commits</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant">3 repos</span>
+</div>
+<div class="space-y-2.5 font-label-md text-label-md tabular-nums">
+<div>
+<div class="text-primary font-medium mb-1">monarch-core</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-14</span>
+<span class="text-secondary">a3f9c12</span>
+<span class="text-on-surface">feat(ears): add wave_2b1 rule validator</span>
+</div>
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-14</span>
+<span class="text-secondary">8b21e04</span>
+<span class="text-on-surface">fix(gate): handle rc124 timeout exit</span>
+</div>
+</div>
+</div>
+<div>
+<div class="text-primary font-medium mb-1">monarch-persistence</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-13</span>
+<span class="text-secondary">4d90a77</span>
+<span class="text-on-surface">chore(sqlite): index sliceId on run_events</span>
+</div>
+</div>
+</div>
+<div>
+<div class="text-primary font-medium mb-1">metarch-truthsrc</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-13</span>
+<span class="text-secondary">e17c502</span>
+<span class="text-on-surface">docs(ears): freeze wave_2b1 axiom set</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Right: Skills -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Skills</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 loaded</span>
+</div>
+<div class="divide-y divide-outline-variant/50 font-label-md text-label-md tabular-nums">
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">ears-validator</span>
+<span class="text-on-surface-variant">2025-05-14 11:20</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">gate-runner</span>
+<span class="text-on-surface-variant">2025-05-14 09:45</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">slice-planner</span>
+<span class="text-on-surface-variant">2025-05-12 18:10</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">ring5-retro</span>
+<span class="text-on-surface-variant">2025-05-10 16:02</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Recent events strip -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-md">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-space-xs pb-space-xs border-b border-outline-variant/60">
+<span class="font-label-md text-label-md text-on-surface font-medium">Recent events</span>
+<span class="font-label-sm text-label-sm text-primary">no live stdout; liveness via process + file mtime + git status</span>
+</div>
+<div class="font-label-sm text-label-sm tabular-nums space-y-0.5 overflow-x-auto">
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:31:42</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">gate</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">42.8s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:28:15</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">worker</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">118.4s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:21:03</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">gate</span> · rc=<span class="text-error">124</span> · ok=<span class="text-error">false</span> · elapsed=<span class="text-on-surface">300.0s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:12:49</span> · <span class="text-on-surface">W2b1-01</span> · phase=<span class="text-on-surface">reviewer</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">64.2s</span>
+</div>
+</div>
+</section>
+</main>
 <script>
-async function upd(){try{const d=await(await fetch("/api")).json();
-const cur=d.slices.find(x=>x.status==="in_progress")||d.slices.at(-1);
-const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev.at(-1)||{};
-now.textContent="NOW "+cur.id+" "+(le.stage||"")+"/"+le.phase+" attempt "+(le.attempt??"-")+" · 上一事件 "+Math.round((Date.now()-new Date(le.ts))/60000)+" 分钟前 · "+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc));
-meta.textContent=cur.title+" · "+new Date().toLocaleTimeString([],{hour12:false});
-const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);
-stages.innerHTML=order.map((s,i)=>"<div class='stage"+(i===idx?" on":"")+"'><b>"+s+"</b><br>"+(i<idx?"done":i===idx?"● now "+le.phase+" a"+(le.attempt??"-"):"todo")+"</div>").join("");
-const rv=d.audit.filter(a=>a.phase==="reviewer"&&(a.verdict==="APPROVE"||a.verdict==="REJECT"));
-const gt=d.audit.filter(a=>a.phase==="gate"||a.phase==="pre_gate_baseline");
-const wk=d.audit.filter(a=>a.phase==="worker");
-const tok=d.audit.reduce((s,a)=>s+((a.usage&&a.usage.input_tokens)||0),0);
-const mins=d.audit.reduce((s,a)=>s+(a.elapsed_sec||0),0)/60;
-metrics.innerHTML="<tr><th>metric</th><th>value</th></tr>"
-+"<tr><td>reviewer yield</td><td>"+rv.filter(a=>a.verdict==="APPROVE").length+"/"+rv.length+"</td></tr>"
-+"<tr><td>gate pass</td><td>"+gt.filter(a=>a.ok).length+"/"+gt.length+"</td></tr>"
-+"<tr><td>worker rc=0 / timeout / quota</td><td>"+wk.filter(a=>a.rc===0).length+" / "+wk.filter(a=>a.rc===124).length+" / "+wk.filter(a=>a.rc===3).length+"</td></tr>"
-+"<tr><td>uncached input tokens</td><td>"+tok.toLocaleString()+"</td></tr>"
-+"<tr><td>total elapsed (audit)</td><td>"+Math.round(mins)+" min</td></tr>"
-+d.slices.map(s=>{const ev=d.audit.filter(a=>a.slice_id===s.id);return "<tr><td>"+s.id+" attempts/elapsed</td><td>"+ev.filter(a=>a.phase==="worker").length+" / "+Math.round(ev.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60)+" min</td></tr>"}).join("");
-procs.textContent=d.procs.join("\n")||"—";
-slices.innerHTML="<tr><th>slice</th><th>status</th><th>ears</th><th>title</th></tr>"+d.slices.map(s=>"<tr><td>"+s.id+"</td><td>"+s.status+"</td><td>"+(s.ears_files?s.ears_files.length:0)+"</td><td>"+s.title+"</td></tr>").join("");
-events.textContent=d.audit.slice(-12).reverse().map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+" "+(a.slice_id||a.log_tag||"")+" "+(a.stage||"")+"/"+a.phase+" a"+(a.attempt||"-")+" "+(a.verdict||(a.ok!=null?(a.ok?"PASS":"FAIL"):"rc="+a.rc))+" "+(a.elapsed_sec?Math.round(a.elapsed_sec)+"s":"")).join("\n");
-ears.innerHTML="<tr><th>wave</th><th>files</th><th>rules</th><th>axioms</th></tr>"+Object.entries(d.ears||{}).map(([w,v])=>"<tr><td>"+w+"</td><td>"+v.files+"</td><td>"+v.rules+"</td><td>"+v.axioms+"</td></tr>").join("");
-commits.textContent=Object.entries(d.commits||{}).flatMap(([r,cs])=>["== "+r,...cs.slice(0,8)]).join("\n");
-skills.innerHTML="<tr><th>skill</th><th>modified</th></tr>"+(d.skills||[]).map(s=>{const i=s.lastIndexOf("  ");return "<tr><td>"+s.slice(0,i)+"</td><td>"+s.slice(i+2)+"</td></tr>"}).join("");
-recent.textContent=(d.recent||[]).join("\n")||"—";
-git.textContent=d.git.join("\n")||"clean";}catch(e){now.textContent="error "+e}}
+    (function () {
+      const clockEl = document.getElementById('live-clock');
+      const refreshBtn = document.getElementById('refresh-btn');
+
+      function updateClock() {
+        const now = new Date();
+        const iso = now.toLocaleString('sv-SE',{hour12:false});
+        if (clockEl) clockEl.textContent = iso;
+      }
+
+      updateClock();
+      setInterval(updateClock, 1000);
+
+      if (refreshBtn) {
+        refreshBtn.addEventListener('click', () => {
+          updateClock();
+          refreshBtn.classList.add('border-primary', 'text-primary');
+          setTimeout(() => refreshBtn.classList.remove('border-primary', 'text-primary'), 300);
+        });
+      }
+    })();
+  </script>
+<script>
+const st=document.createElement('style');st.textContent='table{border-collapse:collapse;table-layout:fixed;width:100%}table th,table td{padding:6px 8px!important;text-align:left!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';document.head.appendChild(st);
+const F=n=>Math.round(n||0).toLocaleString();
+async function upd(){try{const d=await(await fetch('/api')).json();
+ const tb=document.querySelectorAll('tbody');
+ if(tb[0])tb[0].innerHTML=d.slices.map(s=>{const ev=d.audit.filter(a=>a.slice_id===s.id);
+  const sum=f=>ev.reduce((x,a)=>x+(f(a)||0),0);
+  return '<tr><td>'+s.id+'</td><td>'+s.status+'</td><td>'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.length)+'</td><td>'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0))+'</td><td>'+ev.filter(a=>a.phase==='worker').length+'</td><td>'+ev.filter(a=>a.phase==='reviewer').length+'</td><td>'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'/'+ev.filter(a=>a.phase==='gate').length+'</td><td>'+(sum(a=>a.elapsed_sec)/60).toFixed(1)+'</td><td>'+F(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td>'+F(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td>'+F(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td>'+ev.filter(a=>a.rc===124).length+'</td><td>'+ev.filter(a=>a.rc===3).length+'</td><td>'+ev.filter(a=>a.verdict==='REJECT').length+'</td></tr>'}).join('');
+ if(tb[1])tb[1].innerHTML=Object.entries(d.ears).filter(([w,e])=>e.files).map(([w,e])=>'<tr><td>'+w+'</td><td>'+e.files+'</td><td>'+F(e.lines)+'</td><td>'+e.rules+'</td><td>'+e.axioms+'</td><td>'+e.reject+'</td><td>'+e.emit+'</td><td>'+(e.rules/e.files).toFixed(2)+'</td></tr>').join('');
+ const cur=d.slices.find(s=>s.status==='in_progress');const le=d.audit[d.audit.length-1]||{};
+ document.title="Monarch Pipeline";
+ const h=document.querySelector('header')||document.body;
+ let bar=document.getElementById('livebar');
+ if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:10px 18px;font:500 13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ffc266;background:#0d1626;border-bottom:1px solid rgba(255,255,255,.08);letter-spacing:.01em';h.after(bar)}
+ const ago=Math.round((Date.now()-new Date(le.ts))/60000);bar.innerHTML="<b style=font-size:17px;color:#fff>NOW "+(cur?cur.id:"")+" "+(le.stage||le.log_tag||"")+"/"+le.phase+" attempt "+(le.attempt??"-")+"</b> 上一事件 "+ago+" 分钟前 · "+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc))+" · 进程 "+d.procs.length+" · dirty "+d.git.length;
+ const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
+ const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
+ bar.textContent+=' · specify per rule: '+(sm/rules).toFixed(2)+' min, '+F(su/rules)+' uncached tok';
+ const rv=d.audit.filter(a=>a.phase==='reviewer'&&(a.verdict==='APPROVE'||a.verdict==='REJECT'));
+ const ap=rv.filter(a=>a.verdict==='APPROVE').length;
+ bar.textContent+=' · yield reviewer approve '+ap+'/'+rv.length+' ('+Math.round(ap/rv.length*100)+'%)';
+  const panel=(title,lines)=>{
+   const els=[...document.querySelectorAll('div,span,h2,h3')].filter(e=>e.children.length===0&&e.textContent.trim().toLowerCase().startsWith(title.toLowerCase()));
+   if(!els.length)return;let card=els[0];
+   let hops=0;while(card&&hops<6&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
+   if(!card)return;
+   let box=card.querySelector('.live-lines');
+   if(!box){card.innerHTML='<div style="font-weight:600;margin-bottom:6px">'+title+'</div>';
+    box=document.createElement('pre');box.className='live-lines';
+    box.style.cssText='font:12px monospace;white-space:pre-wrap;color:#dbe4f0;max-height:300px;overflow:auto;margin:0';
+    card.appendChild(box)}
+   box.textContent=lines.join('\n')||'—'};
+  panel('Running processes',d.procs);
+  panel('Recently changed',d.recent);
+  panel('git working tree',d.git);
+  panel('Skills',[]);{const els=[...document.querySelectorAll('div')].filter(e=>e.children.length===0&&e.textContent.trim()==='Skills');
+   if(els.length){const card=els[0].parentElement;let t=card.querySelector('table');
+    if(!t){t=document.createElement('table');card.appendChild(t)}
+    t.innerHTML='<tr><th>skill</th><th>modified</th></tr>'+(d.skills||[]).map(s=>{const i=s.lastIndexOf('  ');return '<tr><td>'+s.slice(0,i)+'</td><td>'+s.slice(i+2)+'</td></tr>'}).join('')}}
+  panel('Toolchain commits',Object.entries(d.commits||{}).flatMap(([r,cs])=>['== '+r,...cs.slice(0,8)]));
+  panel('Recent events',d.audit.slice(-12).reverse().map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+' '+(a.slice_id||a.log_tag||')+' '+(a.stage||')+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.verdict||(a.ok!=null?(a.ok?'PASS':'FAIL'):'rc='+a.rc))+' '+(a.elapsed_sec?Math.round(a.elapsed_sec)+'s':'')));
+}catch(e){}}
 upd();setInterval(upd,5000);
 </script>
+<script>
+setInterval(async()=>{try{const d=await(await fetch("/api")).json();const cur=d.slices.find(x=>x.status==="in_progress")||d.slices[d.slices.length-1];const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);document.querySelectorAll("section .grid > div").forEach((el,i)=>{if(i>3)return;const badge=el.querySelector("span[class*=rounded-lg]");el.style.opacity=i===idx?1:0.45;el.style.filter=i===idx?String.fromCharCode(39,39):String.fromCharCode(39)+String.fromCharCode(39);el.style.filter=i<idx?"grayscale(0.8)":"none";el.style.outline=i===idx?"2px solid #ffb020":"none";if(badge)badge.textContent=i<idx?"done":i===idx?"now · "+(le.phase||"")+" a"+(le.attempt??"-"):"todo";});}catch(e){}},5000);
+</script></body></html>
