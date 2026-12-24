@@ -1,20 +1,20 @@
-<!doctype html><meta charset=utf-8><title>Monarch pipeline</title>
-<body style="font:14px ui-monospace,Menlo,monospace;background:#0d1626;color:#dbe4f0;margin:24px">
-<h1 id=now style="font-size:22px;color:#fff">loading…</h1>
-<div id=meta></div><div id=stages style="display:flex;gap:12px;margin:16px 0"></div>
-<h2>Running processes</h2><pre id=procs></pre>
-<h2>Slice statistics</h2><pre id=slices></pre>
-<h2>Recent events (newest first, system time)</h2><pre id=events></pre>
-<h2>git working tree</h2><pre id=git></pre>
+<!doctype html><meta charset=utf-8><title>Monarch Pipeline</title>
+<style>body{font:14px -apple-system,system-ui,sans-serif;background:#0d1626;color:#dbe4f0;margin:24px}h1{font-size:22px;color:#fff}.card{background:#111a2e;border:1px solid #26334d;border-radius:12px;padding:16px;margin:16px 0}h2{margin:0 0 10px;font-size:16px}pre{font:12px ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:0}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #26334d;padding:6px 10px;text-align:left}#stages{display:flex;gap:12px}.stage{flex:1;padding:14px;border-radius:10px;border:2px solid #334455;opacity:.5}.stage.on{border-color:#ffb020;opacity:1;background:#2a2008}</style>
+<h1 id=now>loading…</h1><div id=meta></div><div id=stages style="margin:16px 0"></div>
+<div class=card><h2>Running processes</h2><pre id=procs></pre></div>
+<div class=card><h2>Slice statistics</h2><table id=slices></table></div>
+<div class=card><h2>Recent events (newest first, system time)</h2><pre id=events></pre></div>
+<div class=card><h2>git working tree</h2><pre id=git></pre></div>
 <script>
 async function upd(){try{const d=await(await fetch("/api")).json();
 const cur=d.slices.find(x=>x.status==="in_progress")||d.slices.at(-1);
 const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev.at(-1)||{};
 now.textContent="NOW "+cur.id+" "+(le.stage||"")+"/"+le.phase+" attempt "+(le.attempt??"-")+" · 上一事件 "+Math.round((Date.now()-new Date(le.ts))/60000)+" 分钟前 · "+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc));
-stages.innerHTML=["specify","code","harden","ring5_retro"].map(function(s,i){var order=["specify","code","harden","ring5_retro"];var idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);var on=i===idx;return "<div style=flex:1;padding:14px;border-radius:10px;border:2px_solid_"+(on?"#ffb020":"#334455")+";opacity:"+(on?1:.45)+"><b>"+s+"</b><br>"+(i<idx?"done":on?"now "+le.phase+" a"+(le.attempt||"-"):"todo")+"</div>"}).join("");
 meta.textContent=cur.title+" · "+new Date().toLocaleTimeString([],{hour12:false});
+const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);
+stages.innerHTML=order.map((s,i)=>"<div class='stage"+(i===idx?" on":"")+"'><b>"+s+"</b><br>"+(i<idx?"done":i===idx?"● now "+le.phase+" a"+(le.attempt??"-"):"todo")+"</div>").join("");
 procs.textContent=d.procs.join("\n")||"—";
-slices.textContent=d.slices.map(s=>s.id+" "+s.status+" ears="+(s.ears_files?s.ears_files.length:0)).join("\n");
+slices.innerHTML="<tr><th>slice</th><th>status</th><th>ears</th><th>title</th></tr>"+d.slices.map(s=>"<tr><td>"+s.id+"</td><td>"+s.status+"</td><td>"+(s.ears_files?s.ears_files.length:0)+"</td><td>"+s.title+"</td></tr>").join("");
 events.textContent=d.audit.slice(-12).reverse().map(a=>new Date(a.ts).toLocaleTimeString([],{hour12:false})+" "+(a.slice_id||a.log_tag||"")+" "+(a.stage||"")+"/"+a.phase+" a"+(a.attempt||"-")+" "+(a.verdict||(a.ok!=null?(a.ok?"PASS":"FAIL"):"rc="+a.rc))+" "+(a.elapsed_sec?Math.round(a.elapsed_sec)+"s":"")).join("\n");
 git.textContent=d.git.join("\n")||"clean";}catch(e){now.textContent="error "+e}}
 upd();setInterval(upd,5000);
