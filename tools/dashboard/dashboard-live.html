@@ -606,11 +606,12 @@ async function upd(){try{const d=await(await fetch('/api')).json();
    let hops=0;while(card&&hops<6&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
    if(!card)return;
    let box=card.querySelector('.live-lines');
-   if(!box){card.innerHTML='<div style="font-weight:600;margin-bottom:6px">'+title+'</div>';
-    box=document.createElement('pre');box.className='live-lines';
-    box.style.cssText='font:12px monospace;white-space:pre-wrap;color:#dbe4f0;max-height:300px;overflow:auto;margin:0';
+   if(!box){card.innerHTML='<div style="font-weight:600;margin-bottom:6px;display:block">'+title+'</div>';
+    box=document.createElement('div');box.className='live-lines';
+    box.style.cssText='font:12px monospace;color:#dbe4f0;max-height:300px;overflow:auto';
     card.appendChild(box)}
-   box.textContent=lines.join('\n')||'—'};
+   const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+   box.innerHTML=(lines.length?lines:['—']).map(l=>l.startsWith('== ')?'<div style="font-weight:700;color:#93c5fd;margin-top:8px">'+esc(l.slice(3))+'</div>':'<div style="padding:2px 0;border-bottom:1px solid rgba(255,255,255,.05)">'+esc(l)+'</div>').join('')};
   panel('Running processes',d.procs);
   panel('Recently changed',d.recent);
   panel('git working tree',d.git);
