@@ -16,10 +16,34 @@ function earsStats(){const out={};let dirs=[];try{dirs=fs.readdirSync(EARS)}catc
  return out}
 function gitStatus(){try{return cp.execSync('git status --short',{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
 function recentFiles(){try{return cp.execSync(`find src -type f -mmin -30 -print0 | xargs -0 ls -lt 2>/dev/null | head -15`,{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
-function procs(){try{const all=cp.execSync(`ps -ww -o pid,ppid,command`,{timeout:5000}).toString().trim().split('\n').slice(1).map(l=>{const m=l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);return m?{pid:+m[1],ppid:+m[2],cmd:m[3]}:null}).filter(Boolean);const root=all.find(x=>x.cmd.includes('monarch_pipeline'));const keep=new Set(root?[root.pid,root.ppid]:[]);const seed=root?root.pid:-1;let grew=true;while(grew){grew=false;for(const x of all)if((x.ppid===seed||(keep.has(x.ppid)&&x.ppid!==(root?root.ppid:-2)))&&!keep.has(x.pid)){keep.add(x.pid);grew=true}}return all.filter(x=>keep.has(x.pid)&&!x.cmd.includes('ps -ww')).map(x=>x.pid+' '+x.ppid+' '+x.cmd.replace(/\s+/g,' ').slice(0,160))}catch{return[]}}
+function procs(){try{const all=cp.execSync(`ps -ww -o pid,ppid,command`,{timeout:5000}).toString().trim().split('\n').slice(1).map(l=>{const m=l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);return m?{pid:+m[1],ppid:+m[2],cmd:m[3]}:null}).filter(Boolean);const roots=all.filter(x=>/agy --conversation=/.test(x.cmd));const root=roots[0];const keep=new Set();roots.forEach(r=>{keep.add(r.pid)});const seed=-1;let grew=true;while(grew){grew=false;for(const x of all)if(keep.has(x.ppid)&&!keep.has(x.pid)){keep.add(x.pid);grew=true}}return all.filter(x=>keep.has(x.pid)&&!x.cmd.includes('ps -ww')).map(x=>x.pid+' '+x.ppid+' '+x.cmd.replace(/\s+/g,' ').slice(0,160))}catch{return[]}}
+function dedupeAuditUsage(audit){
+ const seen={};
+ const keys=['input_tokens','output_tokens','cache_read_tokens','thinking_tokens','total_tokens'];
+ return audit.map(a=>{
+  if(!a||!a.usage||!a.conversation_id)return a;
+  if(a.usage_is_delta===true){
+   if(a.cumulative_usage){seen[a.conversation_id]={...a.cumulative_usage}}
+   return a;
+  }
+  const pv=seen[a.conversation_id]||{};
+  const raw={...a.usage};
+  const delta={...a.usage};
+  const next={...pv};
+  for(const k of keys){
+   if(typeof raw[k]==='number'){
+    const prevVal=typeof pv[k]==='number'?pv[k]:0;
+    delta[k]=Math.max(0,raw[k]-prevVal);
+    next[k]=Math.max(raw[k],prevVal);
+   }
+  }
+  seen[a.conversation_id]=next;
+  return {...a,usage:delta,usage_is_delta:true,cumulative_usage:next};
+ });
+}
 function data(){
  const slices=JSON.parse(read(path.join(PIPE,'slices.json'),'[]'));
- const audit=jsonl(path.join(PIPE,'logs/audit.jsonl'));
+ const audit=dedupeAuditUsage(jsonl(path.join(PIPE,'logs/audit.jsonl')));
  const feedback={};for(const s of slices)feedback[s.id]=jsonl(path.join(PIPE,'round_feedback',s.id+'.jsonl')).slice(-8);
  const logs=fs.existsSync(path.join(PIPE,'logs'))?fs.readdirSync(path.join(PIPE,'logs')).filter(f=>f.endsWith('.log')).sort().slice(-6):[];
  const lock=read(path.join(PIPE,'runtime/pipeline.lock'),'').trim();
@@ -33,10 +57,10 @@ function data(){
  let newestSrc=null;try{newestSrc=cp.execSync(`find src -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}
  if(!newestSrc){try{newestSrc=cp.execSync(`find src -type f -exec stat -f '%m %N' {} + | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}}
  let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
-const sliceEars=slices.map(sl=>({id:sl.id,files:(sl.ears_files||[]).map(f=>{let rules=0,ax=0;try{for(const l of read(path.join(EARS,f),"").split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith("AX-"))ax++;else rules++}}}catch{}return{file:f,rules,axioms:ax}})}));
+const sliceEars=slices.map(sl=>({id:sl.id,files:(sl.ears_files||[]).map(f=>{let rules=0,ax=0,pred=0,rej=0,emit=0;try{const txt=read(path.join(EARS,f),"");for(const l of txt.split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith("AX-"))ax++;else rules++}if(/^\s+\w+\s+=.+\bas\b/.test(l))pred++;if(/SHALL\s+reject/.test(l))rej++;if(/\bemit\b/i.test(l))emit++}}catch{}return{file:f,rules,axioms:ax,pred,rej,emit}})}));
  return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),feedback,logs,lock,commits,skills,coverage,
   ears:earsStats(),git:gitStatus(),recent:recentFiles(),procs:procs(),
-  sliceEars,packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
+  sliceEars,improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
 const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipeline</title>
 <style>body{font:14px/1.5 -apple-system,sans-serif;background:#0d1420;color:#dbe4f0;margin:20px;max-width:1200px}
 h1{font-size:20px}h2{font-size:16px;margin-top:28px;color:#8fd0ff}table{border-collapse:collapse;width:100%}
