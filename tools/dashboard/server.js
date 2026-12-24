@@ -1,0 +1,108 @@
+// Monarch pipeline dashboard — read-only. Zero deps. node server.js [port]
+const http=require('http'),fs=require('fs'),path=require('path'),cp=require('child_process');
+const HOME=process.env.HOME, REPO=path.join(HOME,'Workspaces/mad-polaris/monarch-persistence');
+const PIPE=path.join(REPO,'.pipeline'), EARS=path.join(HOME,'Workspaces/mad-polaris/knowledge_base/monarch/slice_specs');
+const PORT=+(process.argv[2]||8737);
+const read=(p,d)=>{try{return fs.readFileSync(p,'utf8')}catch{return d}};
+const jsonl=p=>read(p,'').split('\n').filter(Boolean).map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
+function earsStats(){const out={};let dirs=[];try{dirs=fs.readdirSync(EARS)}catch{}
+ for(const d of dirs){const dir=path.join(EARS,d);if(!fs.statSync(dir).isDirectory())continue;
+  const files=fs.readdirSync(dir).filter(f=>f.endsWith('.ears')&&!f.endsWith('.zh.ears'));
+  let lines=0,rules=0,ax=0,rej=0,emit=0;
+  for(const f of files){const t=read(path.join(dir,f),'');lines+=t.split('\n').length;
+   for(const l of t.split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith('AX-'))ax++;else rules++}
+    if(/SHALL reject/.test(l))rej++;if(/SHALL emit/.test(l))emit++}}
+  out[d]={files:files.length,lines,rules,axioms:ax,reject:rej,emit}}
+ return out}
+function gitStatus(){try{return cp.execSync('git status --short',{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
+function recentFiles(){try{return cp.execSync(`find src -type f -mmin -30 -print0 | xargs -0 ls -lt 2>/dev/null | head -15`,{cwd:REPO,timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{return[]}}
+function procs(){try{return cp.execSync(`ps aux | grep -E 'monarch_pipeline|agy |monarch-persistence-gate|sbt' | grep -v grep`,{timeout:5000}).toString().trim().split('\n').filter(Boolean).map(l=>l.replace(/\s+/g,' ').slice(0,180))}catch{return[]}}
+function data(){
+ const slices=JSON.parse(read(path.join(PIPE,'slices.json'),'[]'));
+ const audit=jsonl(path.join(PIPE,'logs/audit.jsonl'));
+ const feedback={};for(const s of slices)feedback[s.id]=jsonl(path.join(PIPE,'round_feedback',s.id+'.jsonl')).slice(-8);
+ const logs=fs.existsSync(path.join(PIPE,'logs'))?fs.readdirSync(path.join(PIPE,'logs')).filter(f=>f.endsWith('.log')).sort().slice(-6):[];
+ const lock=read(path.join(PIPE,'runtime/pipeline.lock'),'').trim();
+ const commits={};
+ for(const r of ['monarch-core','monarch-persistence','metarch-truthsrc']){
+  try{commits[r]=cp.execSync(`git log --since=2026-12-20 --date=format:%m-%d --format="%ad %h %s" -40`,{cwd:path.join(HOME,'Workspaces/mad-polaris',r),timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{commits[r]=[]}}
+ const coverage=[];try{for(const f of fs.readdirSync(path.join(EARS,'wave_2b1')).filter(f=>f.endsWith('.ears')&&!f.endsWith('.zh.ears')).sort()){
+  const t=read(path.join(EARS,'wave_2b1',f),'').toLowerCase();
+  coverage.push({file:f,items:(t.match(/items/g)||[]).length,amount:(t.match(/amount/g)||[]).length})}}catch{}
+ let skills=[];try{skills=fs.readdirSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills')).filter(s=>!s.startsWith('.')).map(s=>s+'  '+fs.statSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills',s)).mtime.toISOString().slice(0,16).replace('T',' '))}catch{}
+ let newestSrc=null;try{newestSrc=cp.execSync(`find src -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}
+ if(!newestSrc){try{newestSrc=cp.execSync(`find src -type f -exec stat -f '%m %N' {} + | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}}
+ let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
+ return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),feedback,logs,lock,commits,skills,coverage,
+  ears:earsStats(),git:gitStatus(),recent:recentFiles(),procs:procs(),
+  packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
+const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipeline</title>
+<style>body{font:14px/1.5 -apple-system,sans-serif;background:#0d1420;color:#dbe4f0;margin:20px;max-width:1200px}
+h1{font-size:20px}h2{font-size:16px;margin-top:28px;color:#8fd0ff}table{border-collapse:collapse;width:100%}
+td,th{border:1px solid #2a3a52;padding:5px 8px;text-align:right}th{background:#16233a}td:first-child,th:first-child{text-align:left}
+.flow{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.node{border:2px solid #2a3a52;border-radius:8px;padding:8px 12px;background:#131f33}
+.node.done{border-color:#2e7d4f}.node.now{border-color:#ffb020;background:#3a2c10;box-shadow:0 0 12px #ffb02066}
+.node small{display:block;color:#93a7c4}pre{background:#0a0f18;padding:10px;overflow:auto;max-height:300px;font-size:12px}
+.bad{color:#ff7b72}.ok{color:#7ee2a0}.dim{color:#93a7c4}.card{background:#131f33;border:1px solid #2a3a52;border-radius:8px;padding:12px;margin:10px 0}</style>
+<h1>Monarch Pipeline 看板 <span class=dim id=now></span></h1><div id=app>加载中…</div>
+<script>
+const lt=t=>new Date(t).toLocaleString('zh-CN',{hour12:false}).slice(5);const fmt=n=>n==null?'—':Math.round(n).toLocaleString(),min=s=>s==null?'—':(s/60).toFixed(1);
+async function load(){const d=await(await fetch('/api')).json();render(d)}
+function render(d){
+ document.getElementById('now').textContent='· '+new Date(d.now).toLocaleTimeString()+' 自动刷新';
+ const cur=d.slices.find(s=>s.status==='in_progress');
+ const last=d.audit[d.audit.length-1];
+ // flow position: last audit event + what's presumably running next
+ let html='';
+ if(cur){const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};
+  const stages=['specify','code','harden','ring5_retro'];
+  html+='<div class=card><b>当前切片 '+cur.id+'</b> '+cur.title+'<div class=flow>';
+  for(const st of stages){let cls='',sub='';
+   if((cur.completed_stages||[]).includes(st)||(st==='ring5_retro'&&cur.status==='done')){cls='done';sub='完成'}
+   else if(le.stage===st){cls='now';sub='attempt '+(le.attempt||'')+' · 最近事件 '+le.phase+' '+(le.rc!=null?'rc='+le.rc:'')+(le.ok!=null?(le.ok?' 通过':' 未过'):'')}
+   html+='<div class="node '+cls+'">'+st+'<small>'+sub+'</small></div>'}
+  html+='</div><div class=dim>角色顺序：worker（specifier/coder/harden_qa）→ gate 门禁 → reviewer 审查，打回则重试。最近事件 '+JSON.stringify(le)+'</div></div>'}
+ // wave + slice progress
+ {const done=d.slices.filter(x=>x.status==='done').length;
+  html+='<div class=card><b>本波进度</b> '+done+'/'+d.slices.length+' 切片完成<div class=flow>';
+  for(const x of d.slices){const cls=x.status==='done'?'done':x.status==='in_progress'?'now':'';
+   html+='<div class="node '+cls+'">'+x.id+'<small>'+x.status+' · '+(x.completed_stages||[]).join(',')+'</small></div>'}
+  html+='</div></div>';
+  if(cur){const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};
+   const nextPhase=le.phase==='reviewer'&&le.verdict==='REJECT'?'worker 修复中':le.phase==='worker'?'gate':le.phase==='gate'&&le.ok?'reviewer':'worker';
+   const sinceMin=le.ts?Math.round((Date.now()-new Date(le.ts))/60000):null;
+   html+='<div class=card><b>'+cur.id+' 内部进度</b> 当前推定阶段：<b>'+(le.stage||'')+' / '+nextPhase+'</b>（上一事件 '+le.phase+' '+(le.verdict||(le.ok!=null?(le.ok?'通过':'未过'):''))+' 于 '+sinceMin+' 分钟前）';
+   html+='<pre>'+ev.slice(-12).map(a=>lt(a.ts)+' '+a.stage+'/'+a.phase+' attempt '+(a.attempt||'-')+' '+(a.verdict||(a.rc!=null?'rc='+a.rc:'')||(a.ok!=null?'ok='+a.ok:''))+' '+min(a.elapsed_sec)+'min').join('\n')+'</pre>';
+   html+='<span class=dim>worker 单 attempt 硬上限 20 分钟；gate 约 5 分钟；reviewer 约 4-10 分钟。阶段为按上一事件推定，audit 落盘才确认。</span></div>'}}
+ const pr=d.progress||{};const age=t=>t?Math.round((Date.now()-new Date(t))/60000)+' 分钟前':'—';
+ const ns=(pr.newestSrc||'').split(' ');const nsAge=ns[0]?Math.round((Date.now()-ns[0]*1000)/60000)+' 分钟前':'—';
+ html+='<div class=card><b>进度代理信号</b>（worker 无实时输出，靠这三个判断死活）<br>pipeline 锁：'+age(pr.lockMtime)+' · 最近 audit 事件：'+age(pr.lastAuditTs)+' · 最近源码写入：'+nsAge+' '+(ns.slice(1).join(' ')||'')+'<br><span class=dim>源码写入停滞但进程在跑 = worker 在思考/跑命令未落盘；三者全停滞且进程消失 = 已结束或卡死。worker 硬超时 1200 秒。</span></div>';
+ html+='<h2>正在跑的进程</h2><pre>'+(d.procs.join('\\n')||'无')+'</pre>';
+ html+='<h2>最近 30 分钟改动的文件（worker 的实时产出）</h2><pre>'+(d.recent.join('\\n')||'无')+'</pre>';
+ html+='<h2>git 工作区</h2><pre>'+(d.git.join('\\n')||'干净')+'</pre>';
+ // per-slice stats from audit
+ html+='<h2>每切片统计（audit 汇总）</h2><table><tr><th>切片</th><th>状态</th><th>worker 次</th><th>reviewer 次</th><th>gate 次/过</th><th>耗时 min</th><th>未缓存输入</th><th>缓存读</th><th>输出</th><th>超时/配额</th></tr>';
+ for(const s of d.slices){const ev=d.audit.filter(a=>a.slice_id===s.id);
+  const sum=(f)=>ev.reduce((x,a)=>x+(f(a)||0),0);
+  html+='<tr><td>'+s.id+'</td><td>'+s.status+'</td><td>'+ev.filter(a=>a.phase==='worker').length+'</td><td>'+ev.filter(a=>a.phase==='reviewer').length+'</td><td>'+ev.filter(a=>a.phase==='gate').length+'/'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'</td><td>'+min(sum(a=>a.elapsed_sec))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td>'+ev.filter(a=>a.rc===124).length+'/'+ev.filter(a=>a.rc===3).length+'</td></tr>'}
+ html+='</table><div class=dim>注：audit 只保留最近 80 条汇总，早期切片可能低估。</div>';
+ // ears per wave + amortized
+ html+='<h2>每波次 EARS 与规则</h2><table><tr><th>波次</th><th>EARS 文件</th><th>行</th><th>规则</th><th>axioms</th><th>reject</th><th>emit</th><th>规则/文件</th></tr>';
+ for(const [w,e] of Object.entries(d.ears))html+='<tr><td>'+w+'</td><td>'+e.files+'</td><td>'+fmt(e.lines)+'</td><td>'+e.rules+'</td><td>'+e.axioms+'</td><td>'+e.reject+'</td><td>'+e.emit+'</td><td>'+(e.files?(e.rules/e.files).toFixed(1):'—')+'</td></tr>';
+ html+='</table>';
+ html+='<h2>最近事件（系统时间）</h2><pre>'+d.audit.slice(-15).map(a=>lt(a.ts)+' '+a.slice_id+' '+a.stage+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.rc!=null?'rc='+a.rc:'')+(a.ok!=null?' ok='+a.ok:'')+' '+min(a.elapsed_sec)+'min').join('\\n')+'</pre>';
+ html+='<h2>维度覆盖 wave_2b1（amount=0 红）</h2><table><tr><th>文件</th><th>items</th><th>amount</th></tr>'+(d.coverage||[]).map(c=>'<tr'+(c.amount===0&&c.items>2?' style="color:#ff7b72"':'')+'><td>'+c.file+'</td><td>'+c.items+'</td><td>'+c.amount+'</td></tr>').join('')+'</table>';
+ html+='<h2>工具链/流程增强提交（12-20 起，三仓）</h2>';
+ for(const [r,cs] of Object.entries(d.commits||{}))html+='<h3>'+r+'</h3><pre>'+cs.join('\\n').replace(/</g,'&lt;')+'</pre>';
+ html+='<h2>Skills（.agents/skills，最后修改）</h2><pre>'+(d.skills||[]).join('\\n')+'</pre>';
+ html+='<h2>当前 slice_packet</h2><pre>'+d.packet.replace(/</g,'&lt;')+'</pre>';
+ document.getElementById('app').innerHTML=html}
+load();setInterval(load,5000);
+</script></html>`;
+http.createServer((req,res)=>{
+ if(req.url==='/api'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(data()))}
+ else if(req.url==='/stitch'){res.writeHead(200,{'content-type':'text/html;charset=utf-8'});let h=read(path.join(__dirname,'dashboard-live.html'),HTML);h=h.replace(/<body[^>]*>/,m=>m+`<div id=prog style="position:sticky;top:0;z-index:99;background:#131f33;color:#dbe4f0;padding:10px 14px;font:14px -apple-system,sans-serif;border-bottom:2px solid #ffb020">进度加载中…</div><script>
+async function prog(){try{const d=await(await fetch('/api')).json();const cur=d.slices.find(x=>x.status==='in_progress');const done=d.slices.filter(x=>x.status==='done').length;const ev=cur?d.audit.filter(a=>a.slice_id===cur.id):[];const le=ev[ev.length-1]||{};const lt=t=>new Date(t).toLocaleTimeString([],{hour12:false});const since=le.ts?Math.round((Date.now()-new Date(le.ts))/60000):'-';document.getElementById('prog').innerHTML='<b>本波进度</b> '+done+'/'+d.slices.length+' 切片完成 · 当前 '+(cur?cur.id:'无')+' '+(le.stage||'')+' 上一事件 '+(le.phase||'')+' '+(le.verdict||'')+' '+lt(le.ts)+'（'+since+' 分钟前）· 最近源码写入 '+((d.progress&&d.progress.newestSrc)||'').split(' ').slice(1).join(' ')}catch(e){}}
+prog();setInterval(prog,5000);</script>`);res.end(h)}
+ else{res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(HTML)}
+}).listen(PORT,()=>console.log('http://localhost:'+PORT));
