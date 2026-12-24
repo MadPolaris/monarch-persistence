@@ -825,6 +825,7 @@ def validate_slices_schema(slices: Any, source_label: str = ".pipeline/slices.js
         s.setdefault("blocked_reason", None)
         s.setdefault("human_signoff_log", [])
         s.setdefault("worker_sessions", {})
+        s.setdefault("worker_session_usage", {})
     return slices
 
 
@@ -1659,6 +1660,25 @@ def assemble_prompt(
     return assembled_path, full_text
 
 
+def compute_delta_usage(
+    raw_usage: dict[str, Any],
+    prev_cumulative: Optional[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Convert cumulative `agy --resume` usage totals into a per-attempt delta and updated watermark."""
+    prev = prev_cumulative or {}
+    delta: dict[str, int] = {}
+    next_cum: dict[str, int] = {
+        k: int(v) for k, v in prev.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    for k, v in raw_usage.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            cur = int(v)
+            prev_val = next_cum.get(k, 0)
+            delta[k] = max(0, cur - prev_val)
+            next_cum[k] = max(cur, prev_val)
+    return delta, next_cum
+
+
 def parse_agy_json_output(raw_stdout: str) -> tuple[str, dict[str, Any]]:
     """Parse `agy --output-format json` payload, gracefully falling back to plain text."""
     stripped = raw_stdout.strip()
@@ -2001,6 +2021,7 @@ def run_stage(
     max_worker_resumes = int(config.get("agent", {}).get("max_worker_resumes", 1))
     worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
     worker_resume_counts: dict[str, int] = slice_obj.setdefault("worker_resume_counts", {})
+    worker_session_usage: dict[str, dict[str, int]] = slice_obj.setdefault("worker_session_usage", {})
 
     if not dry_run:
         atomic_write_text(FEEDBACK_FILE, seed_feedback_text or "")
@@ -2159,7 +2180,16 @@ def run_stage(
                 "snapshot_hashes": snapshot_hashes,
             }
             if w_meta.get("usage"):
-                audit_rec["usage"] = w_meta["usage"]
+                conv_id = w_meta.get("conversation_id")
+                prev_cum = worker_session_usage.get(conv_id) if conv_id else None
+                delta_usage, next_cum = compute_delta_usage(w_meta["usage"], prev_cum)
+                if conv_id:
+                    worker_session_usage[conv_id] = next_cum
+                    if persist_cb and not dry_run:
+                        persist_cb()
+                audit_rec["usage"] = delta_usage
+                audit_rec["usage_is_delta"] = True
+                audit_rec["cumulative_usage"] = next_cum
             if w_meta.get("auth_slot"):
                 audit_rec["auth_slot"] = w_meta["auth_slot"]
                 audit_rec["auth_fingerprint"] = w_meta.get("auth_fingerprint")
@@ -2339,6 +2369,7 @@ def run_stage(
         }
         if r_meta.get("usage"):
             r_audit["usage"] = r_meta["usage"]
+            r_audit["usage_is_delta"] = True
         if r_meta.get("auth_slot"):
             r_audit["auth_slot"] = r_meta["auth_slot"]
             r_audit["auth_fingerprint"] = r_meta.get("auth_fingerprint")
@@ -2490,6 +2521,7 @@ def run_ring5_retrospective(
     }
     if retro_meta.get("usage"):
         retro_audit["usage"] = retro_meta["usage"]
+        retro_audit["usage_is_delta"] = True
     if retro_meta.get("auth_slot"):
         retro_audit["auth_slot"] = retro_meta["auth_slot"]
         retro_audit["auth_fingerprint"] = retro_meta.get("auth_fingerprint")
@@ -2880,6 +2912,7 @@ def cmd_unblock(args: argparse.Namespace) -> None:
             target["slice_start_sha"] = None
         if args.reset_sessions:
             target["worker_sessions"] = {}
+            target["worker_session_usage"] = {}
         save_slice_merged(target)
         log(f"Unblocked slice '{args.slice_id}' (status -> pending).", "OK")
 

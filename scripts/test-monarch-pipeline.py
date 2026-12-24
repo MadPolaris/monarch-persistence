@@ -490,6 +490,132 @@ class TestMonarchPipelineHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mp.validate_improvements_file(imp_file)
 
+    def test_worker_resume_usage_delta_and_dashboard_dedup(self) -> None:
+        # 1. Pure compute_delta_usage unit checks (fresh, resumed growth, quota-abort identical)
+        d1, c1 = mp.compute_delta_usage(
+            {"input_tokens": 647648, "output_tokens": 25678, "cache_read_tokens": 5693618, "total_tokens": 673326},
+            None,
+        )
+        self.assertEqual(d1["input_tokens"], 647648)
+        self.assertEqual(c1["input_tokens"], 647648)
+
+        d2, c2 = mp.compute_delta_usage(
+            {"input_tokens": 1317712, "output_tokens": 31176, "cache_read_tokens": 8115011, "total_tokens": 1348888},
+            c1,
+        )
+        self.assertEqual(d2["input_tokens"], 670064)
+        self.assertEqual(d2["output_tokens"], 5498)
+        self.assertEqual(d2["cache_read_tokens"], 2421393)
+        self.assertEqual(c2["input_tokens"], 1317712)
+
+        # Identical cumulative usage (e.g. quota rc=3 zero-turn abort) -> zero delta
+        d3, c3 = mp.compute_delta_usage(
+            {"input_tokens": 1317712, "output_tokens": 31176, "cache_read_tokens": 8115011, "total_tokens": 1348888},
+            c2,
+        )
+        self.assertEqual(d3["input_tokens"], 0)
+        self.assertEqual(d3["output_tokens"], 0)
+        self.assertEqual(c3["input_tokens"], 1317712)
+
+        # 2. End-to-end execute_stage resume flow writes delta usage + usage_is_delta + cumulative_usage
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            prompt_file = td / "prompt.md"
+            prompt_file.write_text("# Role\n", encoding="utf-8")
+            audit_file = td / "audit.jsonl"
+            fb_file = td / "feedback.md"
+            rf_dir = td / "round_feedback"
+            cfg_file = td / "pipeline_config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+
+            profile_cfg = {
+                "guardrails": [],
+                "stages": {
+                    "harden": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "worker_models": ["m1"],
+                        "reviewer_model": "m2",
+                        "max_retries": 3,
+                        "pre_gate_baseline": False,
+                        "gates": ["echo gate"],
+                    }
+                },
+            }
+            cfg = {
+                "agent": {"resume_worker_sessions": True, "max_worker_resumes": 2},
+                "git": {"auto_commit": False},
+            }
+            slice_obj = {"id": "S-DELTA", "title": "delta usage test", "worker_sessions": {}}
+
+            calls = {"worker": 0}
+
+            def fake_run_agent(**kwargs):
+                if kwargs.get("is_reviewer"):
+                    return (
+                        0,
+                        "VERDICT: APPROVE\n",
+                        2.0,
+                        {"conversation_id": "rev-1", "usage": {"input_tokens": 1000, "output_tokens": 200}},
+                    )
+                calls["worker"] += 1
+                if calls["worker"] == 1:
+                    return (
+                        124,
+                        "timeout",
+                        1200.0,
+                        {
+                            "conversation_id": "conv-shared",
+                            "usage": {"input_tokens": 600, "output_tokens": 100, "cache_read_tokens": 5000},
+                        },
+                    )
+                return (
+                    0,
+                    "done",
+                    300.0,
+                    {
+                        "conversation_id": "conv-shared",
+                        "usage": {"input_tokens": 1000, "output_tokens": 140, "cache_read_tokens": 7500},
+                    },
+                )
+
+            with (
+                mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file),
+                mock.patch.object(mp, "FEEDBACK_FILE", fb_file),
+                mock.patch.object(mp, "ROUND_FEEDBACK_DIR", rf_dir),
+                mock.patch.object(mp, "CONFIG_FILE", cfg_file),
+                mock.patch.object(mp, "snapshot_protected_files", return_value={}),
+                mock.patch.object(mp, "collect_cross_repo_diff", return_value="diff"),
+                mock.patch.object(mp, "run_agent", side_effect=fake_run_agent),
+                mock.patch.object(mp, "run_gate", return_value=(True, "ok", 1.0, "echo gate")),
+            ):
+                status, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    profile_cfg=profile_cfg,
+                    stage_name="harden",
+                    config=cfg,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+
+            self.assertEqual(status, "ok", err)
+            rows = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            w_done = [r for r in rows if r.get("phase") == "worker" and r.get("event") == "done"]
+            self.assertEqual(len(w_done), 2)
+            self.assertTrue(w_done[0]["usage_is_delta"])
+            self.assertTrue(w_done[1]["usage_is_delta"])
+            self.assertEqual(w_done[0]["usage"]["input_tokens"], 600)
+            self.assertEqual(w_done[1]["usage"]["input_tokens"], 400)
+            self.assertEqual(w_done[1]["usage"]["output_tokens"], 40)
+            self.assertEqual(w_done[1]["cumulative_usage"]["input_tokens"], 1000)
+            self.assertEqual(sum(r["usage"]["input_tokens"] for r in w_done), 1000)
+
+            r_done = [r for r in rows if r.get("phase") == "reviewer" and r.get("event") == "done"]
+            self.assertEqual(len(r_done), 1)
+            self.assertTrue(r_done[0]["usage_is_delta"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
