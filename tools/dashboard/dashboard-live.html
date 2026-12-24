@@ -623,4 +623,6 @@ async function upd(){try{const d=await(await fetch('/api')).json();
 }catch(e){}}
 upd();setInterval(upd,5000);
 </script>
-</body></html>
+<script>
+setInterval(async()=>{try{const d=await(await fetch("/api")).json();const cur=d.slices.find(x=>x.status==="in_progress")||d.slices[d.slices.length-1];const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);document.querySelectorAll("section .grid > div").forEach((el,i)=>{if(i>3)return;const badge=el.querySelector("span[class*=rounded-lg]");el.style.opacity=i>idx?0.55:1;el.style.outline=i===idx?"2px solid #ffb020":"none";if(badge)badge.textContent=i<idx?"done":i===idx?"now · "+(le.phase||"")+" a"+(le.attempt??"-"):"todo";});}catch(e){}},5000);
+</script></body></html>
