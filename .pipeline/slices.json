@@ -95,7 +95,8 @@
     ],
     "worker_sessions": {
       "specify": "8b634460-39ee-4468-9d00-844d5147f9e1"
-    }
+    },
+    "worker_session_usage": {}
   },
   {
     "id": "W2b1-01",
@@ -163,7 +164,8 @@
     ],
     "worker_sessions": {
       "harden": "353568a9-6a89-49ab-b6b5-fcc9f4e14074"
-    }
+    },
+    "worker_session_usage": {}
   },
   {
     "id": "W2b1-02",
@@ -173,7 +175,7 @@
       "harden"
     ],
     "title": "LotEntity (S2 conservation, Multi-Hold, Breakpoint dispatch gate, ApplyDisposition & Topology edges)",
-    "status": "in_progress",
+    "status": "done",
     "depends_on": [
       "W2b1-01"
     ],
@@ -197,6 +199,38 @@
       "R-12",
       "R-13"
     ],
+    "target_files": [
+      "src/main/protobuf/lot.proto",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala"
+    ],
+    "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
+    "slice_start_sha": "a7cbc8c",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b1-02_ring5_attribution.md",
+    "round_feedback_count": 6,
+    "last_commit": "2151843",
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T17:08:36.777186+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 out-of-enum hardening, R-17/R-18 Tier0 scans & LotEntityAxiomPropertySpec landed (499f82b)"
+      }
+    ],
+    "worker_sessions": {
+      "code": "22eea3f3-14a6-4323-921c-8bf7b42fc15f",
+      "harden": "3fc38357-6d2e-4150-bdeb-affa652bd661"
+    },
     "ears_files": [
       "wave_2b1/lot_apply_breakpoint_disposition.ears",
       "wave_2b1/lot_apply_disposition.ears",
@@ -214,26 +248,7 @@
       "wave_2b1/lot_time_elapsed.ears",
       "wave_2b1/lot_update_token.ears"
     ],
-    "target_files": [
-      "src/main/protobuf/lot.proto",
-      "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
-      "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala",
-      "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala",
-      "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala"
-    ],
-    "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
-    "slice_start_sha": "a7cbc8c",
-    "completed_stages": [],
-    "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
-    "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {
-      "code": "22eea3f3-14a6-4323-921c-8bf7b42fc15f"
-    }
+    "worker_session_usage": {}
   },
   {
     "id": "W2b1-03",
@@ -243,7 +258,7 @@
       "harden"
     ],
     "title": "monarch-control-plane standalone process & 15m/60m BreakpointWait escalation (never auto-release)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b1-02"
     ],
@@ -274,15 +289,34 @@
       "src/test/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActorSpec.scala"
     ],
     "ears_focus": "ControlPlane BreakpointWaitTimerTick 15m/60m escalation auto-rearm, private-key isolation, 3-tier authz & mandatory audit",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "626c5da",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b1-03_ring5_attribution.md",
+    "round_feedback_count": 1,
+    "last_commit": "267ea53",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T20:16:44.414123+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 upgrades landed: R-19 bounded HTTP & exhaustive sealed ADT (7591aa0), sbt-protoc 1.0.7 FIFO deadlock fix, worker rc=124 gate short-circuit & improvements.json retro (8adbbc9), Scala static check suite + hygiene gate (f09a23f / 7c519ec), resume delta usage accounting (1058d7a)."
+      }
+    ],
+    "worker_sessions": {
+      "code": "40c24977-764d-48ab-888f-4bac86279dec",
+      "harden": "37cad0ac-3bea-4581-b7c7-e8f3f01656eb"
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 1
+    },
+    "worker_session_usage": {}
   }
 ]
