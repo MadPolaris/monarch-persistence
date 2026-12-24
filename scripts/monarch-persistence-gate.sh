@@ -326,6 +326,14 @@ run_tier0() {
     echo "PASS [v4-weak-assertions]: 0 hits (0 v0.4 test suites yet)"
   fi
 
+  echo "=== Tier 0: Scala Hygiene Gate (Magic Numbers / Hardcoded Strings / Scattered Error Codes) ==="
+  node scripts/scala-hygiene-gate.mjs
+
+  if [[ "${SPEC_LOCK}" != "true" ]]; then
+    echo "=== Tier 0: Scala Static Check Suite (WartRemover + Scapegoat + Scalafix + Scalafmt) ==="
+    sbt -batch "compile; scapegoat; Compile / scalafix --check; scalafmtCheckAll"
+  fi
+
   run_z3_invariants
   run_ears_slice_gate
   run_p0_contract_gate
