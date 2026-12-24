@@ -592,7 +592,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
  document.title='Monarch Pipeline · '+(cur?cur.id+' '+(le.stage||le.log_tag||')+'/'+le.phase:'');
  const h=document.querySelector('header')||document.body;
  let bar=document.getElementById('livebar');
- if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:8px 16px;font:13px monospace;color:#ffb95f;background:#131f33';h.after(bar)}
+ if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='padding:10px 18px;font:500 13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#ffc266;background:#0d1626;border-bottom:1px solid rgba(255,255,255,.08);letter-spacing:.01em';h.after(bar)}
  bar.textContent='LIVE '+(cur?cur.id+' '+cur.title:'')+' · last: '+(le.stage||le.log_tag||')+'/'+le.phase+' attempt '+(le.attempt??'-\)+' '+(le.verdict||(le.ok!=null?(le.ok?'PASS':'FAIL'):'rc='+le.rc))+' · procs: '+d.procs.length+' · dirty: '+d.git.length;
  const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
  const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
