@@ -20,5 +20,6 @@ Before authoring or editing specs, identify the slice's Onion layer from its Sli
    - Never mutate `durable` fields when `produces: []` (`EARS_DURABLE_MUTATION_WITHOUT_EVENT`).
 3. Generate tamper-locked `.feature` and 4-step executable `*EarsContractSpec.scala` via `metarch-truthsrc` `emit-tests --types ... --out-features ... --out-scala ... --scala-mode contract-trait` and update `req_anchor.lock.json` if needed.
 4. Keep every configurable threshold/capacity open-blank (zero invented defaults, §9.3).
-5. Do NOT write production Scala implementation files in Stage 1.
-6. Verify `./scripts/monarch-persistence-gate.sh --tier0` exits `0` before finishing.
+5. **Mandatory Coverage Table (`dimension_coverage.md`)**: Every Specifier delivery MUST include `dimension_coverage.md` covering ALL `.ears` files in scope (one row per `.ears` file; columns = `items` dimension, `amountMinor` dimension, `identity` checks (`workOrderId`/`lotId`/`activationKey`), non-negative bounds, TCK locked; every cell MUST contain `file:line` evidence, `N/A: <reason>`, or `MISSING`). Self-narrowing scope is invalid: any file omitted from the table is treated as undelivered. For backfill/remediation tasks, submit `dimension_coverage.md` for human sign-off BEFORE modifying `.ears` files.
+6. Do NOT write production Scala implementation files in Stage 1.
+7. Verify `./scripts/monarch-persistence-gate.sh --tier0` exits `0` before finishing.
