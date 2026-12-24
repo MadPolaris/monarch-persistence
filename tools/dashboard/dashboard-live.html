@@ -605,13 +605,15 @@ async function upd(){try{const d=await(await fetch('/api')).json();
    if(!els.length)return;let card=els[0];
    let hops=0;while(card&&hops<6&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
    if(!card)return;
-   let box=card.querySelector('.live-lines');
-   if(!box){card.innerHTML='<div style="font-weight:600;margin-bottom:6px;display:block">'+title+'</div>';
-    box=document.createElement('div');box.className='live-lines';
-    box.style.cssText='font:12px monospace;color:#dbe4f0;max-height:300px;overflow:auto';
-    card.appendChild(box)}
-   const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
-   box.innerHTML=(lines.length?lines:['—']).map(l=>l.startsWith('== ')?'<div style="font-weight:700;color:#93c5fd;margin-top:8px">'+esc(l.slice(3))+'</div>':'<div style="padding:2px 0;border-bottom:1px solid rgba(255,255,255,.05)">'+esc(l)+'</div>').join('')};
+   if(!card.dataset.tpl){const lists=[...card.querySelectorAll('div')].filter(d=>d.children.length>1&&!d.contains(els[0]));
+     const box=lists.sort((a,b)=>b.children.length-a.children.length)[0];
+     if(!box)return;card.dataset.tpl='1';card._box=box;card._tpl=box.children[0].cloneNode(true);
+     card._groupTpl=[...box.children].find(c=>c.querySelector&&c.children.length>1)||null}
+   const box=card._box;box.innerHTML='';
+   (lines.length?lines:['—']).forEach(l=>{const n=card._tpl.cloneNode(true);
+     const leaf=[...n.querySelectorAll('*')].filter(e=>e.children.length===0);
+     if(leaf.length){leaf[0].textContent=l;leaf.slice(1).forEach(e=>e.textContent='')}else n.textContent=l;
+     box.appendChild(n)})};
   panel('Running processes',d.procs);
   panel('Recently changed',d.recent);
   panel('git working tree',d.git);
