@@ -536,7 +536,7 @@
 </section>
 <!-- Recent events strip -->
 <section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-md">
-<div class="flex flex-wrap items-center justify-between gap-2 mb-space-xs pb-space-xs border-b border-outline-variant/60">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-space-xs pb-space-xs">
 <span class="font-label-md text-label-md text-on-surface font-medium">Recent events</span>
 <span class="font-label-sm text-label-sm text-primary">no live stdout; liveness via process + file mtime + git status</span>
 </div>
@@ -617,9 +617,10 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   {const tm={};(d.recent||[]).forEach(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);if(m)tm[m[2]]=m[1]});
    panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)+'  '+(tm[l.slice(3)]||'—')).sort((a,b)=>(b.split('  ')[2]||'').localeCompare(a.split('  ')[2]||'')));
    const rh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recently changed'));
-   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c&&!c._moved){c._moved=1;const eh=[...document.querySelectorAll('h2,span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
-   if(eh){let ec=eh;let hh=0;while(ec&&hh<8&&!(ec.className||'').toString().includes('border')){ec=ec.parentElement;hh++}
-   if(ec)c.replaceWith(ec)}else c.style.display='none'}}}
+   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c){c.style.display='none';
+   const eh=[...document.querySelectorAll('span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
+   if(eh){let sec=eh;while(sec&&sec.tagName!=='SECTION')sec=sec.parentElement;
+   if(sec&&!sec._placed){sec._placed=1;c.after(sec)}}}}}
   panel('Skills',d.skills||[]);
   {const els=[...document.querySelectorAll('h2')].filter(e=>e.textContent.trim()==='Toolchain commits');
    if(els.length){let card=els[0];let hops=0;while(card&&hops<8&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
@@ -635,7 +636,24 @@ async function upd(){try{const d=await(await fetch('/api')).json();
          if(m&&lf.length>=3){lf[0].textContent=m[1];lf[1].textContent=m[2];lf[2].textContent=m[3]}else if(lf.length)lf[0].textContent=c;
          list.appendChild(n)})}
        box.appendChild(g)})}}}
-  panel("Recent events",d.audit.slice(-12).reverse().map(function(a){return [new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||a.log_tag||"-"),"phase="+a.phase,"rc="+(a.rc!=null?a.rc:"-"),"ok="+(a.ok!=null?a.ok:(a.verdict||"-")),"elapsed="+(a.elapsed_sec?a.elapsed_sec.toFixed(1)+"s":"-")].join("  ")}));
+  {const eh=[...document.querySelectorAll('span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
+   if(eh){let sec=eh;while(sec&&sec.tagName!=='SECTION')sec=sec.parentElement;
+   if(sec){const box=sec.querySelector('div.space-y-0\\.5')||sec.children[1];
+   if(box&&!box._tpl)box._tpl=box.children[0].cloneNode(true);
+   if(box&&box._tpl){box.innerHTML='';
+     const hd=box._tpl.cloneNode(true);hd.style.cssText='display:grid;grid-template-columns:72px 88px 100px 136px 48px 84px 72px;gap:8px;white-space:nowrap;border-bottom:1px solid rgba(255,255,255,.18);padding-bottom:4px;margin-bottom:2px';
+     const hs=[...hd.querySelectorAll('span')];const hst=hs[2].cloneNode(true);hs[2].before(hst);
+     [...hd.querySelectorAll('span')].forEach((e,i)=>{e.className='font-medium text-on-surface-variant';e.textContent=['time','slice','stage','phase','rc','ok','elapsed'][i]});
+     [...hd.childNodes].forEach(x=>{if(x.nodeType===3)x.remove()});box.appendChild(hd);d.audit.slice(-12).reverse().forEach(a=>{const n=box._tpl.cloneNode(true);
+     n.style.cssText='display:grid;grid-template-columns:72px 88px 100px 136px 48px 84px 72px;gap:8px;white-space:nowrap';
+     const lf=[...n.querySelectorAll('span')];
+     const st=lf[2].cloneNode(true);lf[2].before(st);
+     const all=[...n.querySelectorAll('span')];
+     const tg=(a.log_tag||'').match(/^(W\w+-\d+)_(\w+)_(\w+)_a\d+$/);
+     const vals=[new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||(tg?tg[1]:'-')),(a.stage||(tg?tg[2]:'-')),(a.phase||(tg?tg[3]:'-')),(a.rc!=null?a.rc:'-'),(a.ok!=null?a.ok:(a.verdict||'-')),(a.elapsed_sec?a.elapsed_sec.toFixed(1)+'s':'-')];
+     all.forEach((e,i)=>{e.textContent=vals[i]||'';e.style.cssText='overflow:hidden;text-overflow:ellipsis';e.title=vals[i]||''});
+     [...n.childNodes].forEach(x=>{if(x.nodeType===3)x.remove()});
+     box.appendChild(n)})}}}}
 }catch(e){}}
 upd();setInterval(upd,5000);
 </script>
