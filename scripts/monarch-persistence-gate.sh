@@ -337,6 +337,7 @@ discover_changed_v4_packages() {
 run_coverage_crap_clean_test_and_mima() {
   local scope="$1" # "v4-fast" for --tier2, "full" for --tier3
   local test_cmd="test"
+  local crap_targets=""
   if [[ "${scope}" == "v4-fast" ]]; then
     local changed_pkgs=""
     if [[ -n "${CHANGED_SINCE}" ]]; then
@@ -346,6 +347,17 @@ run_coverage_crap_clean_test_and_mima() {
     v4_patterns="$(collect_v4_test_patterns "${changed_pkgs}")"
     if [[ -z "${v4_patterns}" ]]; then
       v4_patterns="$(collect_v4_test_patterns "")"
+    elif [[ -n "${changed_pkgs}" ]]; then
+      local target_dirs=()
+      local pkg
+      for pkg in ${changed_pkgs}; do
+        if [[ -d "src/main/scala/net/imadz/monarch/persistence/${pkg}" ]]; then
+          target_dirs+=("src/main/scala/net/imadz/monarch/persistence/${pkg}")
+        fi
+      done
+      if [[ ${#target_dirs[@]} -gt 0 ]]; then
+        crap_targets="$(IFS=,; printf '%s' "${target_dirs[*]}")"
+      fi
     fi
     if [[ -n "${v4_patterns}" ]]; then
       test_cmd="testOnly ${v4_patterns}"
@@ -362,6 +374,9 @@ run_coverage_crap_clean_test_and_mima() {
   sbt -batch "clean; coverage; ${test_cmd}; coverageReport"
 
   local crap_cmd=(node scripts/scala-crap-gate.mjs --max-ccn 10 --max-crap 15 --min-stmt 90 --min-branch 85 --show-uncovered)
+  if [[ -n "${crap_targets}" ]]; then
+    crap_cmd+=(--targets "${crap_targets}")
+  fi
   if [[ "${ALLOW_EMPTY}" == "true" ]]; then
     crap_cmd+=(--allow-empty)
   fi
