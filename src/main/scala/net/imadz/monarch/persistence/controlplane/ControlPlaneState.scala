@@ -4,8 +4,8 @@ import net.imadz.monarch.domain._
 
 import java.time.Instant
 
-/** Sealed journal event hierarchy for `ControlPlaneActor` (strictly 1:1 with P0 §2 rows 52-62: 11 Wave 2a2 events;
-  * row 63 `cp.BreakpointWaitEscalated.v1` is explicitly Wave 2b1).
+/** Sealed journal event hierarchy for `ControlPlaneActor` (strictly 1:1 with P0 §2 rows 52-63: all 12 ControlPlane events
+  * including Wave 2b1 `cp.BreakpointWaitEscalated.v1`).
   * ZERO private keys and ZERO raw token strings ever enter any event.
   */
 sealed trait ControlPlaneEvent
@@ -94,6 +94,16 @@ object ControlPlaneEvent {
       reason: String,
       atMillis: Long
   ) extends ControlPlaneEvent
+
+  final case class BreakpointWaitEscalated(
+      workOrderId: WorkOrderId,
+      lotId: LotId,
+      primaryHoldId: HoldId,
+      targetNode: NodeId,
+      level: BreakpointWaitEscalationLevel,
+      parkedAtMillis: Long,
+      escalatedAtMillis: Long
+  ) extends ControlPlaneEvent
 }
 
 /** Pure immutable event-sourced state wrapping `monarch-core` `ControlPlaneLedger`. */
@@ -102,11 +112,15 @@ final case class ControlPlaneState(
     ledger: ControlPlaneLedger = ControlPlaneLedger(),
     barrierMeta: Option[ActiveBarrierMetadata] = None,
     recentTokenAudits: Vector[TokenAuditRecord] = Vector.empty,
-    maxTokenAuditRetained: Int = 256
+    maxTokenAuditRetained: Int = 256,
+    breakpointWaitLevels: Map[BreakpointWaitKey, BreakpointWaitEscalationLevel] = Map.empty
 ) {
   import ControlPlaneEvent._
 
-  def toView(barrierDriverActive: Boolean): ControlPlaneView =
+  def toView(
+      barrierDriverActive: Boolean,
+      breakpointWaits: Vector[BreakpointWaitEntryView] = Vector.empty
+  ): ControlPlaneView =
     ControlPlaneView(
       controlPlaneId = controlPlaneId,
       authoritative = ledger.authoritative,
@@ -115,7 +129,9 @@ final case class ControlPlaneState(
       expiryBounds = ledger.expiryBounds,
       breakpointPolicy = ledger.breakpointPolicy,
       recentTokenAudits = recentTokenAudits,
-      barrierDriverActive = barrierDriverActive
+      barrierDriverActive = barrierDriverActive,
+      breakpointWaits = breakpointWaits,
+      durableBreakpointWaitLevels = breakpointWaitLevels
     )
 
   def applyEvent(event: ControlPlaneEvent): ControlPlaneState =
@@ -137,6 +153,7 @@ final case class ControlPlaneState(
     case e: TokenIssuedAudit         => applyTokenIssuedAudit(e)
     case e: BreakpointPolicyUpserted => applyBreakpointUpserted(e)
     case e: BreakpointPolicyRemoved  => applyBreakpointRemoved(e)
+    case e: BreakpointWaitEscalated  => applyBreakpointWaitEscalated(e)
     case _                           => this
   }
 
@@ -238,6 +255,9 @@ final case class ControlPlaneState(
 
   private def applyBreakpointRemoved(ev: BreakpointPolicyRemoved): ControlPlaneState =
     copy(ledger = ledger.removeBreakpointRule(ev.ruleId))
+
+  private def applyBreakpointWaitEscalated(ev: BreakpointWaitEscalated): ControlPlaneState =
+    copy(breakpointWaitLevels = breakpointWaitLevels.updated(BreakpointWaitKey(ev.lotId, ev.primaryHoldId), ev.level))
 }
 
 object ControlPlaneState {

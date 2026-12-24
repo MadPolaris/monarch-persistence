@@ -52,11 +52,13 @@ class ControlPlaneActorSpec
       escalate: FiniteDuration = 5.minutes,
       resign: FiniteDuration = 10.seconds,
       proofTtl: FiniteDuration = 60.seconds,
+      bpRemind: FiniteDuration = 15.minutes,
+      bpEscalate: FiniteDuration = 60.minutes,
       maxExcluded: Int = 1,
       maxAudit: Int = 32
   ): ControlPlaneSettings =
     ControlPlaneSettings
-      .create(stuck, escalate, resign, proofTtl, maxExcluded, maxAudit, snapshotEvery = 10, keepNSnapshots = 2)
+      .create(stuck, escalate, resign, proofTtl, bpRemind, bpEscalate, maxExcluded, maxAudit, snapshotEvery = 10, keepNSnapshots = 2)
       .toOption
       .get
 
@@ -68,23 +70,29 @@ class ControlPlaneActorSpec
 
   "ControlPlaneSettings (parameterized blanks, zero hardcoded defaults)" should {
     "validate every threshold, TTL, exclusion floor, and retention parameter fail-closed" in {
-      ControlPlaneSettings.create(0.millis, 5.minutes, 10.seconds, 60.seconds, 1, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(0.millis, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:rotationStuckThreshold"))
-      ControlPlaneSettings.create(30.seconds, 0.millis, 10.seconds, 60.seconds, 1, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 0.millis, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:rotationEscalateThreshold"))
-      ControlPlaneSettings.create(30.seconds, 30.seconds, 10.seconds, 60.seconds, 1, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 30.seconds, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:escalateMustExceedStuck"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 0.millis, 60.seconds, 1, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 0.millis, 60.seconds, 15.minutes, 60.minutes, 1, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:rotationResignInterval"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 0.millis, 1, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 0.millis, 15.minutes, 60.minutes, 1, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:genProofTtl"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 0, 10, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 0.millis, 60.minutes, 1, 10, 10, 2) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:breakpointRemindThreshold"))
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 0.millis, 1, 10, 10, 2) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:breakpointEscalateThreshold"))
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 15.minutes, 1, 10, 10, 2) shouldBe
+        Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:breakpointEscalateMustExceedRemind"))
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 0, 10, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:maxExcludedAreas"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 1, 0, 10, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 0, 10, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:maxTokenAuditRetained"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 1, 10, 0, 2) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 10, 0, 2) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:snapshotEvery"))
-      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 1, 10, 10, 0) shouldBe
+      ControlPlaneSettings.create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 1, 10, 10, 0) shouldBe
         Left(RejectCode(RejectDisposition.Harmless, s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:keepNSnapshots"))
     }
   }
@@ -615,6 +623,119 @@ class ControlPlaneActorSpec
       emptyCp.applyEvent(ControlPlaneEvent.AreaRotationAckRecorded(areaA, 2L, 1L)) shouldBe emptyCp
       emptyCp.applyEvent(ControlPlaneEvent.RotationStuckMarked(RotationScope.SystemScope, 2L, Set(areaA), 2L)) shouldBe emptyCp
       emptyCp.applyEvent(ControlPlaneEvent.RotationEscalated(RotationScope.SystemScope, 2L, Set(areaA), 3L)) shouldBe emptyCp
+    }
+  }
+
+  "W2b1-03 ControlPlaneActor 15m/60m BreakpointWait escalation (never auto-release)" should {
+    "enforce R-14 single-field perturbation table on TrackBreakpointWaitCommand" in {
+      val cpId       = uniqueCpId("cp-bp-perturb")
+      val cp         = testKit.spawn(ControlPlaneActor(cpId, signer, makeSettings(), clock = () => baseTime))
+      val trackProbe = testKit.createTestProbe[Either[RejectCode, BreakpointWaitEntryView]]()
+      val validTs    = baseTime.toEpochMilli
+      val h1         = HoldId("hold-bp-1")
+
+      // Flip each of the 5 fields individually to invalid while keeping all other 4 valid
+      val invalidCases = Vector(
+        (WorkOrderId("  "), lot1, h1, node1, validTs),
+        (wo1, LotId(""), h1, node1, validTs),
+        (wo1, lot1, HoldId(" "), node1, validTs),
+        (wo1, lot1, h1, NodeId(""), validTs),
+        (wo1, lot1, h1, node1, 0L),
+        (wo1, lot1, h1, node1, -10L)
+      )
+      invalidCases.foreach { case (w, l, h, n, ts) =>
+        cp ! TrackBreakpointWaitCommand(w, l, h, n, ts, trackProbe.ref)
+        trackProbe.receiveMessage() shouldBe Left(RejectCode(RejectDisposition.Harmless, CoreRejectCodes.InvalidState))
+      }
+
+      // All 5 valid -> succeeds and arms timer
+      cp ! TrackBreakpointWaitCommand(wo1, lot1, h1, node1, validTs, trackProbe.ref)
+      trackProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEntryView(wo1, lot1, h1, node1, validTs, BreakpointWaitEscalationLevel.None, timerActive = true)
+      )
+      testKit.stop(cp)
+    }
+
+    "auto-rearm early BreakpointWaitTimerTick on clock skew, escalate 15m -> 60m, NEVER auto-release, and rehydrate durably across crash" in {
+      val cpId       = uniqueCpId("cp-bp-esc")
+      val nowRef     = new AtomicReference[Instant](baseTime)
+      val escalated  = new ConcurrentLinkedQueue[(BreakpointWaitEntryView, Long)]()
+      val callbacks  = ControlPlaneCallbacks(onBreakpointWaitEscalated = (v, ts) => escalated.add((v, ts)))
+      val settings   = makeSettings(bpRemind = 10.seconds, bpEscalate = 20.seconds)
+      val cp0        = testKit.spawn(ControlPlaneActor(cpId, signer, settings, callbacks, () => nowRef.get()))
+      val trackProbe = testKit.createTestProbe[Either[RejectCode, BreakpointWaitEntryView]]()
+      val clearProbe = testKit.createTestProbe[Boolean]()
+      val escProbe   = testKit.createTestProbe[Either[RejectCode, BreakpointWaitEscalationResult]]()
+
+      val h1 = HoldId("hold-esc-1")
+      val h2 = HoldId("hold-esc-2")
+      val k1 = BreakpointWaitKey(lot1, h1)
+
+      // Track h2 (newer) then h1 (older) -> queue MUST be sorted by parkedAtMillis ascending (longest waiting first)
+      cp0 ! TrackBreakpointWaitCommand(wo1, lot1, h2, node1, baseTime.toEpochMilli + 500L, trackProbe.ref)
+      trackProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEntryView(wo1, lot1, h2, node1, baseTime.toEpochMilli + 500L, BreakpointWaitEscalationLevel.None, timerActive = true)
+      )
+      cp0 ! TrackBreakpointWaitCommand(wo1, lot1, h1, node1, baseTime.toEpochMilli, trackProbe.ref)
+      trackProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEntryView(wo1, lot1, h1, node1, baseTime.toEpochMilli, BreakpointWaitEscalationLevel.None, timerActive = true)
+      )
+      snapshotOf(cp0).breakpointWaits.map(_.primaryHoldId) shouldBe Vector(h1, h2)
+
+      // Early BreakpointWaitTimerTick 40ms before 10s remind threshold -> stays None and re-arms single timer
+      nowRef.set(baseTime.plusMillis(9960L))
+      cp0 ! BreakpointWaitTimerTick(k1)
+      snapshotOf(cp0).breakpointWaits.head.level shouldBe BreakpointWaitEscalationLevel.None
+      snapshotOf(cp0).breakpointWaits.head.timerActive shouldBe true
+
+      // Cross 10s remind threshold -> re-armed timer auto-advances None -> Remind15m
+      nowRef.set(baseTime.plusSeconds(10))
+      eventually {
+        snapshotOf(cp0).breakpointWaits.head.level shouldBe BreakpointWaitEscalationLevel.Remind15m
+      }
+      snapshotOf(cp0).breakpointWaits.head.timerActive shouldBe true
+      escalated.poll()._1.level shouldBe BreakpointWaitEscalationLevel.Remind15m
+
+      // Crash & restart -> transient trackedWaits cleared, durable Remind15m preserved
+      testKit.stop(cp0)
+      val cp1 = testKit.spawn(ControlPlaneActor(cpId, signer, settings, callbacks, () => nowRef.get()))
+      snapshotOf(cp1).breakpointWaits shouldBe Vector.empty
+      snapshotOf(cp1).durableBreakpointWaitLevels.get(k1) shouldBe Some(BreakpointWaitEscalationLevel.Remind15m)
+
+      // LotEntity re-pushes TrackBreakpointWait -> rehydrates Remind15m and re-arms 60m timer
+      cp1 ! TrackBreakpointWaitCommand(wo1, lot1, h1, node1, baseTime.toEpochMilli, trackProbe.ref)
+      trackProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEntryView(wo1, lot1, h1, node1, baseTime.toEpochMilli, BreakpointWaitEscalationLevel.Remind15m, timerActive = true)
+      )
+
+      // Early 60m tick 40ms before 20s threshold -> stays Remind15m and re-arms
+      nowRef.set(baseTime.plusMillis(19960L))
+      cp1 ! BreakpointWaitTimerTick(k1)
+      snapshotOf(cp1).breakpointWaits.head.level shouldBe BreakpointWaitEscalationLevel.Remind15m
+
+      // Cross 20s threshold -> auto-advances Remind15m -> Escalated60m, timer stops, entry STAYS PARKED (never auto-released!)
+      nowRef.set(baseTime.plusSeconds(20))
+      eventually {
+        snapshotOf(cp1).breakpointWaits.head.level shouldBe BreakpointWaitEscalationLevel.Escalated60m
+      }
+      snapshotOf(cp1).breakpointWaits.head.timerActive shouldBe false
+      snapshotOf(cp1).breakpointWaits.size shouldBe 1
+
+      // Idempotent EscalateBreakpointWait at Escalated60m
+      cp1 ! EscalateBreakpointWaitCommand(lot1, h1, escProbe.ref)
+      escProbe.receiveMessage() shouldBe Right(
+        BreakpointWaitEscalationResult(
+          BreakpointWaitEntryView(wo1, lot1, h1, node1, baseTime.toEpochMilli, BreakpointWaitEscalationLevel.Escalated60m, timerActive = false),
+          emitted = false
+        )
+      )
+
+      // Explicit ClearBreakpointWait removes transient tracking while preserving durable level
+      cp1 ! ClearBreakpointWaitCommand(lot1, h1, clearProbe.ref)
+      clearProbe.receiveMessage() shouldBe true
+      snapshotOf(cp1).breakpointWaits shouldBe Vector.empty
+      snapshotOf(cp1).durableBreakpointWaitLevels.get(k1) shouldBe Some(BreakpointWaitEscalationLevel.Escalated60m)
+      testKit.stop(cp1)
     }
   }
 }

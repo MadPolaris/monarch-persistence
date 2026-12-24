@@ -9,9 +9,45 @@ import scala.concurrent.duration.FiniteDuration
 
 /** Explicit runtime reject codes specific to `ControlPlaneActor`. */
 object ControlPlaneRejectCodes {
-  val InvalidControlPlaneSettings: String = "CONTROL_INVALID_SETTINGS"
-  val SerializationBindingMissing: String = "CONTROL_SERIALIZATION_BINDING_MISSING"
+  val InvalidControlPlaneSettings: String       = "CONTROL_INVALID_SETTINGS"
+  val SerializationBindingMissing: String       = "CONTROL_SERIALIZATION_BINDING_MISSING"
+  val BreakpointWaitThresholdNotElapsed: String = "BREAKPOINT_WAIT_THRESHOLD_NOT_ELAPSED"
+  val UnauthorizedControlToken: String          = "CONTROL_UNAUTHORIZED"
 }
+
+/** Durable escalation level for a parked single-step breakpoint wait (never auto-releases). */
+sealed trait BreakpointWaitEscalationLevel {
+  def name: String
+}
+
+object BreakpointWaitEscalationLevel {
+  case object None         extends BreakpointWaitEscalationLevel { val name: String = "None"         }
+  case object Remind15m    extends BreakpointWaitEscalationLevel { val name: String = "Remind15m"    }
+  case object Escalated60m extends BreakpointWaitEscalationLevel { val name: String = "Escalated60m" }
+}
+
+/** Composite key identifying a parked breakpoint wait entry owned by `LotEntity` and monitored by `ControlPlaneActor`. */
+final case class BreakpointWaitKey(
+    lotId: LotId,
+    primaryHoldId: HoldId
+)
+
+/** Snapshot row for a tracked breakpoint wait in the control-plane pending queue (sorted by wait duration). */
+final case class BreakpointWaitEntryView(
+    workOrderId: WorkOrderId,
+    lotId: LotId,
+    primaryHoldId: HoldId,
+    targetNode: NodeId,
+    parkedAtMillis: Long,
+    level: BreakpointWaitEscalationLevel,
+    timerActive: Boolean
+)
+
+/** Result of an explicit `EscalateBreakpointWaitCommand` evaluation. */
+final case class BreakpointWaitEscalationResult(
+    entry: BreakpointWaitEntryView,
+    emitted: Boolean
+)
 
 /** Validated, fully parameterized settings for `ControlPlaneActor` (zero hardcoded defaults per §9.3). */
 sealed abstract case class ControlPlaneSettings private (
@@ -19,6 +55,8 @@ sealed abstract case class ControlPlaneSettings private (
     rotationEscalateThreshold: FiniteDuration,
     rotationResignInterval: FiniteDuration,
     genProofTtl: FiniteDuration,
+    breakpointRemindThreshold: FiniteDuration,
+    breakpointEscalateThreshold: FiniteDuration,
     maxExcludedAreas: Int,
     maxTokenAuditRetained: Int,
     snapshotEvery: Int,
@@ -32,6 +70,8 @@ object ControlPlaneSettings {
       rotationEscalateThreshold: FiniteDuration,
       rotationResignInterval: FiniteDuration,
       genProofTtl: FiniteDuration,
+      breakpointRemindThreshold: FiniteDuration,
+      breakpointEscalateThreshold: FiniteDuration,
       maxExcludedAreas: Int,
       maxTokenAuditRetained: Int,
       snapshotEvery: Int,
@@ -43,6 +83,9 @@ object ControlPlaneSettings {
       _ <- requireEscalateAfterStuck(rotationStuckThreshold, rotationEscalateThreshold)
       _ <- requirePositiveDuration("rotationResignInterval", rotationResignInterval)
       _ <- requirePositiveDuration("genProofTtl", genProofTtl)
+      _ <- requirePositiveDuration("breakpointRemindThreshold", breakpointRemindThreshold)
+      _ <- requirePositiveDuration("breakpointEscalateThreshold", breakpointEscalateThreshold)
+      _ <- requireBreakpointEscalateAfterRemind(breakpointRemindThreshold, breakpointEscalateThreshold)
       _ <- requirePositiveInt("maxExcludedAreas", maxExcludedAreas)
       _ <- requirePositiveInt("maxTokenAuditRetained", maxTokenAuditRetained)
       _ <- requirePositiveInt("snapshotEvery", snapshotEvery)
@@ -52,6 +95,8 @@ object ControlPlaneSettings {
       rotationEscalateThreshold = rotationEscalateThreshold,
       rotationResignInterval = rotationResignInterval,
       genProofTtl = genProofTtl,
+      breakpointRemindThreshold = breakpointRemindThreshold,
+      breakpointEscalateThreshold = breakpointEscalateThreshold,
       maxExcludedAreas = maxExcludedAreas,
       maxTokenAuditRetained = maxTokenAuditRetained,
       snapshotEvery = snapshotEvery,
@@ -65,6 +110,10 @@ object ControlPlaneSettings {
   private def requireEscalateAfterStuck(stuck: FiniteDuration, escalate: FiniteDuration): Either[RejectCode, Unit] =
     if (escalate > stuck) Right(())
     else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:escalateMustExceedStuck"))
+
+  private def requireBreakpointEscalateAfterRemind(remind: FiniteDuration, escalate: FiniteDuration): Either[RejectCode, Unit] =
+    if (escalate > remind) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:breakpointEscalateMustExceedRemind"))
 
   private def requirePositiveInt(name: String, value: Int): Either[RejectCode, Unit] =
     if (value > 0) Right(())
@@ -107,7 +156,8 @@ final case class ActiveBarrierMetadata(
 final case class ControlPlaneCallbacks(
     onBroadcastGeneration: (Set[AreaId], UpdateAuthoritativeGeneration) => Unit = (_, _) => (),
     onBarrierStuck: (RotationBarrier, Set[AreaId]) => Unit = (_, _) => (),
-    onBarrierEscalated: (RotationBarrier, Set[AreaId]) => Unit = (_, _) => ()
+    onBarrierEscalated: (RotationBarrier, Set[AreaId]) => Unit = (_, _) => (),
+    onBreakpointWaitEscalated: (BreakpointWaitEntryView, Long) => Unit = (_, _) => ()
 )
 
 /** Read-only snapshot view of `ControlPlaneActor` aligned with P0 §4.2 `ControlPlaneView`. */
@@ -119,7 +169,9 @@ final case class ControlPlaneView(
     expiryBounds: TokenExpiryBounds,
     breakpointPolicy: BreakpointPolicy,
     recentTokenAudits: Vector[TokenAuditRecord],
-    barrierDriverActive: Boolean
+    barrierDriverActive: Boolean,
+    breakpointWaits: Vector[BreakpointWaitEntryView] = Vector.empty,
+    durableBreakpointWaitLevels: Map[BreakpointWaitKey, BreakpointWaitEscalationLevel] = Map.empty
 )
 
 /** Requested breakpoint policy scope in command payload (explicitly rejecting `GlobalSingleStep` fail-closed). */
@@ -206,13 +258,35 @@ object ControlPlaneCommand {
       replyTo: ActorRef[Either[RejectCode, BreakpointPolicy]]
   ) extends ControlPlaneCommand
 
+  final case class TrackBreakpointWaitCommand(
+      workOrderId: WorkOrderId,
+      lotId: LotId,
+      primaryHoldId: HoldId,
+      targetNode: NodeId,
+      parkedAtMillis: Long,
+      replyTo: ActorRef[Either[RejectCode, BreakpointWaitEntryView]]
+  ) extends ControlPlaneCommand
+
+  final case class ClearBreakpointWaitCommand(
+      lotId: LotId,
+      primaryHoldId: HoldId,
+      replyTo: ActorRef[Boolean]
+  ) extends ControlPlaneCommand
+
+  final case class EscalateBreakpointWaitCommand(
+      lotId: LotId,
+      primaryHoldId: HoldId,
+      replyTo: ActorRef[Either[RejectCode, BreakpointWaitEscalationResult]]
+  ) extends ControlPlaneCommand
+
   final case class GetControlPlaneSnapshot(
       replyTo: ActorRef[ControlPlaneView]
   ) extends ControlPlaneCommand
 
-  private[controlplane] case object StuckTimerTick    extends ControlPlaneCommand
-  private[controlplane] case object EscalateTimerTick extends ControlPlaneCommand
-  private[controlplane] case object ResignTimerTick   extends ControlPlaneCommand
+  private[controlplane] case object StuckTimerTick                                      extends ControlPlaneCommand
+  private[controlplane] case object EscalateTimerTick                                   extends ControlPlaneCommand
+  private[controlplane] case object ResignTimerTick                                     extends ControlPlaneCommand
+  private[controlplane] final case class BreakpointWaitTimerTick(key: BreakpointWaitKey) extends ControlPlaneCommand
 }
 
 /** Fail-closed startup validation ensuring `ControlPlaneEvent` and `ControlPlaneState` use protobuf (zero Jackson/Java). */

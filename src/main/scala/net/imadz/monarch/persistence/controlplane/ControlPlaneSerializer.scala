@@ -56,6 +56,9 @@ object ControlPlaneSerializer {
   private val PhaseStuck: Int     = 2
   private val PhaseEscalated: Int = 3
 
+  private val BpLevelRemind15m: Int    = 1
+  private val BpLevelEscalated60m: Int = 2
+
   private val KindByName: Map[String, LifecycleCommandKind] =
     LifecycleCommandKind.all.map(k => k.name -> k).toMap
 
@@ -87,7 +90,19 @@ object ControlPlaneSerializer {
       case e: TokenIssuedAudit         => Event.TokenIssuedAudit(CpTokenIssuedAuditPO(Some(auditToProto(e.audit))))
       case e: BreakpointPolicyUpserted => Event.BreakpointPolicyUpserted(CpBreakpointPolicyUpsertedPO(Some(ruleToProto(e.rule)), e.operatorId, e.reason, e.atMillis))
       case e: BreakpointPolicyRemoved  => Event.BreakpointPolicyRemoved(CpBreakpointPolicyRemovedPO(e.ruleId.value, e.operatorId, e.reason, e.atMillis))
-      case other                       => throw new IllegalArgumentException(s"Unexpected control plane event: $other")
+      case e: BreakpointWaitEscalated =>
+        Event.BreakpointWaitEscalated(
+          CpBreakpointWaitEscalatedPO(
+            workOrderId = e.workOrderId.value,
+            lotId = e.lotId.value,
+            primaryHoldId = e.primaryHoldId.value,
+            targetNode = e.targetNode.value,
+            level = bpLevelToProto(e.level),
+            parkedAtMillis = e.parkedAtMillis,
+            escalatedAtMillis = e.escalatedAtMillis
+          )
+        )
+      case other => throw new IllegalArgumentException(s"Unexpected control plane event: $other")
     }
   }
 
@@ -184,6 +199,18 @@ object ControlPlaneSerializer {
         Some(BreakpointPolicyUpserted(ruleFromProto(requireOpt(p.rule, "rule")), p.operatorId, p.reason, p.atMillis))
       case Event.BreakpointPolicyRemoved(p) =>
         Some(BreakpointPolicyRemoved(BreakpointRuleId(p.ruleId), p.operatorId, p.reason, p.atMillis))
+      case Event.BreakpointWaitEscalated(p) =>
+        Some(
+          BreakpointWaitEscalated(
+            workOrderId = WorkOrderId(p.workOrderId),
+            lotId = LotId(p.lotId),
+            primaryHoldId = HoldId(p.primaryHoldId),
+            targetNode = NodeId(p.targetNode),
+            level = bpLevelFromProto(p.level),
+            parkedAtMillis = p.parkedAtMillis,
+            escalatedAtMillis = p.escalatedAtMillis
+          )
+        )
       case _ => None
     }
   }
@@ -209,7 +236,10 @@ object ControlPlaneSerializer {
       unscopedLotMaxExpiryMillis = bounds.unscopedLotMaxMillis,
       breakpointRules = state.ledger.breakpointPolicy.rules.values.toVector.sortBy(_.ruleId.value).map(ruleToProto),
       recentTokenAudits = state.recentTokenAudits.map(auditToProto),
-      maxTokenAuditRetained = state.maxTokenAuditRetained
+      maxTokenAuditRetained = state.maxTokenAuditRetained,
+      breakpointWaitLevels = state.breakpointWaitLevels.toVector
+        .sortBy { case (k, _) => (k.lotId.value, k.primaryHoldId.value) }
+        .map { case (k, lvl) => CpBreakpointWaitLevelEntryPO(k.lotId.value, k.primaryHoldId.value, bpLevelToProto(lvl)) }
     )
   }
 
@@ -238,12 +268,16 @@ object ControlPlaneSerializer {
       expiryBounds = bounds
     )
     val retained = if (po.maxTokenAuditRetained > 0) po.maxTokenAuditRetained else 256
+    val bpLevels = po.breakpointWaitLevels
+      .map(e => BreakpointWaitKey(LotId(e.lotId), HoldId(e.primaryHoldId)) -> bpLevelFromProto(e.level))
+      .toMap
     ControlPlaneState(
       controlPlaneId = po.controlPlaneId,
       ledger = ledger,
       barrierMeta = barrierMeta,
       recentTokenAudits = po.recentTokenAudits.map(auditFromProto).toVector,
-      maxTokenAuditRetained = retained
+      maxTokenAuditRetained = retained,
+      breakpointWaitLevels = bpLevels
     )
   }
 
@@ -443,6 +477,19 @@ object ControlPlaneSerializer {
       attribution = JudgeAttribution(JudgeId(attrPo.judgeId), RuleVersion(attrPo.ruleVersion), ReasonCode(attrPo.reasonCode)),
       createdAtMillis = po.createdAtMillis
     )
+  }
+
+  private def bpLevelToProto(level: BreakpointWaitEscalationLevel): Int = level match {
+    case BreakpointWaitEscalationLevel.Remind15m    => BpLevelRemind15m
+    case BreakpointWaitEscalationLevel.Escalated60m => BpLevelEscalated60m
+    case BreakpointWaitEscalationLevel.None =>
+      throw new IllegalArgumentException("BreakpointWaitEscalationLevel.None cannot be serialized as an escalation level")
+  }
+
+  private def bpLevelFromProto(code: Int): BreakpointWaitEscalationLevel = code match {
+    case BpLevelRemind15m    => BreakpointWaitEscalationLevel.Remind15m
+    case BpLevelEscalated60m => BreakpointWaitEscalationLevel.Escalated60m
+    case other               => throw new IllegalArgumentException(s"Unknown breakpoint wait escalation level code: $other")
   }
 
   private def requireSchema(version: Int): Unit =

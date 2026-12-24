@@ -168,7 +168,25 @@ class ControlPlaneSerializerSpec
         ControlPlaneEvent.TokenIssuedAudit(audit),
         ControlPlaneEvent.TokenIssuedAudit(lotAudit),
         ControlPlaneEvent.BreakpointPolicyUpserted(bpRule, "ops-1", "debug-lot", 5000L),
-        ControlPlaneEvent.BreakpointPolicyRemoved(BreakpointRuleId("bp-1"), "ops-1", "done", 6000L)
+        ControlPlaneEvent.BreakpointPolicyRemoved(BreakpointRuleId("bp-1"), "ops-1", "done", 6000L),
+        ControlPlaneEvent.BreakpointWaitEscalated(
+          workOrderId = wo1,
+          lotId = lot1,
+          primaryHoldId = HoldId("hold-bp-15m"),
+          targetNode = node1,
+          level = BreakpointWaitEscalationLevel.Remind15m,
+          parkedAtMillis = 123456L,
+          escalatedAtMillis = 1023456L
+        ),
+        ControlPlaneEvent.BreakpointWaitEscalated(
+          workOrderId = WorkOrderId("wo-cp-2"),
+          lotId = LotId("lot-cp-2"),
+          primaryHoldId = HoldId("hold-bp-60m"),
+          targetNode = NodeId("node-cp-2"),
+          level = BreakpointWaitEscalationLevel.Escalated60m,
+          parkedAtMillis = 234567L,
+          escalatedAtMillis = 3834567L
+        )
       )
 
       events.foreach { ev =>
@@ -206,7 +224,11 @@ class ControlPlaneSerializerSpec
           ),
           barrierMeta = Some(meta),
           recentTokenAudits = Vector(audit, lotAudit),
-          maxTokenAuditRetained = 64
+          maxTokenAuditRetained = 64,
+          breakpointWaitLevels = Map(
+            BreakpointWaitKey(lot1, HoldId("hold-bp-15m")) -> BreakpointWaitEscalationLevel.Remind15m,
+            BreakpointWaitKey(lot2, HoldId("hold-bp-60m")) -> BreakpointWaitEscalationLevel.Escalated60m
+          )
         )
         roundTrip(state, ControlPlaneSerializer.StateManifest) shouldBe state
       }
@@ -361,6 +383,36 @@ class ControlPlaneSerializerSpec
       )
       intercept[IllegalArgumentException](ser.toBinary(committedBarrierState)).getMessage shouldBe
         "RotationCommitted cannot be serialized as an active barrier phase"
+
+      val badBpLevelEvent = ControlPlaneEventPO(
+        schemaVersion = 1,
+        event = ControlPlaneEventPO.Event.BreakpointWaitEscalated(
+          CpBreakpointWaitEscalatedPO(
+            workOrderId = wo1.value,
+            lotId = lot1.value,
+            primaryHoldId = "hold-bad",
+            targetNode = node1.value,
+            level = 99,
+            parkedAtMillis = 1000L,
+            escalatedAtMillis = 2000L
+          )
+        )
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(badBpLevelEvent.toByteArray, ControlPlaneSerializer.EventManifest)
+      ).getMessage shouldBe "Unknown breakpoint wait escalation level code: 99"
+
+      val noneLevelEv = ControlPlaneEvent.BreakpointWaitEscalated(
+        wo1,
+        lot1,
+        HoldId("hold-none"),
+        node1,
+        BreakpointWaitEscalationLevel.None,
+        1000L,
+        2000L
+      )
+      intercept[IllegalArgumentException](ser.toBinary(noneLevelEv)).getMessage shouldBe
+        "BreakpointWaitEscalationLevel.None cannot be serialized as an escalation level"
     }
   }
 }

@@ -25,6 +25,15 @@ object ControlPlaneActor {
   private case object StuckTimerKey
   private case object EscalateTimerKey
   private case object ResignTimerKey
+  private final case class BreakpointWaitTimerKey(key: BreakpointWaitKey)
+
+  private final case class TrackedBreakpointWait(
+      workOrderId: WorkOrderId,
+      lotId: LotId,
+      primaryHoldId: HoldId,
+      targetNode: NodeId,
+      parkedAtMillis: Long
+  )
 
   def apply(
       controlPlaneId: String,
@@ -82,9 +91,13 @@ object ControlPlaneActor {
 
     type CpEf = Effect[ControlPlaneEvent, ControlPlaneState]
 
-    private var barrierDriverActive: Boolean = false
+    private var barrierDriverActive: Boolean                              = false
+    private var trackedWaits: Map[BreakpointWaitKey, TrackedBreakpointWait] = Map.empty
+    private var activeBpTimerKeys: Set[BreakpointWaitKey]                 = Set.empty
 
-    def onRecoveryCompleted(state: ControlPlaneState): Unit =
+    def onRecoveryCompleted(state: ControlPlaneState): Unit = {
+      trackedWaits = Map.empty
+      activeBpTimerKeys = Set.empty
       state.barrierMeta match {
         case None =>
           barrierDriverActive = false
@@ -94,6 +107,7 @@ object ControlPlaneActor {
           resignAndBroadcast(state.ledger, meta.barrier.pendingAreas)
           armTimersFor(meta)
       }
+    }
 
     def handleCommand(state: ControlPlaneState, cmd: ControlPlaneCommand): CpEf = cmd match {
       case c: InitiateRotationCommand            => handleInitiateRotation(state, c)
@@ -110,10 +124,14 @@ object ControlPlaneActor {
       case c: IssueTokenCommand             => handleIssueToken(state, c)
       case c: UpsertBreakpointPolicyCommand => handleUpsertBreakpoint(state, c)
       case c: RemoveBreakpointPolicyCommand => handleRemoveBreakpoint(state, c)
-      case c: GetControlPlaneSnapshot       => Effect.reply(c.replyTo)(state.toView(barrierDriverActive))
+      case c: TrackBreakpointWaitCommand    => handleTrackBreakpointWait(state, c)
+      case c: ClearBreakpointWaitCommand    => handleClearBreakpointWait(c)
+      case c: EscalateBreakpointWaitCommand => handleEscalateBreakpointWait(state, c)
+      case c: GetControlPlaneSnapshot       => Effect.reply(c.replyTo)(snapshotView(state))
       case StuckTimerTick                   => handleStuckTimerTick(state)
       case EscalateTimerTick                => handleEscalateTimerTick(state)
       case ResignTimerTick                  => handleResignTimerTick(state)
+      case BreakpointWaitTimerTick(key)     => handleBreakpointWaitTimerTick(state, key)
       case _                                => Effect.none
     }
 
@@ -212,7 +230,7 @@ object ControlPlaneActor {
         case Some(meta) if meta.barrier.phase == RotationPhase.RotationInitiated =>
           Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.RotationNotStuck)))
         case Some(meta) if meta.barrier.phase == RotationPhase.RotationEscalated =>
-          Effect.reply(cmd.replyTo)(Right(state.toView(barrierDriverActive)))
+          Effect.reply(cmd.replyTo)(Right(snapshotView(state)))
         case Some(meta) =>
           val now     = clock()
           val elapsed = now.toEpochMilli - meta.initiatedAtMillis
@@ -222,7 +240,7 @@ object ControlPlaneActor {
             val ev = RotationEscalated(meta.barrier.scope, meta.barrier.targetGeneration, meta.barrier.pendingAreas, now.toEpochMilli)
             Effect.persist(ev).thenRun { updated =>
               updated.barrierMeta.foreach(m => callbacks.onBarrierEscalated(m.barrier, m.barrier.pendingAreas))
-              cmd.replyTo ! Right(updated.toView(barrierDriverActive))
+              cmd.replyTo ! Right(snapshotView(updated))
             }
           }
       }
@@ -370,6 +388,179 @@ object ControlPlaneActor {
           val ev = BreakpointPolicyRemoved(cmd.ruleId, cmd.actor.operatorId.trim, cmd.actor.reason.trim, clock().toEpochMilli)
           Effect.persist(ev).thenReply(cmd.replyTo)(updated => Right(updated.ledger.breakpointPolicy))
       }
+    }
+
+    private def handleTrackBreakpointWait(state: ControlPlaneState, cmd: TrackBreakpointWaitCommand): CpEf = {
+      val idsValid =
+        cmd.workOrderId.value.trim.nonEmpty &&
+          cmd.lotId.value.trim.nonEmpty &&
+          cmd.primaryHoldId.value.trim.nonEmpty &&
+          cmd.targetNode.value.trim.nonEmpty
+      if (!idsValid || cmd.parkedAtMillis <= 0L) {
+        Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState)))
+      } else {
+        val key = BreakpointWaitKey(cmd.lotId, cmd.primaryHoldId)
+        trackedWaits.get(key) match {
+          case Some(existing) =>
+            Effect.reply(cmd.replyTo)(Right(waitEntryView(state, existing)))
+          case None =>
+            val entry = TrackedBreakpointWait(cmd.workOrderId, cmd.lotId, cmd.primaryHoldId, cmd.targetNode, cmd.parkedAtMillis)
+            trackedWaits = trackedWaits.updated(key, entry)
+            val durableLevel = state.breakpointWaitLevels.getOrElse(key, BreakpointWaitEscalationLevel.None)
+            armBreakpointWaitTimerIfNeeded(key, entry, durableLevel, clock().toEpochMilli)
+            Effect.reply(cmd.replyTo)(Right(waitEntryView(state, entry)))
+        }
+      }
+    }
+
+    private def handleClearBreakpointWait(cmd: ClearBreakpointWaitCommand): CpEf = {
+      val key = BreakpointWaitKey(cmd.lotId, cmd.primaryHoldId)
+      if (!trackedWaits.contains(key)) {
+        Effect.reply(cmd.replyTo)(false)
+      } else {
+        trackedWaits = trackedWaits.removed(key)
+        cancelBreakpointWaitTimer(key)
+        Effect.reply(cmd.replyTo)(true)
+      }
+    }
+
+    private def handleEscalateBreakpointWait(state: ControlPlaneState, cmd: EscalateBreakpointWaitCommand): CpEf = {
+      val key = BreakpointWaitKey(cmd.lotId, cmd.primaryHoldId)
+      trackedWaits.get(key) match {
+        case None =>
+          Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.BreakpointHoldNotFound)))
+        case Some(entry) =>
+          val durableLevel = state.breakpointWaitLevels.getOrElse(key, BreakpointWaitEscalationLevel.None)
+          if (durableLevel == BreakpointWaitEscalationLevel.Escalated60m) {
+            cancelBreakpointWaitTimer(key)
+            Effect.reply(cmd.replyTo)(Right(BreakpointWaitEscalationResult(waitEntryView(state, entry), emitted = false)))
+          } else {
+            val nowMs   = clock().toEpochMilli
+            val elapsed = nowMs - entry.parkedAtMillis
+            nextBreakpointEscalationLevel(durableLevel, elapsed) match {
+              case None =>
+                Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(ControlPlaneRejectCodes.BreakpointWaitThresholdNotElapsed)))
+              case Some(targetLevel) =>
+                persistBreakpointEscalation(key, entry, targetLevel, nowMs) { updated =>
+                  cmd.replyTo ! Right(BreakpointWaitEscalationResult(waitEntryView(updated, entry), emitted = true))
+                }
+            }
+          }
+      }
+    }
+
+    private def handleBreakpointWaitTimerTick(state: ControlPlaneState, key: BreakpointWaitKey): CpEf =
+      trackedWaits.get(key) match {
+        case None =>
+          cancelBreakpointWaitTimer(key)
+          Effect.none
+        case Some(entry) =>
+          val durableLevel = state.breakpointWaitLevels.getOrElse(key, BreakpointWaitEscalationLevel.None)
+          if (durableLevel == BreakpointWaitEscalationLevel.Escalated60m) {
+            cancelBreakpointWaitTimer(key)
+            Effect.none
+          } else {
+            val nowMs   = clock().toEpochMilli
+            val elapsed = nowMs - entry.parkedAtMillis
+            nextBreakpointEscalationLevel(durableLevel, elapsed) match {
+              case None =>
+                armBreakpointWaitTimerIfNeeded(key, entry, durableLevel, nowMs)
+                Effect.none
+              case Some(targetLevel) =>
+                persistBreakpointEscalation(key, entry, targetLevel, nowMs)(_ => ())
+            }
+          }
+      }
+
+    private def nextBreakpointEscalationLevel(
+        current: BreakpointWaitEscalationLevel,
+        elapsedMillis: Long
+    ): Option[BreakpointWaitEscalationLevel] = {
+      val remindMs   = settings.breakpointRemindThreshold.toMillis
+      val escalateMs = settings.breakpointEscalateThreshold.toMillis
+      current match {
+        case BreakpointWaitEscalationLevel.None =>
+          if (elapsedMillis >= escalateMs) Some(BreakpointWaitEscalationLevel.Escalated60m)
+          else if (elapsedMillis >= remindMs) Some(BreakpointWaitEscalationLevel.Remind15m)
+          else None
+        case BreakpointWaitEscalationLevel.Remind15m =>
+          if (elapsedMillis >= escalateMs) Some(BreakpointWaitEscalationLevel.Escalated60m)
+          else None
+        case BreakpointWaitEscalationLevel.Escalated60m =>
+          None
+      }
+    }
+
+    private def persistBreakpointEscalation(
+        key: BreakpointWaitKey,
+        entry: TrackedBreakpointWait,
+        targetLevel: BreakpointWaitEscalationLevel,
+        nowMs: Long
+    )(afterPersist: ControlPlaneState => Unit): CpEf = {
+      val ev = BreakpointWaitEscalated(
+        workOrderId = entry.workOrderId,
+        lotId = entry.lotId,
+        primaryHoldId = entry.primaryHoldId,
+        targetNode = entry.targetNode,
+        level = targetLevel,
+        parkedAtMillis = entry.parkedAtMillis,
+        escalatedAtMillis = nowMs
+      )
+      Effect.persist(ev).thenRun { updated =>
+        if (targetLevel == BreakpointWaitEscalationLevel.Escalated60m) {
+          cancelBreakpointWaitTimer(key)
+        } else {
+          armBreakpointWaitTimerIfNeeded(key, entry, targetLevel, nowMs)
+        }
+        val view = waitEntryView(updated, entry)
+        callbacks.onBreakpointWaitEscalated(view, nowMs)
+        afterPersist(updated)
+      }
+    }
+
+    private def armBreakpointWaitTimerIfNeeded(
+        key: BreakpointWaitKey,
+        entry: TrackedBreakpointWait,
+        level: BreakpointWaitEscalationLevel,
+        nowMs: Long
+    ): Unit =
+      level match {
+        case BreakpointWaitEscalationLevel.Escalated60m =>
+          cancelBreakpointWaitTimer(key)
+        case BreakpointWaitEscalationLevel.None =>
+          val rem = math.max(1L, (entry.parkedAtMillis + settings.breakpointRemindThreshold.toMillis) - nowMs)
+          timers.startSingleTimer(BreakpointWaitTimerKey(key), BreakpointWaitTimerTick(key), rem.millis)
+          activeBpTimerKeys = activeBpTimerKeys + key
+        case BreakpointWaitEscalationLevel.Remind15m =>
+          val rem = math.max(1L, (entry.parkedAtMillis + settings.breakpointEscalateThreshold.toMillis) - nowMs)
+          timers.startSingleTimer(BreakpointWaitTimerKey(key), BreakpointWaitTimerTick(key), rem.millis)
+          activeBpTimerKeys = activeBpTimerKeys + key
+      }
+
+    private def cancelBreakpointWaitTimer(key: BreakpointWaitKey): Unit = {
+      timers.cancel(BreakpointWaitTimerKey(key))
+      activeBpTimerKeys = activeBpTimerKeys - key
+    }
+
+    private def waitEntryView(state: ControlPlaneState, entry: TrackedBreakpointWait): BreakpointWaitEntryView = {
+      val key   = BreakpointWaitKey(entry.lotId, entry.primaryHoldId)
+      val level = state.breakpointWaitLevels.getOrElse(key, BreakpointWaitEscalationLevel.None)
+      BreakpointWaitEntryView(
+        workOrderId = entry.workOrderId,
+        lotId = entry.lotId,
+        primaryHoldId = entry.primaryHoldId,
+        targetNode = entry.targetNode,
+        parkedAtMillis = entry.parkedAtMillis,
+        level = level,
+        timerActive = activeBpTimerKeys.contains(key)
+      )
+    }
+
+    private def snapshotView(state: ControlPlaneState): ControlPlaneView = {
+      val waits = trackedWaits.values.toVector
+        .sortBy(e => (e.parkedAtMillis, e.lotId.value, e.primaryHoldId.value))
+        .map(waitEntryView(state, _))
+      state.toView(barrierDriverActive, waits)
     }
 
     private def handleStuckTimerTick(state: ControlPlaneState): CpEf =

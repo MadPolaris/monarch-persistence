@@ -617,7 +617,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   {const tm={};(d.recent||[]).forEach(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);if(m)tm[m[2]]=m[1]});
    panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)+'  '+(tm[l.slice(3)]||'—')).sort((a,b)=>(b.split('  ')[2]||'').localeCompare(a.split('  ')[2]||'')));
    const rh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recently changed'));
-   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c&&!c._moved){c._moved=1;const eh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recent events'));
+   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c&&!c._moved){c._moved=1;const eh=[...document.querySelectorAll('h2,span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
    if(eh){let ec=eh;let hh=0;while(ec&&hh<8&&!(ec.className||'').toString().includes('border')){ec=ec.parentElement;hh++}
    if(ec)c.replaceWith(ec)}else c.style.display='none'}}}
   panel('Skills',d.skills||[]);
