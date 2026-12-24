@@ -81,12 +81,11 @@ object WorkOrderEntity {
 
     def onRecoveryCompleted(state: WorkOrderState): Unit =
       state.terminalPhase match {
-        case Some(term) if !tombstoneTimerActive =>
+        case Some(term) =>
           armTombstoneTimer(term.terminalAtMillis)
         case None =>
           tombstoneTimerActive = false
           timers.cancel(TombstoneTimerKey)
-        case _ => ()
       }
 
     def handleCommand(state: WorkOrderState, cmd: WorkOrderCommand): WoEf = cmd match {
@@ -104,53 +103,65 @@ object WorkOrderEntity {
         Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderActivationParamConflict)))
       } else {
         (state.activationRecord, state.tombstone) match {
-          case (None, None) =>
-            if (cmd.totalRegisteredItems.exists(_ < 0L) || cmd.totalRegisteredAmountMinor.exists(_ < 0L)) {
-              Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WoCountMismatch)))
-            } else {
-              val effectiveConwip = cmd.conwipLimit.getOrElse(settings.conwipLimit)
-              val ev = WorkOrderActivated(
-                activationKey = cmd.request.activationKey,
-                workOrderId = workOrderId,
-                paramFingerprint = cmd.request.paramFingerprint,
-                parentActivationKey = cmd.request.parentActivationKey,
-                conwipLimit = effectiveConwip,
-                totalRegisteredItems = cmd.totalRegisteredItems,
-                totalRegisteredAmountMinor = cmd.totalRegisteredAmountMinor,
-                activatedAtMillis = clock().toEpochMilli
-              )
-              Effect.persist(ev).thenReply(cmd.replyTo) { updated =>
-                tombstoneTimerActive = false
-                Right(
-                  WorkOrderActivationReply(
-                    outcome = ActivationOutcome.Created(workOrderId, ev.activationKey, ev.parentActivationKey),
-                    emittedEvent = Some("WorkOrderActivated"),
-                    view = updated.toView(tombstoneTimerActive)
-                  )
-                )
-              }
-            }
-
-          case (Some(rec), _) =>
-            if (rec.activationKey != cmd.request.activationKey || rec.paramFingerprint != cmd.request.paramFingerprint) {
-              Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderActivationParamConflict)))
-            } else {
-              val outcome = rec.phase match {
-                case a: WorkOrderPhase.Active   => ActivationOutcome.AlreadyActive(rec.workOrderId, a)
-                case h: WorkOrderPhase.Held     => ActivationOutcome.AlreadyHeld(rec.workOrderId, h)
-                case t: WorkOrderPhase.Terminal => ActivationOutcome.AlreadyTerminal(rec.workOrderId, t.receiptRef, fromTombstone = false)
-              }
-              Effect.reply(cmd.replyTo)(Right(WorkOrderActivationReply(outcome, None, state.toView(tombstoneTimerActive))))
-            }
-
-          case (None, Some(tomb)) =>
-            if (tomb.activationKey != cmd.request.activationKey || tomb.paramFingerprint != cmd.request.paramFingerprint) {
-              Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderActivationParamConflict)))
-            } else {
-              val outcome = ActivationOutcome.AlreadyTerminal(tomb.workOrderId, tomb.terminalReceiptRef, fromTombstone = true)
-              Effect.reply(cmd.replyTo)(Right(WorkOrderActivationReply(outcome, None, state.toView(tombstoneTimerActive))))
-            }
+          case (None, None)       => activateFresh(cmd)
+          case (Some(rec), _)     => replyExistingRecord(state, rec, cmd)
+          case (None, Some(tomb)) => replyExistingTombstone(state, tomb, cmd)
         }
+      }
+
+    private def activateFresh(cmd: ActivateWorkOrderCommand): WoEf =
+      if (cmd.totalRegisteredItems.exists(_ < 0L) || cmd.totalRegisteredAmountMinor.exists(_ < 0L)) {
+        Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WoCountMismatch)))
+      } else {
+        val effectiveConwip = cmd.conwipLimit.getOrElse(settings.conwipLimit)
+        val ev = WorkOrderActivated(
+          activationKey = cmd.request.activationKey,
+          workOrderId = workOrderId,
+          paramFingerprint = cmd.request.paramFingerprint,
+          parentActivationKey = cmd.request.parentActivationKey,
+          conwipLimit = effectiveConwip,
+          totalRegisteredItems = cmd.totalRegisteredItems,
+          totalRegisteredAmountMinor = cmd.totalRegisteredAmountMinor,
+          activatedAtMillis = clock().toEpochMilli
+        )
+        Effect.persist(ev).thenReply(cmd.replyTo) { updated =>
+          tombstoneTimerActive = false
+          Right(
+            WorkOrderActivationReply(
+              outcome = ActivationOutcome.Created(workOrderId, ev.activationKey, ev.parentActivationKey),
+              emittedEvent = Some("WorkOrderActivated"),
+              view = updated.toView(tombstoneTimerActive)
+            )
+          )
+        }
+      }
+
+    private def replyExistingRecord(
+        state: WorkOrderState,
+        rec: ActivationRecord,
+        cmd: ActivateWorkOrderCommand
+    ): WoEf =
+      if (rec.activationKey != cmd.request.activationKey || rec.paramFingerprint != cmd.request.paramFingerprint) {
+        Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderActivationParamConflict)))
+      } else {
+        val outcome = rec.phase match {
+          case a: WorkOrderPhase.Active   => ActivationOutcome.AlreadyActive(rec.workOrderId, a)
+          case h: WorkOrderPhase.Held     => ActivationOutcome.AlreadyHeld(rec.workOrderId, h)
+          case t: WorkOrderPhase.Terminal => ActivationOutcome.AlreadyTerminal(rec.workOrderId, t.receiptRef, fromTombstone = false)
+        }
+        Effect.reply(cmd.replyTo)(Right(WorkOrderActivationReply(outcome, None, state.toView(tombstoneTimerActive))))
+      }
+
+    private def replyExistingTombstone(
+        state: WorkOrderState,
+        tomb: ActivationTombstone,
+        cmd: ActivateWorkOrderCommand
+    ): WoEf =
+      if (tomb.activationKey != cmd.request.activationKey || tomb.paramFingerprint != cmd.request.paramFingerprint) {
+        Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderActivationParamConflict)))
+      } else {
+        val outcome = ActivationOutcome.AlreadyTerminal(tomb.workOrderId, tomb.terminalReceiptRef, fromTombstone = true)
+        Effect.reply(cmd.replyTo)(Right(WorkOrderActivationReply(outcome, None, state.toView(tombstoneTimerActive))))
       }
 
     private def handleTransitionPhase(state: WorkOrderState, cmd: TransitionPhaseCommand): WoEf =
@@ -302,20 +313,30 @@ object WorkOrderEntity {
           }
       }
 
-    private def validateDispatched(state: WorkOrderState, d: FeederAdvanceOutcome.Dispatched): Either[RejectCode, Unit] = {
-      val e = d.entry
-      if (
-        d.upperBoundItems <= 0L ||
+    private def validateDispatched(state: WorkOrderState, d: FeederAdvanceOutcome.Dispatched): Either[RejectCode, Unit] =
+      if (hasInvalidPullUpperBounds(state, d)) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget))
+      } else if (exceedsConwipCeiling(state, d)) {
+        Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderConwipLimitReached))
+      } else {
+        validateDispatchedEntry(state, d)
+      }
+
+    private def hasInvalidPullUpperBounds(state: WorkOrderState, d: FeederAdvanceOutcome.Dispatched): Boolean =
+      d.upperBoundItems <= 0L ||
         d.upperBoundBytes.exists(_ <= 0L) ||
         (state.conwipLimit.maxInFlightBytes.isDefined && d.upperBoundBytes.isEmpty)
-      ) {
-        Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget))
-      } else if (
-        state.activeWipItems + d.upperBoundItems > state.conwipLimit.maxInFlightItems ||
-        state.conwipLimit.maxInFlightBytes.exists(lim => d.upperBoundBytes.exists(ub => state.activeWipBytes + ub > lim))
-      ) {
-        Left(CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderConwipLimitReached))
-      } else if (e.itemCount <= 0L || e.amountMinor < 0L || e.byteSize < 0L) {
+
+    private def exceedsConwipCeiling(state: WorkOrderState, d: FeederAdvanceOutcome.Dispatched): Boolean =
+      state.activeWipItems + d.upperBoundItems > state.conwipLimit.maxInFlightItems ||
+        ((state.conwipLimit.maxInFlightBytes, d.upperBoundBytes) match {
+          case (Some(lim), Some(ub)) => state.activeWipBytes + ub > lim
+          case _                     => false
+        })
+
+    private def validateDispatchedEntry(state: WorkOrderState, d: FeederAdvanceOutcome.Dispatched): Either[RejectCode, Unit] = {
+      val e = d.entry
+      if (e.itemCount <= 0L || e.amountMinor < 0L || e.byteSize < 0L) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget))
       } else if (e.itemCount > d.upperBoundItems || d.upperBoundBytes.exists(e.byteSize > _)) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.FeederSliceExceedsBound))
@@ -417,12 +438,8 @@ object WorkOrderEntity {
               (state.uncertainHeldItems + cmd.deltaUncertainHeldItems) +
               (state.pendingBreakpointItems + cmd.deltaPendingBreakpointItems)
           val nextActiveWipBytes = state.activeWipBytes + cmd.deltaActiveWipBytes
-          val clearsConwip =
-            state.feederBlockedBy == FeederBlockedBy.Conwip &&
-              (nextActiveWip < state.activeWipItems || nextActiveWipBytes < state.activeWipBytes) &&
-              nextActiveWip < state.conwipLimit.maxInFlightItems &&
-              state.conwipLimit.maxInFlightBytes.forall(lim => nextActiveWipBytes < lim)
-          val nextBlocked = if (clearsConwip) FeederBlockedBy.None else state.feederBlockedBy
+          val clearsConwip = shouldClearConwipBlock(state, nextActiveWip, nextActiveWipBytes)
+          val nextBlocked  = if (clearsConwip) FeederBlockedBy.None else state.feederBlockedBy
           val ev = WorkOrderConwipUpdated(
             deltaInFlightItems = cmd.deltaInFlightItems,
             deltaUncertainHeldItems = cmd.deltaUncertainHeldItems,
@@ -446,44 +463,55 @@ object WorkOrderEntity {
           }
       }
 
-    private def validateConwipConservation(state: WorkOrderState, cmd: UpdateConwipCommand): Either[RejectCode, Boolean] = {
-      val itemsBroken =
-        cmd.deltaCompletedItems < 0L ||
-          cmd.deltaFailedItems < 0L ||
-          state.inFlightItems + cmd.deltaInFlightItems < 0L ||
-          state.uncertainHeldItems + cmd.deltaUncertainHeldItems < 0L ||
-          state.pendingBreakpointItems + cmd.deltaPendingBreakpointItems < 0L ||
-          (cmd.deltaInFlightItems + cmd.deltaUncertainHeldItems + cmd.deltaPendingBreakpointItems + cmd.deltaCompletedItems + cmd.deltaFailedItems != 0L)
+    private def shouldClearConwipBlock(state: WorkOrderState, nextActiveWip: Long, nextActiveWipBytes: Long): Boolean =
+      state.feederBlockedBy == FeederBlockedBy.Conwip &&
+        (nextActiveWip < state.activeWipItems || nextActiveWipBytes < state.activeWipBytes) &&
+        nextActiveWip < state.conwipLimit.maxInFlightItems &&
+        state.conwipLimit.maxInFlightBytes.forall(lim => nextActiveWipBytes < lim)
 
-      val amountsBroken =
-        cmd.deltaCompletedAmountMinor < 0L ||
-          cmd.deltaFailedAmountMinor < 0L ||
-          state.inFlightAmountMinor + cmd.deltaInFlightAmountMinor < 0L ||
-          state.uncertainHeldAmountMinor + cmd.deltaUncertainHeldAmountMinor < 0L ||
-          state.pendingBreakpointAmountMinor + cmd.deltaPendingBreakpointAmountMinor < 0L ||
-          (cmd.deltaInFlightAmountMinor + cmd.deltaUncertainHeldAmountMinor + cmd.deltaPendingBreakpointAmountMinor + cmd.deltaCompletedAmountMinor + cmd.deltaFailedAmountMinor != 0L) ||
-          cmd.deltaActiveWipBytes > 0L ||
-          state.activeWipBytes + cmd.deltaActiveWipBytes < 0L ||
-          state.conwipLimit.maxInFlightBytes.exists(lim => state.activeWipBytes + cmd.deltaActiveWipBytes > lim)
-
-      if (itemsBroken || amountsBroken) {
+    private def validateConwipConservation(state: WorkOrderState, cmd: UpdateConwipCommand): Either[RejectCode, Boolean] =
+      if (isItemConservationBroken(state, cmd) || isAmountOrByteConservationBroken(state, cmd)) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken))
       } else {
-        val zeroDelta =
-          cmd.deltaInFlightItems == 0L &&
-            cmd.deltaUncertainHeldItems == 0L &&
-            cmd.deltaPendingBreakpointItems == 0L &&
-            cmd.deltaCompletedItems == 0L &&
-            cmd.deltaFailedItems == 0L &&
-            cmd.deltaInFlightAmountMinor == 0L &&
-            cmd.deltaUncertainHeldAmountMinor == 0L &&
-            cmd.deltaPendingBreakpointAmountMinor == 0L &&
-            cmd.deltaCompletedAmountMinor == 0L &&
-            cmd.deltaFailedAmountMinor == 0L &&
-            cmd.deltaActiveWipBytes == 0L
-        Right(zeroDelta)
+        Right(isZeroConwipDelta(cmd))
       }
-    }
+
+    private def isItemConservationBroken(state: WorkOrderState, cmd: UpdateConwipCommand): Boolean =
+      cmd.deltaCompletedItems < 0L ||
+        cmd.deltaFailedItems < 0L ||
+        state.inFlightItems + cmd.deltaInFlightItems < 0L ||
+        state.uncertainHeldItems + cmd.deltaUncertainHeldItems < 0L ||
+        state.pendingBreakpointItems + cmd.deltaPendingBreakpointItems < 0L ||
+        (cmd.deltaInFlightItems + cmd.deltaUncertainHeldItems + cmd.deltaPendingBreakpointItems + cmd.deltaCompletedItems + cmd.deltaFailedItems != 0L)
+
+    private def isAmountOrByteConservationBroken(state: WorkOrderState, cmd: UpdateConwipCommand): Boolean =
+      isAmountConservationBroken(state, cmd) || isByteConservationBroken(state, cmd)
+
+    private def isAmountConservationBroken(state: WorkOrderState, cmd: UpdateConwipCommand): Boolean =
+      cmd.deltaCompletedAmountMinor < 0L ||
+        cmd.deltaFailedAmountMinor < 0L ||
+        state.inFlightAmountMinor + cmd.deltaInFlightAmountMinor < 0L ||
+        state.uncertainHeldAmountMinor + cmd.deltaUncertainHeldAmountMinor < 0L ||
+        state.pendingBreakpointAmountMinor + cmd.deltaPendingBreakpointAmountMinor < 0L ||
+        (cmd.deltaInFlightAmountMinor + cmd.deltaUncertainHeldAmountMinor + cmd.deltaPendingBreakpointAmountMinor + cmd.deltaCompletedAmountMinor + cmd.deltaFailedAmountMinor != 0L)
+
+    private def isByteConservationBroken(state: WorkOrderState, cmd: UpdateConwipCommand): Boolean =
+      cmd.deltaActiveWipBytes > 0L || state.activeWipBytes + cmd.deltaActiveWipBytes < 0L
+
+    private def isZeroConwipDelta(cmd: UpdateConwipCommand): Boolean =
+      Seq(
+        cmd.deltaInFlightItems,
+        cmd.deltaUncertainHeldItems,
+        cmd.deltaPendingBreakpointItems,
+        cmd.deltaCompletedItems,
+        cmd.deltaFailedItems,
+        cmd.deltaInFlightAmountMinor,
+        cmd.deltaUncertainHeldAmountMinor,
+        cmd.deltaPendingBreakpointAmountMinor,
+        cmd.deltaCompletedAmountMinor,
+        cmd.deltaFailedAmountMinor,
+        cmd.deltaActiveWipBytes
+      ).forall(_ == 0L)
 
     private def armTombstoneTimer(terminalAtMillis: Long): Unit = {
       val nowMs = clock().toEpochMilli

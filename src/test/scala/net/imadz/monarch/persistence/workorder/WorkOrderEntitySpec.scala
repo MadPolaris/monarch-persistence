@@ -447,4 +447,544 @@ final class WorkOrderEntitySpec extends AnyFunSuite with BeforeAndAfterAll {
 
     testKit.stop(ref)
   }
+
+  test("Step 3 hardening: boundary totals, Terminal idempotency, Feeder bounds/amounts, and BusinessRejected duplicate/counters") {
+    val woZeroId = WorkOrderId(s"wo-zero-${idCounter.getAndIncrement()}")
+    val clockMs  = new AtomicLong(4000000L)
+    val settings = mkSettings(maxItems = 5L, maxBytes = Some(200L), graceMs = 5000L)
+    val actProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
+    val mutProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderMutationReply]]()
+
+    // 1. Zero totalRegisteredItems and totalRegisteredAmountMinor are valid boundaries (kills < -> <=)
+    val zeroRef = testKit.spawn(WorkOrderEntity(woZeroId, settings, WorkOrderCallbacks(), () => Instant.ofEpochMilli(clockMs.get())))
+    zeroRef ! WorkOrderCommand.ActivateWorkOrderCommand(
+      request = ActivationRequest(ActivationKey("k-zero"), woZeroId, "fp-zero", None),
+      conwipLimit = None,
+      totalRegisteredItems = Some(0L),
+      totalRegisteredAmountMinor = Some(0L),
+      replyTo = actProbe.ref
+    )
+    actProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.outcome == ActivationOutcome.Created(woZeroId, ActivationKey("k-zero"), None))
+        assert(r.view.unscannedItems == Some(0L))
+        assert(r.view.unscannedAmountMinor == Some(0L))
+      case Left(e) => fail(s"Expected zero-total activation to succeed, got $e")
+    }
+    testKit.stop(zeroRef)
+
+    // 2. Main entity for exact counters, Feeder boundaries, BusinessRejected duplicates, and Terminal AlreadyTerminal(fromTombstone=false)
+    val woId = WorkOrderId(s"wo-harden-feed-${idCounter.getAndIncrement()}")
+    val ref  = testKit.spawn(WorkOrderEntity(woId, settings, WorkOrderCallbacks(), () => Instant.ofEpochMilli(clockMs.get())))
+    ref ! WorkOrderCommand.ActivateWorkOrderCommand(
+      request = ActivationRequest(ActivationKey("k-hf"), woId, "fp-hf", None),
+      conwipLimit = None,
+      totalRegisteredItems = Some(5L),
+      totalRegisteredAmountMinor = Some(300L),
+      replyTo = actProbe.ref
+    )
+    actProbe.receiveMessage() match {
+      case Right(r) => assert(r.view.phase == "Active")
+      case Left(e)  => fail(s"Expected activation, got $e")
+    }
+
+    // 2a. upperBoundItems == 0 with valid upperBoundBytes -> InvalidPullBudget
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-ub0"),
+        upperBoundItems = 0L,
+        upperBoundBytes = Some(10L),
+        entry = FeederItemEntry("i-ub0", 1L, 10L, 10L, FeederCursor("i-ub0", 1L))
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget)))
+
+    // 2b. upperBoundBytes == Some(0L) with valid upperBoundItems -> InvalidPullBudget
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-ubb0"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(0L),
+        entry = FeederItemEntry("i-ubb0", 1L, 10L, 0L, FeederCursor("i-ubb0", 1L))
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget)))
+
+    // 2c. Dispatched entry with negative amountMinor or negative byteSize -> InvalidPullBudget
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-neg-amt"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(10L),
+        entry = FeederItemEntry("i-neg-amt", 1L, -1L, 0L, FeederCursor("i-neg-amt", 1L))
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget)))
+
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-neg-bytes"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(10L),
+        entry = FeederItemEntry("i-neg-bytes", 1L, 0L, -1L, FeederCursor("i-neg-bytes", 1L))
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget)))
+
+    // 2d. Dispatched entry with amountMinor == 0L and byteSize == 0L is valid boundary
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-zero-amt-bytes"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(10L),
+        entry = FeederItemEntry("i-zero-ab", 1L, 0L, 0L, FeederCursor("i-zero-ab", 1L))
+      ),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.scannedItems == 1L)
+        assert(r.view.unscannedItems == Some(4L))
+        assert(r.view.scannedAmountMinor == 0L)
+        assert(r.view.unscannedAmountMinor == Some(300L))
+      case Left(e) => fail(s"Expected zero amount/byte dispatch to succeed, got $e")
+    }
+
+    // 2e. Dispatched entry with positive amountMinor=200 -> exact scanned/dispatched/inFlight/unscanned amounts
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-200"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(50L),
+        entry = FeederItemEntry("i-200", 1L, 200L, 50L, FeederCursor("i-200", 2L))
+      ),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.scannedItems == 2L)
+        assert(r.view.unscannedItems == Some(3L))
+        assert(r.view.scannedAmountMinor == 200L)
+        assert(r.view.unscannedAmountMinor == Some(100L))
+        assert(r.view.dispatchedAmountMinor == 200L)
+        assert(r.view.inFlightAmountMinor == 200L)
+      case Left(e) => fail(s"Expected dispatch 200 to succeed, got $e")
+    }
+
+    // 2f. Exceeding totalRegisteredAmountMinor (200 + 150 > 300) -> WoCountMismatch
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-over-amt"),
+        upperBoundItems = 1L,
+        upperBoundBytes = Some(10L),
+        entry = FeederItemEntry("i-over-amt", 1L, 150L, 10L, FeederCursor("i-over-amt", 3L))
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.WoCountMismatch)))
+
+    // 2g. BusinessRejected with negative amountMinor -> InvalidPullBudget
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.BusinessRejected(
+        entry = FeederItemEntry("i-br-neg", 1L, -1L, 0L, FeederCursor("i-br-neg", 3L)),
+        reason = CoreRejectCodes.harmless("BIZ_ERR")
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidPullBudget)))
+
+    // 2h. BusinessRejected with amountMinor == 0L is valid boundary, records itemKey, and rejects duplicate
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.BusinessRejected(
+        entry = FeederItemEntry("i-br-0", 1L, 0L, 0L, FeederCursor("i-br-0", 3L)),
+        reason = CoreRejectCodes.harmless("BIZ_ERR")
+      ),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.businessRejectedItems == 1L)
+        assert(r.view.businessRejectedAmountMinor == 0L)
+        assert(r.view.scannedItems == 3L)
+      case Left(e) => fail(s"Expected zero-amount BusinessRejected to succeed, got $e")
+    }
+
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.BusinessRejected(
+        entry = FeederItemEntry("i-br-0", 1L, 0L, 0L, FeederCursor("i-br-0", 4L)),
+        reason = CoreRejectCodes.harmless("BIZ_ERR")
+      ),
+      mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.FeederItemAlreadyProcessed)))
+
+    // 2i. BusinessRejected reaching exact totalRegisteredAmountMinor boundary (200 + 100 == 300) succeeds & updates counters
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.BusinessRejected(
+        entry = FeederItemEntry("i-br-100", 1L, 100L, 0L, FeederCursor("i-br-100", 4L)),
+        reason = CoreRejectCodes.harmless("BIZ_ERR")
+      ),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.scannedItems == 4L)
+        assert(r.view.scannedAmountMinor == 300L)
+        assert(r.view.unscannedItems == Some(1L))
+        assert(r.view.unscannedAmountMinor == Some(0L))
+        assert(r.view.businessRejectedItems == 2L)
+        assert(r.view.businessRejectedAmountMinor == 100L)
+      case Left(e) => fail(s"Expected exact-boundary BusinessRejected to succeed, got $e")
+    }
+
+    // 2j. Settle inFlight items & amounts and verify completed/failed/inFlight amount counters
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      countsTowardConservation = true,
+      deltaInFlightItems = -2L,
+      deltaUncertainHeldItems = 0L,
+      deltaPendingBreakpointItems = 0L,
+      deltaCompletedItems = 1L,
+      deltaFailedItems = 1L,
+      deltaInFlightAmountMinor = -200L,
+      deltaCompletedAmountMinor = 120L,
+      deltaFailedAmountMinor = 80L,
+      deltaActiveWipBytes = -50L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.activeWipItems == 0L)
+        assert(r.view.inFlightAmountMinor == 0L)
+        assert(r.view.completedAmountMinor == 120L)
+        assert(r.view.failedAmountMinor == 80L)
+      case Left(e) => fail(s"Expected settle to succeed, got $e")
+    }
+
+    // 2k. Transition to Terminal -> idempotent ActivateWorkOrder returns AlreadyTerminal(fromTombstone = false)
+    ref ! WorkOrderCommand.TransitionPhaseCommand(WorkOrderPhaseTarget.ToTerminal("rcpt-hf"), mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) => assert(r.view.phase == "Terminal")
+      case Left(e)  => fail(s"Expected Terminal, got $e")
+    }
+    ref ! WorkOrderCommand.ActivateWorkOrderCommand(
+      request = ActivationRequest(ActivationKey("k-hf"), woId, "fp-hf", None),
+      conwipLimit = None,
+      totalRegisteredItems = None,
+      totalRegisteredAmountMinor = None,
+      replyTo = actProbe.ref
+    )
+    actProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.outcome == ActivationOutcome.AlreadyTerminal(woId, "rcpt-hf", fromTombstone = false))
+        assert(r.emittedEvent == None)
+      case Left(e) => fail(s"Expected AlreadyTerminal(fromTombstone=false), got $e")
+    }
+
+    testKit.stop(ref)
+  }
+
+  test("Step 3 hardening: isolated CONWIP item/amount/byte conservation guards, zero-delta checks, and unblock boundaries") {
+    val woId     = WorkOrderId(s"wo-harden-conwip-${idCounter.getAndIncrement()}")
+    val clockMs  = new AtomicLong(5000000L)
+    val settings = mkSettings(maxItems = 3L, maxBytes = Some(100L), graceMs = 5000L)
+    val actProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
+    val mutProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderMutationReply]]()
+
+    val ref = testKit.spawn(WorkOrderEntity(woId, settings, WorkOrderCallbacks(), () => Instant.ofEpochMilli(clockMs.get())))
+    ref ! WorkOrderCommand.ActivateWorkOrderCommand(
+      request = ActivationRequest(ActivationKey("k-hc"), woId, "fp-hc", None),
+      conwipLimit = None,
+      totalRegisteredItems = None,
+      totalRegisteredAmountMinor = None,
+      replyTo = actProbe.ref
+    )
+    actProbe.receiveMessage() match {
+      case Right(r) => assert(r.view.phase == "Active")
+      case Left(e)  => fail(s"Expected activation, got $e")
+    }
+
+    // Dispatch 3 items (60 bytes, 300 amount) -> at maxInFlightItems == 3, activeWipBytes == 60
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.Dispatched(
+        batchId = ProcessBatchId("pb-hc-1"),
+        upperBoundItems = 3L,
+        upperBoundBytes = Some(60L),
+        entry = FeederItemEntry("i-hc-1", 3L, 300L, 60L, FeederCursor("i-hc-1", 1L))
+      ),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.view.inFlightItems == 3L)
+        assert(r.view.inFlightAmountMinor == 300L)
+        assert(r.view.activeWipBytes == 60L)
+      case Left(e) => fail(s"Expected dispatch, got $e")
+    }
+
+    // Mark Conwip blocked
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.NotAccepted(FeederBlockedBy.Conwip, CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderConwipLimitReached)),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) => assert(r.view.feederBlockedBy == FeederBlockedBy.Conwip)
+      case Left(e)  => fail(s"Expected Conwip block, got $e")
+    }
+
+    // 1. Internal transfer inFlight -> uncertainHeld (1 item, 0 amount, -10 bytes):
+    //    nextActiveWip == 3 == maxInFlightItems, activeWipBytes drops 60 -> 50 (< 100), MUST keep Conwip blocked!
+    //    Also tests item-only + byte delta (kills #69, #78)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      countsTowardConservation = true,
+      deltaInFlightItems = -1L,
+      deltaUncertainHeldItems = 1L,
+      deltaPendingBreakpointItems = 0L,
+      deltaCompletedItems = 0L,
+      deltaFailedItems = 0L,
+      deltaActiveWipBytes = -10L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.activeWipItems == 3L)
+        assert(r.view.inFlightItems == 2L)
+        assert(r.view.uncertainHeldItems == 1L)
+        assert(r.view.activeWipBytes == 50L)
+        assert(r.view.feederBlockedBy == FeederBlockedBy.Conwip)
+      case Left(e) => fail(s"Expected internal transfer to uncertainHeld, got $e")
+    }
+
+    // 2. Internal transfer inFlight -> pendingBreakpoint (item-only, 0 amount, 0 bytes) keeps Conwip blocked (kills #70, #134)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      countsTowardConservation = true,
+      deltaInFlightItems = -1L,
+      deltaUncertainHeldItems = 0L,
+      deltaPendingBreakpointItems = 1L,
+      deltaCompletedItems = 0L,
+      deltaFailedItems = 0L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.activeWipItems == 3L)
+        assert(r.view.inFlightItems == 1L)
+        assert(r.view.pendingBreakpointItems == 1L)
+        assert(r.view.feederBlockedBy == FeederBlockedBy.Conwip)
+      case Left(e) => fail(s"Expected internal transfer to pendingBreakpoint, got $e")
+    }
+
+    // 3. Item-only isolated conservation failures (each with item sum == 0 and all other clauses false)
+    //    3a. deltaCompletedItems < 0 only (kills #84)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 1L, 0L, 0L, -1L, 0L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    3b. deltaFailedItems < 0 only (kills #86)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 1L, 0L, 0L, 0L, -1L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    3c. inFlightItems + delta < 0 only (kills #89)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, -2L, 0L, 0L, 2L, 0L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    3d. uncertainHeldItems + delta < 0 only (kills #92)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, -2L, 0L, 2L, 0L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    3e. pendingBreakpointItems + delta < 0 only (kills #95)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, 0L, -2L, 2L, 0L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+
+    // 4. Amount-only isolated conservation failures (item deltas == 0, amount sum == 0)
+    //    4a. deltaCompletedAmountMinor < 0 only (kills #103)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = 10L, deltaCompletedAmountMinor = -10L,
+      replyTo = mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    4b. deltaFailedAmountMinor < 0 only (kills #105)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = 10L, deltaFailedAmountMinor = -10L,
+      replyTo = mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    4c. inFlightAmountMinor + delta < 0 only (kills #108)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = -400L, deltaCompletedAmountMinor = 400L,
+      replyTo = mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    4d. uncertainHeldAmountMinor + delta < 0 only (kills #111)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaUncertainHeldAmountMinor = -10L, deltaCompletedAmountMinor = 10L,
+      replyTo = mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    4e. pendingBreakpointAmountMinor + delta < 0 only (kills #114)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaPendingBreakpointAmountMinor = -10L, deltaCompletedAmountMinor = 10L,
+      replyTo = mutProbe.ref
+    )
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+
+    // 5. Byte-only isolated conservation failures (activeWipBytes == 50, maxInFlightBytes == 100)
+    //    5a. deltaActiveWipBytes > 0 only (50 + 10 = 60 <= 100) (kills #121)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, 0L, 0L, 0L, 0L, deltaActiveWipBytes = 10L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+    //    5b. activeWipBytes + delta < 0 only (50 - 60 = -10 < 0) (kills #122, #124)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, 0L, 0L, 0L, 0L, deltaActiveWipBytes = -60L, replyTo = mutProbe.ref)
+    assert(mutProbe.receiveMessage() == Left(CoreRejectCodes.harmless(CoreRejectCodes.OutcomeConservationBroken)))
+
+    // 6. Move 1 item from uncertainHeld -> pendingBreakpoint (deltaInFlight == 0, item-only) (kills #130)
+    //    Then move 2 items from pendingBreakpoint -> inFlight (inFlight: 1 + 2 = 3, mutated 1 - 2 = -1) (kills #87)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, -1L, 1L, 0L, 0L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.uncertainHeldItems == 0L)
+        assert(r.view.pendingBreakpointItems == 2L)
+      case Left(e) => fail(s"Expected uncertainHeld->pendingBp transfer, got $e")
+    }
+
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 2L, 0L, -2L, 0L, 0L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.inFlightItems == 3L)
+        assert(r.view.pendingBreakpointItems == 0L)
+      case Left(e) => fail(s"Expected pendingBp->inFlight transfer, got $e")
+    }
+
+    // 7. Amount-only transfers & zero-delta checks (kills #106, #139, #141, #143, #145, #147)
+    //    7a. inFlightAmount -> uncertainHeldAmount (300 -> 100 inFlight, 200 uncertain) (kills #143)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = -200L, deltaUncertainHeldAmountMinor = 200L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.inFlightAmountMinor == 100L)
+        assert(r.view.uncertainHeldAmountMinor == 200L)
+      case Left(e) => fail(s"Expected amount transfer to uncertain, got $e")
+    }
+
+    //    7b. uncertainHeldAmount -> inFlightAmount (100 + 200 = 300; mutated 100 - 200 = -100) (kills #106)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = 200L, deltaUncertainHeldAmountMinor = -200L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.inFlightAmountMinor == 300L)
+        assert(r.view.uncertainHeldAmountMinor == 0L)
+      case Left(e) => fail(s"Expected amount transfer back to inFlight, got $e")
+    }
+
+    //    7c. inFlightAmount -> uncertain -> pendingBp -> failed & completed (kills #139, #141, #145, #147)
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = -100L, deltaUncertainHeldAmountMinor = 100L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) => assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+      case Left(e)  => fail(s"Expected amount transfer, got $e")
+    }
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaUncertainHeldAmountMinor = -100L, deltaPendingBreakpointAmountMinor = 100L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.pendingBreakpointAmountMinor == 100L)
+      case Left(e) => fail(s"Expected uncertain->pendingBp amount transfer, got $e")
+    }
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaPendingBreakpointAmountMinor = -100L, deltaFailedAmountMinor = 100L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.failedAmountMinor == 100L)
+      case Left(e) => fail(s"Expected pendingBp->failed amount transfer, got $e")
+    }
+    ref ! WorkOrderCommand.UpdateConwipCommand(
+      true, 0L, 0L, 0L, 0L, 0L,
+      deltaInFlightAmountMinor = -100L, deltaCompletedAmountMinor = 100L,
+      replyTo = mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.completedAmountMinor == 100L)
+      case Left(e) => fail(s"Expected inFlight->completed amount transfer, got $e")
+    }
+
+    // 8. Item-only settle: inFlight -1, completed +1 (kills #136) -> activeWip 3 -> 2 (< 3) clears Conwip!
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, -1L, 0L, 0L, 1L, 0L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.activeWipItems == 2L)
+        assert(r.view.feederBlockedBy == FeederBlockedBy.None)
+      case Left(e) => fail(s"Expected item-only settle, got $e")
+    }
+
+    // 9. Re-block Conwip while activeWipItems == 2 < 3 and activeWipBytes == 50 < 100, then do internal transfer
+    //    with 0 byte change: nextActiveWip == activeWipItems && nextActiveWipBytes == activeWipBytes -> MUST NOT clear Conwip (kills #74, #76)
+    ref ! WorkOrderCommand.AdvanceFeederCursorCommand(
+      FeederAdvanceOutcome.NotAccepted(FeederBlockedBy.Conwip, CoreRejectCodes.harmless(CoreRejectCodes.WorkOrderConwipLimitReached)),
+      mutProbe.ref
+    )
+    mutProbe.receiveMessage() match {
+      case Right(r) => assert(r.view.feederBlockedBy == FeederBlockedBy.Conwip)
+      case Left(e)  => fail(s"Expected Conwip re-block, got $e")
+    }
+
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, -1L, 0L, 1L, 0L, 0L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.activeWipItems == 2L)
+        assert(r.view.activeWipBytes == 50L)
+        assert(r.view.feederBlockedBy == FeederBlockedBy.Conwip)
+      case Left(e) => fail(s"Expected internal transfer keeping Conwip blocked, got $e")
+    }
+
+    // 10. Byte-only update (all item & amount deltas == 0, deltaActiveWipBytes = -10L) emits event & unblocks Conwip (kills #128)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, 0L, 0L, 0L, 0L, deltaActiveWipBytes = -10L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.activeWipBytes == 40L)
+        assert(r.view.feederBlockedBy == FeederBlockedBy.None)
+      case Left(e) => fail(s"Expected byte-only update to emit event and unblock, got $e")
+    }
+
+    // 11. PendingBreakpoint-only settle to failed (deltaInFlight == 0, deltaUncertain == 0, deltaPendingBp == -1, deltaFailed == +1) (kills #132)
+    ref ! WorkOrderCommand.UpdateConwipCommand(true, 0L, 0L, -1L, 0L, 1L, replyTo = mutProbe.ref)
+    mutProbe.receiveMessage() match {
+      case Right(r) =>
+        assert(r.emittedEvent == Some("WorkOrderConwipUpdated"))
+        assert(r.view.pendingBreakpointItems == 0L)
+        assert(r.view.failedItems == 1L)
+      case Left(e) => fail(s"Expected pendingBp->failed settle, got $e")
+    }
+
+    testKit.stop(ref)
+  }
 }

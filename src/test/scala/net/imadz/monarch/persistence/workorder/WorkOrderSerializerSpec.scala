@@ -321,5 +321,19 @@ final class WorkOrderSerializerSpec extends AnyFunSuite {
       feederBlockedBy = 1
     ).toByteArray
     intercept[IllegalArgumentException](serializer.fromBinary(badLimitState, WorkOrderSerializer.StateManifest))
+
+    val badOutcomeEvent = WorkOrderEvent.FeederCursorAdvanced(
+      outcomeKind = "BogusOutcome",
+      feederBlockedBy = FeederBlockedBy.None,
+      nextCursor = FeederCursor("k", 1L),
+      processBatchId = None,
+      itemKey = None,
+      itemCount = 1L,
+      amountMinor = 1L,
+      byteSize = 1L,
+      rejectCode = None,
+      atMillis = 10L
+    )
+    intercept[IllegalArgumentException](serializer.toBinary(badOutcomeEvent))
   }
 }
