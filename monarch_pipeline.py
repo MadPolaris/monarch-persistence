@@ -695,23 +695,33 @@ def validate_improvements_entries(
         raise ValueError(f"{source_label}: root must be a JSON array")
     validated: list[dict[str, str]] = []
     required = ("date", "link", "problem", "fix", "expect")
+    optional = ("after",)
+    allowed = set(required) | set(optional)
     for idx, item in enumerate(entries):
         if not isinstance(item, dict):
             raise ValueError(f"{source_label}[{idx}]: entry must be a JSON object")
-        extra = set(item.keys()) - set(required)
+        extra = set(item.keys()) - allowed
         if extra:
             raise ValueError(f"{source_label}[{idx}]: unexpected field(s): {sorted(extra)}")
         for k in required:
             v = item.get(k)
             if not isinstance(v, str) or not v.strip():
                 raise ValueError(f"{source_label}[{idx}]: '{k}' must be a non-empty string")
+        for k in optional:
+            if k in item and item[k] is not None:
+                if not isinstance(item[k], str) or not item[k].strip():
+                    raise ValueError(f"{source_label}[{idx}]: '{k}' must be a non-empty string when present")
         if not IMPROVEMENTS_DATE_RE.match(item["date"].strip()):
             raise ValueError(f"{source_label}[{idx}]: 'date' must match YYYY-MM-DD, got {item['date']!r}")
         if item["link"].strip() not in IMPROVEMENTS_ALLOWED_LINKS:
             raise ValueError(
                 f"{source_label}[{idx}]: 'link' must be one of {sorted(IMPROVEMENTS_ALLOWED_LINKS)}, got {item['link']!r}"
             )
-        validated.append({k: item[k].strip() for k in required})
+        cleaned = {k: item[k].strip() for k in required}
+        for k in optional:
+            if k in item and item[k] is not None:
+                cleaned[k] = item[k].strip()
+        validated.append(cleaned)
     return validated
 
 
