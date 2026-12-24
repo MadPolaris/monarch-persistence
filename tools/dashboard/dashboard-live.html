@@ -617,7 +617,20 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   panel('Recently changed',(d.recent||[]).map(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);return m?m[2]+'  '+m[1]:l}));
   panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)));
   panel('Skills',d.skills||[]);
-  panel('Toolchain commits',Object.entries(d.commits||{}).flatMap(([r,cs])=>['== '+r,...cs.slice(0,8).map(c=>c.replace(/^(\S+) (\S+) /,'$1  $2  '))]));
+  {const els=[...document.querySelectorAll('h2')].filter(e=>e.textContent.trim()==='Toolchain commits');
+   if(els.length){let card=els[0];let hops=0;while(card&&hops<8&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
+   if(card&&!card._tc){const box=[...card.querySelectorAll('div')].filter(d=>d.children.length>1&&!d.contains(els[0])).sort((a,b)=>b.children.length-a.children.length)[0];
+     if(box){card._tc=box;card._group=box.children[0].cloneNode(true)}}
+   if(card&&card._tc){const box=card._tc;box.innerHTML='';
+     Object.entries(d.commits||{}).forEach(([r,cs])=>{const g=card._group.cloneNode(true);
+       const leaves=[...g.querySelectorAll('*')].filter(e=>e.children.length===0);
+       if(leaves[0])leaves[0].textContent=r;
+       const list=g.children[1];const rowTpl=list?list.children[0].cloneNode(true):null;
+       if(list&&rowTpl){list.innerHTML='';cs.slice(0,8).forEach(c=>{const m=c.match(/^(\S+) (\S+) (.*)$/);const n=rowTpl.cloneNode(true);
+         const lf=[...n.querySelectorAll('*')].filter(e=>e.children.length===0);
+         if(m&&lf.length>=3){lf[0].textContent=m[1];lf[1].textContent=m[2];lf[2].textContent=m[3]}else if(lf.length)lf[0].textContent=c;
+         list.appendChild(n)})}
+       box.appendChild(g)})}}}
   panel("Recent events",d.audit.slice(-12).reverse().map(function(a){return [new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||a.log_tag||"-"),"phase="+a.phase,"rc="+(a.rc!=null?a.rc:"-"),"ok="+(a.ok!=null?a.ok:(a.verdict||"-")),"elapsed="+(a.elapsed_sec?a.elapsed_sec.toFixed(1)+"s":"-")].join("  ")}));
 }catch(e){}}
 upd();setInterval(upd,5000);
