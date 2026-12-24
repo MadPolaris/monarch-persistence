@@ -332,6 +332,164 @@ class TestMonarchPipelineHardening(unittest.TestCase):
                     {"workerRuns": 1, "reviewerRuns": 1, "gateRuns": 1, "gatePass": 1, "elapsed": 60.5},
                 )
 
+    def test_worker_timeout_skips_gate_before_final_attempt(self) -> None:
+        """Worker rc=124 on Attempt 1 (< max_retries) must skip heavy Gate and jump straight to Attempt 2."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            audit_file = td_path / "audit.jsonl"
+            feedback_file = td_path / "feedback.md"
+            rf_dir = td_path / "round_feedback"
+            cfg_file = td_path / "pipeline_config.json"
+            guardrail_file = td_path / "AGENTS.md"
+            prompt_file = td_path / "prompt.md"
+            cfg_file.write_text("{}", encoding="utf-8")
+            guardrail_file.write_text("# Guardrails\n", encoding="utf-8")
+            prompt_file.write_text("# Prompt\n", encoding="utf-8")
+
+            worker_calls = {"n": 0}
+            gate_calls = {"n": 0}
+
+            def fake_run_agent(*args, **kwargs):
+                if kwargs.get("is_reviewer"):
+                    return 0, "VERDICT: APPROVE\n", 5.0, {"conversation_id": "rev-1"}
+                worker_calls["n"] += 1
+                if worker_calls["n"] == 1:
+                    return 124, "timeout", 1200.0, {"conversation_id": "wrk-1"}
+                return 0, "done", 10.0, {"conversation_id": "wrk-1"}
+
+            def fake_run_gate(*args, **kwargs):
+                gate_calls["n"] += 1
+                return True, "ok", 3.0, "echo gate"
+
+            slice_obj = {"id": "W-TO-01", "title": "Timeout Probe", "slice_spec": "ProbeSpec"}
+            profile_cfg = {
+                "stages": {
+                    "harden": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "guardrails_files": [str(guardrail_file)],
+                        "worker_models": ["gemini-4-neon-high", "gemini-4-neon-high"],
+                        "reviewer_model": "gemini-4-neon-high",
+                        "max_retries": 2,
+                        "gate_timeout_sec": 60,
+                        "pre_gate_baseline": False,
+                        "gates": ["echo gate"],
+                    }
+                }
+            }
+            config = {"agent": {"resume_worker_sessions": True, "max_worker_resumes": 1}, "git": {"auto_commit": False}}
+
+            with mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file), mock.patch.object(
+                mp, "FEEDBACK_FILE", feedback_file
+            ), mock.patch.object(mp, "ROUND_FEEDBACK_DIR", rf_dir), mock.patch.object(
+                mp, "CONFIG_FILE", cfg_file
+            ), mock.patch.object(mp, "snapshot_protected_files", return_value={}), mock.patch.object(
+                mp, "collect_cross_repo_diff", return_value="diff"
+            ), mock.patch.object(mp, "run_agent", side_effect=fake_run_agent), mock.patch.object(
+                mp, "run_gate", side_effect=fake_run_gate
+            ):
+                outcome, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    profile_cfg=profile_cfg,
+                    stage_name="harden",
+                    config=config,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+                self.assertEqual(outcome, "ok", err)
+                self.assertEqual(worker_calls["n"], 2)
+                self.assertEqual(gate_calls["n"], 1, "Attempt 1 timeout must NOT invoke Gate")
+
+    def test_ring5_retro_appends_improvements_and_fail_closed_validation(self) -> None:
+        """Acceptance probe: retro appends valid improvement entries without altering history; bad JSON fails closed."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            imp_file = td_path / "improvements.json"
+            retro_dir = td_path / "retro"
+            audit_file = td_path / "audit.jsonl"
+            rf_dir = td_path / "round_feedback"
+            guardrail_file = td_path / "AGENTS.md"
+            prompt_file = td_path / "retro.md"
+            guardrail_file.write_text("# Guardrails\n", encoding="utf-8")
+            prompt_file.write_text("# Retro Prompt\n", encoding="utf-8")
+
+            seed = [
+                {
+                    "date": "2026-12-24",
+                    "link": "gate",
+                    "problem": "seed problem",
+                    "fix": "seed fix",
+                    "expect": "cycle↓",
+                }
+            ]
+            imp_file.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+
+            retro_output = (
+                "# Report\n\n"
+                "```json improvements_entries\n"
+                "[\n"
+                "  {\n"
+                '    "date": "2026-12-25",\n'
+                '    "link": "pipeline",\n'
+                '    "problem": "W2b1-03 worker rc=124 triggered 30m gate",\n'
+                '    "fix": "monarch_pipeline.py timeout short-circuit",\n'
+                '    "expect": "cycle(min/rule)↓"\n'
+                "  }\n"
+                "]\n"
+                "```\n"
+            )
+
+            cfg = {
+                "ring5_retrospective": {
+                    "enabled": True,
+                    "trigger": "always",
+                    "model": "gemini-4-neon-high",
+                    "prompt_file": str(prompt_file),
+                    "guardrails_files": [str(guardrail_file)],
+                    "evolution_targets": ["AGENTS.md"],
+                }
+            }
+            slice_obj = {"id": "W2b1-03", "title": "Test", "slice_start_sha": "626c5da"}
+
+            with mock.patch.object(mp, "IMPROVEMENTS_FILE", imp_file), mock.patch.object(
+                mp, "RETRO_DIR", retro_dir
+            ), mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file), mock.patch.object(
+                mp, "ROUND_FEEDBACK_DIR", rf_dir
+            ), mock.patch.object(
+                mp, "collect_cross_repo_diff", return_value="diff"
+            ), mock.patch.object(
+                mp, "run_agent", return_value=(0, retro_output, 12.3, {"conversation_id": "r5-1"})
+            ):
+                ok, report_path, _, err = mp.run_ring5_retrospective(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    config=cfg,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                )
+                self.assertTrue(ok, err)
+                self.assertIsNotNone(report_path)
+
+                updated = json.loads(imp_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(updated), 2)
+                self.assertEqual(updated[0], seed[0], "Historical entries must remain untouched")
+                self.assertEqual(updated[1]["link"], "pipeline")
+                self.assertEqual(updated[1]["date"], "2026-12-25")
+
+            # Fail-closed checks on malformed JSON / invalid link
+            imp_file.write_text("{broken json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mp.validate_improvements_file(imp_file)
+
+            imp_file.write_text(
+                json.dumps([{"date": "2026-12-25", "link": "unknown_link", "problem": "p", "fix": "f", "expect": "e"}]),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                mp.validate_improvements_file(imp_file)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

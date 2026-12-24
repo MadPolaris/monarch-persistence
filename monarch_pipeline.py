@@ -73,6 +73,14 @@ RUNTIME_DIR = PIPELINE_DIR / "runtime"
 LOCK_FILE = RUNTIME_DIR / "pipeline.lock"
 KEY_POOL_STATE_FILE = RUNTIME_DIR / "key_pool_state.json"
 LOGS_DIR = PIPELINE_DIR / "logs"
+IMPROVEMENTS_FILE = REPO_ROOT / "tools" / "dashboard" / "improvements.json"
+IMPROVEMENTS_ALLOWED_LINKS = frozenset(
+    {"specifier", "code", "harden", "gate", "ledger", "reviewer", "pipeline"}
+)
+IMPROVEMENTS_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+IMPROVEMENTS_BLOCK_RE = re.compile(
+    r"```json\s+improvements_entries\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
 AUDIT_LOG_FILE = LOGS_DIR / "audit.jsonl"
 
 GEMINI_CONFIG_FILE = pathlib.Path.home() / ".gemini" / "config" / "config.json"
@@ -678,6 +686,80 @@ def load_slice_audit(slice_id: str, include_start: bool = False) -> list[dict[st
         except json.JSONDecodeError:
             continue
     return rows
+
+
+def validate_improvements_entries(
+    entries: Any, source_label: str = "tools/dashboard/improvements.json"
+) -> list[dict[str, str]]:
+    if not isinstance(entries, list):
+        raise ValueError(f"{source_label}: root must be a JSON array")
+    validated: list[dict[str, str]] = []
+    required = ("date", "link", "problem", "fix", "expect")
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            raise ValueError(f"{source_label}[{idx}]: entry must be a JSON object")
+        extra = set(item.keys()) - set(required)
+        if extra:
+            raise ValueError(f"{source_label}[{idx}]: unexpected field(s): {sorted(extra)}")
+        for k in required:
+            v = item.get(k)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{source_label}[{idx}]: '{k}' must be a non-empty string")
+        if not IMPROVEMENTS_DATE_RE.match(item["date"].strip()):
+            raise ValueError(f"{source_label}[{idx}]: 'date' must match YYYY-MM-DD, got {item['date']!r}")
+        if item["link"].strip() not in IMPROVEMENTS_ALLOWED_LINKS:
+            raise ValueError(
+                f"{source_label}[{idx}]: 'link' must be one of {sorted(IMPROVEMENTS_ALLOWED_LINKS)}, got {item['link']!r}"
+            )
+        validated.append({k: item[k].strip() for k in required})
+    return validated
+
+
+def validate_improvements_file(path: Optional[pathlib.Path] = None) -> list[dict[str, str]]:
+    target = path or IMPROVEMENTS_FILE
+    if not target.exists():
+        return []
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{target}: invalid JSON ({exc})") from exc
+    return validate_improvements_entries(raw, source_label=str(target))
+
+
+def extract_retro_improvements(retro_markdown: str) -> list[dict[str, str]]:
+    """Extract optional ```json improvements_entries ...``` array emitted by Ring 5 retro."""
+    matches = IMPROVEMENTS_BLOCK_RE.findall(retro_markdown or "")
+    if not matches:
+        return []
+    combined: list[dict[str, str]] = []
+    for raw_block in matches:
+        parsed = json.loads(raw_block.strip())
+        combined.extend(validate_improvements_entries(parsed, source_label="ring5_retro:improvements_entries"))
+    return combined
+
+
+def append_improvements_entries(
+    new_entries: list[dict[str, str]],
+    path: Optional[pathlib.Path] = None,
+    dry_run: bool = False,
+) -> int:
+    """Append validated improvement entries to improvements.json without mutating history."""
+    target = path or IMPROVEMENTS_FILE
+    existing = validate_improvements_file(target)
+    validated_new = validate_improvements_entries(new_entries, source_label="ring5_retro:new_entries")
+    if not validated_new:
+        return 0
+    existing_keys = {(e["date"], e["link"], e["problem"]) for e in existing}
+    to_append = [e for e in validated_new if (e["date"], e["link"], e["problem"]) not in existing_keys]
+    if not to_append:
+        return 0
+    if not dry_run:
+        merged = existing + to_append
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+        # Fail-closed re-parse verification after write
+        validate_improvements_file(target)
+    return len(to_append)
 
 
 def load_config() -> dict[str, Any]:
@@ -2102,9 +2184,23 @@ def run_stage(
 
             if rc == 124:
                 worker_timed_out = True
+                if attempt < max_retries:
+                    msg = (
+                        f"Worker hit hard timeout (rc=124) after {w_elapsed:.1f}s on Attempt {attempt}/{max_retries}. "
+                        "Skipping heavy deterministic gate on partial work and resuming directly in next attempt."
+                    )
+                    log(f"[{slice_obj['id']}:{stage_name}] {msg}", "WARN")
+                    if not dry_run:
+                        existing_fb = FEEDBACK_FILE.read_text(encoding="utf-8").strip() if FEEDBACK_FILE.exists() else ""
+                        combined_fb = f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n\n---\n{existing_fb}" if existing_fb else f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n"
+                        atomic_write_text(FEEDBACK_FILE, combined_fb)
+                    record_round_feedback(
+                        slice_obj["id"], stage_name, attempt, "worker_timeout", model, "rc=124", msg, dry_run=dry_run
+                    )
+                    continue
                 log(
-                    f"[{slice_obj['id']}:{stage_name}] Worker hit timeout (rc=124) after {w_elapsed:.1f}s — "
-                    "checking deterministic gates on disk before retrying (preserves completed edits)...",
+                    f"[{slice_obj['id']}:{stage_name}] Worker hit timeout (rc=124) after {w_elapsed:.1f}s on final Attempt {attempt}/{max_retries} — "
+                    "checking deterministic gates on disk as last-chance rescue (preserves completed edits)...",
                     "WARN",
                 )
             elif rc != 0:
@@ -2339,6 +2435,12 @@ def run_ring5_retrospective(
         else "(no audit records yet / dry-run)"
     )
 
+    existing_improvements = validate_improvements_file()
+    improvements_context = (
+        json.dumps(existing_improvements[-15:], indent=2, ensure_ascii=False)
+        if existing_improvements
+        else "[]"
+    )
     log(
         f"[{slice_obj['id']}:ring5_retro] Running End-of-Round Ring 5 Attribution & Tooling Evolution "
         f"({model}, accumulated_feedback={len(feedback_items)})...",
@@ -2365,6 +2467,7 @@ def run_ring5_retrospective(
             ("Slice Packet", slice_packet_text),
             ("Accumulated 3-Stage Round Feedback Ledger", f"```json\n{feedback_markdown}\n```"),
             ("Slice Audit Telemetry", f"```json\n{audit_markdown}\n```"),
+            ("Existing Dashboard Improvements Timeline (`tools/dashboard/improvements.json`)", f"```json\n{improvements_context}\n```"),
             ("Authorized Harness / Tooling / Skill Hardening Targets", evolution_targets),
             (f"Full Slice Cross-Repo Diff (from `{base_sha}`)", diff_text),
         ],
@@ -2414,6 +2517,17 @@ def run_ring5_retrospective(
             shutil.copy2(report_path, archive_path)
         atomic_write_text(report_path, full_report)
         log(f"[{slice_obj['id']}:ring5_retro] Proposal saved to {report_path} ({elapsed:.1f}s).", "OK")
+
+    try:
+        new_improvements = extract_retro_improvements(retro_out)
+        added = append_improvements_entries(new_improvements, dry_run=dry_run)
+        if added > 0:
+            if dry_run:
+                log(f"[DRY-RUN] Would append {added} improvement entry(ies) to {IMPROVEMENTS_FILE}", "OK")
+            else:
+                log(f"[{slice_obj['id']}:ring5_retro] Appended {added} improvement entry(ies) to {IMPROVEMENTS_FILE}.", "OK")
+    except (ValueError, json.JSONDecodeError) as exc:
+        return False, report_path, len(feedback_items), f"Ring 5 improvements.json validation/append failed (fail-closed): {exc}"
 
     return True, report_path, len(feedback_items), None
 
@@ -2856,6 +2970,12 @@ def _cmd_run_locked(args: argparse.Namespace) -> None:
             and "specify" not in completed_preview
             and not (s.get("ears_files") or [])
         )
+        try:
+            validate_improvements_file()
+        except ValueError as exc:
+            log(f"Pre-start improvements.json validation FAILED (fail-closed): {exc}", "ERROR")
+            sys.exit(2)
+
         if not is_fresh_specify_only:
             ears_errs = validate_slice_ears_files(s, require_tck_match=True)
             if ears_errs:

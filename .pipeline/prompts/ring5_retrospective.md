@@ -29,3 +29,21 @@ Classify every actionable upgrade into concrete, verifiable engineering changes 
 
 ### 5. 待人类参与讨论与拍板议题（Human Discussion Agenda）
 - List 2–5 crisp decision items for the human engineer to discuss, prioritize, and approve before running `python3 monarch_pipeline.py approve <slice_id>`.
+
+### 6. Dashboard 持续改进时间线标准产出（`improvements_entries`）
+- Review `Existing Dashboard Improvements Timeline (tools/dashboard/improvements.json)` and the current slice's `Slice Audit Telemetry`.
+- At the end of your report, ALWAYS emit a fenced JSON block tagged **exactly** ```` ```json improvements_entries ```` containing a JSON array (append-only; NEVER rewrite historical entries):
+  - **One problem per entry** (never merge unrelated problems into one row). If no genuinely new problem or follow-up observation occurred, emit `[]` (do not pad).
+  - **Effect backfill rule**: compare the previous wave's `expect` against current audit numbers; when an effect is observed (confirmed or unfulfilled), state the measured before/after numbers in a NEW entry's `problem` field (e.g. `gate 死锁修复后 harden cycle 从 74→45 分钟`).
+  - **Strict schema** (exact 5 keys, no extra keys):
+    ```json
+    [
+      {
+        "date": "YYYY-MM-DD",
+        "link": "specifier|code|harden|gate|ledger|reviewer|pipeline",
+        "problem": "一句话带证据（哪个 slice / 哪次 reject / 哪个数字）",
+        "fix": "改进动作，带 commit 或文件引用",
+        "expect": "预期哪个指标变：cost(tok/rule) / cycle(min/rule) / yield(reviewer approve率) 哪个方向"
+      }
+    ]
+    ```
