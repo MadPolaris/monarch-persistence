@@ -619,7 +619,7 @@ async function upd(){try{const d=await(await fetch('/api')).json();
   panel('git working tree',d.git);
   {const els=[...document.querySelectorAll('h2')].filter(e=>e.children.length===0&&e.textContent.trim()==='Skills');
    if(els.length){let card=els[0];while(card&&!(card.className||'').toString().includes('border'))card=card.parentElement;let t=card.querySelector('table');
-    if(!t){t=document.createElement('table');card.appendChild(t)}
+    if(!t){[...card.children].forEach(c=>{if(c.tagName!=='H2'&&!c.contains(els[0]))c.remove()});t=document.createElement('table');card.appendChild(t)}
     t.innerHTML='<tr><th>skill</th><th>modified</th></tr>'+(d.skills||[]).map(s=>{const i=s.lastIndexOf('  ');return '<tr class="hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+s.slice(0,i)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+s.slice(i+2)+'</td></tr>'}).join('')}}
   panel('Toolchain commits',Object.entries(d.commits||{}).flatMap(([r,cs])=>['== '+r,...cs.slice(0,8)]));
   panel("Recent events",d.audit.slice(-12).reverse().map(function(a){return [new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||a.log_tag||"-"),"phase="+a.phase,"rc="+(a.rc!=null?a.rc:"-"),"ok="+(a.ok!=null?a.ok:(a.verdict||"-")),"elapsed="+(a.elapsed_sec?a.elapsed_sec.toFixed(1)+"s":"-")].join("  ")}));
