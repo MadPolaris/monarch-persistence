@@ -50,8 +50,9 @@ function data(){
  const commits={};
  for(const r of ['monarch-core','monarch-persistence','metarch-truthsrc']){
   try{commits[r]=cp.execSync(`git log --since=2026-12-20 --date=format:%m-%d --format="%ad %h %s" -40`,{cwd:path.join(HOME,'Workspaces/mad-polaris',r),timeout:5000}).toString().trim().split('\n').filter(Boolean)}catch{commits[r]=[]}}
- const coverage=[];try{for(const f of fs.readdirSync(path.join(EARS,'wave_2b1')).filter(f=>f.endsWith('.ears')&&!f.endsWith('.zh.ears')).sort()){
-  const t=read(path.join(EARS,'wave_2b1',f),'').toLowerCase();
+ const covSlice=slices.find(x=>x.status!=='done')||slices[slices.length-1];const coverageWave=covSlice?'wave_'+covSlice.id.slice(1,4):'';
+ const coverage=[];try{for(const f of fs.readdirSync(path.join(EARS,coverageWave)).filter(f=>f.endsWith('.ears')&&!f.endsWith('.zh.ears')).sort()){
+  const t=read(path.join(EARS,coverageWave,f),'').toLowerCase();
   coverage.push({file:f,items:(t.match(/items/g)||[]).length,amount:(t.match(/amount/g)||[]).length})}}catch{}
  let skills=[];try{skills=fs.readdirSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills')).filter(s=>!s.startsWith('.')).map(s=>s+'  '+fs.statSync(path.join(HOME,'Workspaces/mad-polaris/.agents/skills',s)).mtime.toLocaleString('sv-SE',{hour12:false}).slice(0,16))}catch{}
  let newestSrc=null;try{newestSrc=cp.execSync(`find src -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1`,{cwd:REPO,timeout:5000}).toString().trim()}catch{}
@@ -59,7 +60,7 @@ function data(){
  let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
 const sliceEars=slices.map(sl=>({id:sl.id,files:(sl.ears_files||[]).map(f=>{let rules=0,ax=0,pred=0,rej=0,emit=0;try{const txt=read(path.join(EARS,f),"");for(const l of txt.split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith("AX-"))ax++;else rules++}if(/^\s+\w+\s+=.+\bas\b/.test(l))pred++;if(/SHALL\s+reject/.test(l))rej++;if(/\bemit\b/i.test(l))emit++}}catch{}return{file:f,rules,axioms:ax,pred,rej,emit}})}));
 const sliceScale=slices.map(sl=>{const targets=(sl.target_files||[]).filter(f=>!f.includes('*')&&!f.startsWith('..'));let files=0,loc=0;for(const tf of targets){const p=path.join(REPO,tf);try{if(fs.existsSync(p)&&fs.statSync(p).isFile()){files++;loc+=read(p,'').split('\n').length}}catch{}}return{id:sl.id,kind:sl.slice_kind||(sl.id.endsWith('-00')?'spec':'rules'),targetCount:(sl.target_files||[]).length,files,loc}});
- return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),feedback,logs,lock,commits,skills,coverage,
+ return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),gateAudit:audit.filter(a=>a.event!=='start'&&(a.phase==='gate'||a.phase==='pre_gate_baseline')),reviewerAudit:audit.filter(a=>a.event!=='start'&&a.phase==='reviewer'),feedback,logs,lock,commits,skills,coverage,coverageWave,
   ears:earsStats(),git:gitStatus(),recent:recentFiles(),procs:procs(),
   sliceEars,sliceScale,improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
 const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipeline</title>
@@ -67,7 +68,7 @@ const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipe
 h1{font-size:20px}h2{font-size:16px;margin-top:28px;color:#8fd0ff}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #2a3a52;padding:5px 8px;text-align:right}th{background:#16233a}td:first-child,th:first-child{text-align:left}
 .flow{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.node{border:2px solid #2a3a52;border-radius:8px;padding:8px 12px;background:#131f33}
-.node.done{border-color:#2e7d4f}.node.now{border-color:#ffb020;background:#3a2c10;box-shadow:0 0 12px #ffb02066}
+.node.done{border-color:#2e7d4f}.node.blocked{border-color:#ff7b72}.node.now{border-color:#ffb020;background:#3a2c10;box-shadow:0 0 12px #ffb02066}
 .node small{display:block;color:#93a7c4}pre{background:#0a0f18;padding:10px;overflow:auto;max-height:300px;font-size:12px}
 .bad{color:#ff7b72}.ok{color:#7ee2a0}.dim{color:#93a7c4}.card{background:#131f33;border:1px solid #2a3a52;border-radius:8px;padding:12px;margin:10px 0}</style>
 <h1>Monarch Pipeline 看板 <span class=dim id=now></span></h1><div id=app>加载中…</div>
@@ -76,7 +77,7 @@ const lt=t=>new Date(t).toLocaleString('zh-CN',{hour12:false}).slice(5);const fm
 async function load(){const d=await(await fetch('/api')).json();render(d)}
 function render(d){
  document.getElementById('now').textContent='· '+new Date(d.now).toLocaleTimeString()+' 自动刷新';
- const cur=d.slices.find(s=>s.status==='in_progress');
+ const cur=d.slices.find(s=>s.status==='in_progress')||d.slices.find(s=>s.status==='blocked')||d.slices.find(s=>s.status==='pending');
  const last=d.audit[d.audit.length-1];
  // flow position: last audit event + what's presumably running next
  let html='';
@@ -91,7 +92,7 @@ function render(d){
  // wave + slice progress
  {const done=d.slices.filter(x=>x.status==='done').length;
   html+='<div class=card><b>本波进度</b> '+done+'/'+d.slices.length+' 切片完成<div class=flow>';
-  for(const x of d.slices){const cls=x.status==='done'?'done':x.status==='in_progress'?'now':'';
+  for(const x of d.slices){const cls=x.status==='done'?'done':x.status==='in_progress'?'now':x.status==='blocked'?'blocked':'';
    html+='<div class="node '+cls+'">'+x.id+'<small>'+x.status+' · '+(x.completed_stages||[]).join(',')+'</small></div>'}
   html+='</div></div>';
   if(cur){const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};
@@ -118,7 +119,7 @@ function render(d){
  for(const [w,e] of Object.entries(d.ears))html+='<tr><td>'+w+'</td><td>'+e.files+'</td><td>'+fmt(e.lines)+'</td><td>'+e.rules+'</td><td>'+e.axioms+'</td><td>'+e.reject+'</td><td>'+e.emit+'</td><td>'+(e.files?(e.rules/e.files).toFixed(1):'—')+'</td></tr>';
  html+='</table>';
  html+='<h2>最近事件（系统时间）</h2><pre>'+d.audit.slice(-15).map(a=>lt(a.ts)+' '+a.slice_id+' '+a.stage+'/'+a.phase+' a'+(a.attempt||'-')+' '+(a.rc!=null?'rc='+a.rc:'')+(a.ok!=null?' ok='+a.ok:'')+' '+min(a.elapsed_sec)+'min').join('\\n')+'</pre>';
- html+='<h2>维度覆盖 wave_2b1（amount=0 红）</h2><table><tr><th>文件</th><th>items</th><th>amount</th></tr>'+(d.coverage||[]).map(c=>'<tr'+(c.amount===0&&c.items>2?' style="color:#ff7b72"':'')+'><td>'+c.file+'</td><td>'+c.items+'</td><td>'+c.amount+'</td></tr>').join('')+'</table>';
+ html+='<h2>维度覆盖 '+(d.coverageWave||'')+'（amount=0 红）</h2><table><tr><th>文件</th><th>items</th><th>amount</th></tr>'+(d.coverage||[]).map(c=>'<tr'+(c.amount===0&&c.items>2?' style="color:#ff7b72"':'')+'><td>'+c.file+'</td><td>'+c.items+'</td><td>'+c.amount+'</td></tr>').join('')+'</table>';
  html+='<h2>工具链/流程增强提交（12-20 起，三仓）</h2>';
  for(const [r,cs] of Object.entries(d.commits||{}))html+='<h3>'+r+'</h3><pre>'+cs.join('\\n').replace(/</g,'&lt;')+'</pre>';
  html+='<h2>Skills（.agents/skills，最后修改）</h2><pre>'+(d.skills||[]).join('\\n')+'</pre>';
@@ -129,7 +130,7 @@ load();setInterval(load,5000);
 http.createServer((req,res)=>{
  if(req.url==='/api'){res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(data()))}
  else if(req.url==='/stitch'){res.writeHead(200,{'content-type':'text/html;charset=utf-8'});let h=read(path.join(__dirname,'dashboard-live.html'),HTML);h=h.replace(/<body[^>]*>/,m=>m+`<div id=prog style="display:none;background:linear-gradient(90deg,#0d1626,#14243f);color:#e8eef7;padding:12px 18px;font:500 14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:.02em;border-bottom:1px solid rgba(255,176,32,.55);box-shadow:0 2px 12px rgba(0,0,0,.35)">进度加载中…</div><script>
-async function prog(){try{const d=await(await fetch('/api')).json();const cur=d.slices.find(x=>x.status==='in_progress');const done=d.slices.filter(x=>x.status==='done').length;const ev=cur?d.audit.filter(a=>a.slice_id===cur.id):[];const le=ev[ev.length-1]||{};const lt=t=>new Date(t).toLocaleTimeString([],{hour12:false});const since=le.ts?Math.round((Date.now()-new Date(le.ts))/60000):'-';document.getElementById('prog').innerHTML='EARS '+(d.sliceEars||[]).map(x=>x.id.slice(5)+":"+x.files.length+"f/"+x.files.reduce((a,f)=>a+f.rules,0)+"r").join(" ")+' · '+'<b>本波进度</b> '+done+'/'+d.slices.length+' 切片完成 · 当前 '+(cur?cur.id:'无')+' '+(le.stage||'')+' 上一事件 '+(le.phase||'')+' '+(le.verdict||'')+' '+lt(le.ts)+'（'+since+' 分钟前）· 最近源码写入 '+((d.progress&&d.progress.newestSrc)||'').split(' ').slice(1).join(' ')}catch(e){}}
+async function prog(){try{const d=await(await fetch('/api')).json();const cur=d.slices.find(x=>x.status==='in_progress')||d.slices.find(x=>x.status==='blocked')||d.slices.find(x=>x.status==='pending');const done=d.slices.filter(x=>x.status==='done').length;const ev=cur?d.audit.filter(a=>a.slice_id===cur.id):[];const le=ev[ev.length-1]||{};const lt=t=>new Date(t).toLocaleTimeString([],{hour12:false});const since=le.ts?Math.round((Date.now()-new Date(le.ts))/60000):'-';document.getElementById('prog').innerHTML='EARS '+(d.sliceEars||[]).map(x=>x.id.slice(5)+":"+x.files.length+"f/"+x.files.reduce((a,f)=>a+f.rules,0)+"r").join(" ")+' · '+'<b>本波进度</b> '+done+'/'+d.slices.length+' 切片完成 · 当前 '+(cur?cur.id+' '+cur.status:'无')+' '+(le.stage||'')+' 上一事件 '+(le.phase||'')+' '+(le.verdict||'')+' '+lt(le.ts)+'（'+since+' 分钟前）· 最近源码写入 '+((d.progress&&d.progress.newestSrc)||'').split(' ').slice(1).join(' ')}catch(e){}}
 prog();setInterval(prog,5000);</script>`);res.end(h)}
  else{res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(HTML)}
-}).listen(PORT,()=>console.log('http://localhost:'+PORT));
+}).listen(PORT,()=>{console.log('http://localhost:'+PORT);try{const v=require('./check-no-hardcoded-status').check(__dirname);if(v.length)console.error('HARDCODE GUARD FAIL\n'+v.join('\n'));else console.log('hardcode guard: ok')}catch(e){console.error('hardcode guard failed to run: '+e.message)}});
