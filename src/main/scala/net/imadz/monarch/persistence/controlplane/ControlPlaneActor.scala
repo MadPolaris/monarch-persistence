@@ -42,6 +42,23 @@ object ControlPlaneActor {
       callbacks: ControlPlaneCallbacks = ControlPlaneCallbacks(),
       clock: () => Instant = () => Instant.now()
   ): Behavior[ControlPlaneCommand] =
+    applyWithRecoveryMode(
+      controlPlaneId = controlPlaneId,
+      signer = signer,
+      settings = settings,
+      callbacks = callbacks,
+      clock = clock,
+      autoArmOnRecovery = true
+    )
+
+  private[controlplane] def applyWithRecoveryMode(
+      controlPlaneId: String,
+      signer: TokenProofSigner,
+      settings: ControlPlaneSettings,
+      callbacks: ControlPlaneCallbacks = ControlPlaneCallbacks(),
+      clock: () => Instant = () => Instant.now(),
+      autoArmOnRecovery: Boolean
+  ): Behavior[ControlPlaneCommand] =
     Behaviors.setup { ctx =>
       Behaviors.withTimers { timers =>
         val runtime = new ControlPlaneRuntime(
@@ -59,7 +76,7 @@ object ControlPlaneActor {
           commandHandler = runtime.handleCommand,
           eventHandler = (state, event) => state.applyEvent(event)
         ).receiveSignal {
-          case (state, RecoveryCompleted) => runtime.onRecoveryCompleted(state)
+          case (state, RecoveryCompleted) if autoArmOnRecovery => runtime.onRecoveryCompleted(state)
         }.withRetention(
           RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
         )
@@ -404,7 +421,7 @@ object ControlPlaneActor {
           cmd.lotId.value.trim.nonEmpty &&
           cmd.primaryHoldId.value.trim.nonEmpty &&
           cmd.targetNode.value.trim.nonEmpty
-      if (!idsValid || cmd.parkedAtMillis <= 0L) {
+      if (!idsValid || cmd.parkedAtMillis <= 0L || (state.barrierMeta.isDefined && !barrierDriverActive)) {
         Effect.reply(cmd.replyTo)(Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState)))
       } else {
         val key = BreakpointWaitKey(cmd.lotId, cmd.primaryHoldId)

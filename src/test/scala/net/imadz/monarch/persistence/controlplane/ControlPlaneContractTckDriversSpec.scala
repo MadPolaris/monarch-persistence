@@ -72,6 +72,76 @@ private[controlplane] object ControlPlaneContractTckHarness {
       clockMs: AtomicLong
   )
 
+  def barrierPhaseName(view: ControlPlaneView): String =
+    view.activeBarrier.map(_.barrier.phase) match {
+      case None                                 => "None"
+      case Some(RotationPhase.RotationInitiated) => "Initiated"
+      case Some(RotationPhase.RotationStuck)     => "Stuck"
+      case Some(RotationPhase.RotationEscalated) => "Escalated"
+      case Some(RotationPhase.RotationCommitted) => "None"
+    }
+
+  def seedTrackBreakpointWaitActor(
+      testKit: ActorTestKit,
+      w: ControlPlaneTrackBreakpointWaitEarsContract.Witness
+  ): SeededCp = {
+    val s       = w.state
+    val cpId    = s"cp-tck-${idCounter.getAndIncrement()}"
+    val clockMs = new AtomicLong(ParkedAtMillis)
+    val level   = parseLevel(s.bpWaitLevel)
+    val barrierMetaOpt =
+      if (!s.barrierActive) None
+      else {
+        val phase = s.barrierPhase match {
+          case "Initiated" => RotationPhase.RotationInitiated
+          case "Stuck"     => RotationPhase.RotationStuck
+          case "Escalated" => RotationPhase.RotationEscalated
+          case other       => throw new IllegalArgumentException(s"Unknown barrierPhase: $other")
+        }
+        val barrier = RotationBarrier(
+          scope = RotationScope.SystemScope,
+          targetGeneration = 2L,
+          expectedAreas = Set(AreaId("area-pend-1")),
+          ackedAreas = Set.empty,
+          phase = phase
+        )
+        Some(ActiveBarrierMetadata(barrier, ParkedAtMillis, None, None, "admin-tck", "seed-track"))
+      }
+    val bpLevels =
+      if (level == BreakpointWaitEscalationLevel.None) Map.empty[BreakpointWaitKey, BreakpointWaitEscalationLevel]
+      else Map(WaitKey -> level)
+    if (barrierMetaOpt.isDefined || bpLevels.nonEmpty) {
+      val snapKit = SnapshotTestKit(testKit.system)
+      val persisted = ControlPlaneState(
+        controlPlaneId = cpId,
+        ledger = ControlPlaneLedger(activeBarrier = barrierMetaOpt.map(_.barrier)),
+        barrierMeta = barrierMetaOpt,
+        maxTokenAuditRetained = 32,
+        breakpointWaitLevels = bpLevels
+      )
+      snapKit.persistForRecovery(ControlPlaneActor.persistenceIdFor(cpId), (SnapshotMeta(1L, ParkedAtMillis), persisted))
+    }
+    val autoArm = !(s.barrierActive && !s.barrierDriverActive)
+    val ref = testKit.spawn(
+      ControlPlaneActor.applyWithRecoveryMode(
+        controlPlaneId = cpId,
+        signer = signer,
+        settings = makeSettings(),
+        clock = () => Instant.ofEpochMilli(clockMs.get()),
+        autoArmOnRecovery = autoArm
+      )
+    )
+    if (s.bpWaitTracked) {
+      val p = testKit.createTestProbe[Either[RejectCode, BreakpointWaitEntryView]]()
+      ref ! TrackBreakpointWaitCommand(WoId, LotId1, HoldId1, NodeId1, ParkedAtMillis, p.ref)
+      p.receiveMessage() match {
+        case Right(_)  => ()
+        case Left(err) => throw new IllegalStateException(s"Failed to seed tracked breakpoint wait: $err")
+      }
+    }
+    SeededCp(cpId, ref, clockMs)
+  }
+
   def seedBreakpointWaitActor(
       testKit: ActorTestKit,
       bpWaitLevel: String,
@@ -196,9 +266,17 @@ class ControlPlaneTrackBreakpointWaitDriverSpec
   }
 
   override protected def driveTrackBreakpointWait(w: Witness): ExecutionResult = {
-    val seeded = seedBreakpointWaitActor(testKit, w.state.bpWaitLevel, w.state.bpWaitTracked)
-    val (bLvl, bTimer, bTracked) = bpSnapshot(viewOf(testKit, seeded.ref))
-    val before = StateSnapshot(bLvl, bTimer, bTracked)
+    val seeded = seedTrackBreakpointWaitActor(testKit, w)
+    val bView  = viewOf(testKit, seeded.ref)
+    val (bLvl, bTimer, bTracked) = bpSnapshot(bView)
+    val before = StateSnapshot(
+      barrierActive = bView.activeBarrier.isDefined,
+      barrierDriverActive = bView.barrierDriverActive,
+      barrierPhase = barrierPhaseName(bView),
+      bpWaitLevel = bLvl,
+      bpWaitTimerActive = bTimer,
+      bpWaitTracked = bTracked
+    )
 
     val woId     = if (w.idsValid) WoId else WorkOrderId("")
     val parkedAt = if (w.parkedAtPositive) ParkedAtMillis else 0L
@@ -206,8 +284,16 @@ class ControlPlaneTrackBreakpointWaitDriverSpec
     seeded.ref ! TrackBreakpointWaitCommand(woId, LotId1, HoldId1, NodeId1, parkedAt, probe.ref)
     val reply = probe.receiveMessage()
 
-    val (aLvl, aTimer, aTracked) = bpSnapshot(viewOf(testKit, seeded.ref))
-    val after = StateSnapshot(aLvl, aTimer, aTracked)
+    val aView = viewOf(testKit, seeded.ref)
+    val (aLvl, aTimer, aTracked) = bpSnapshot(aView)
+    val after = StateSnapshot(
+      barrierActive = aView.activeBarrier.isDefined,
+      barrierDriverActive = aView.barrierDriverActive,
+      barrierPhase = barrierPhaseName(aView),
+      bpWaitLevel = aLvl,
+      bpWaitTimerActive = aTimer,
+      bpWaitTracked = aTracked
+    )
 
     val outcome: Outcome = reply match {
       case Left(rc) => Outcome.Rejected(rc.businessCode)
