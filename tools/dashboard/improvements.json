@@ -2,6 +2,14 @@
  {
   "date": "2026-12-24",
   "link": "specifier",
+  "problem": "维度对齐靠人工，规格锁定后回补成本高",
+  "fix": "R-14/R-15 + companionDimensions + Option A EARS 回补",
+  "expect": "维度缺口在 specify 暴露，code 返工↓",
+  "after": "W2b1-01"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "specifier",
   "problem": "维度投影丢失：SettleFeedback 漏 amount 维，TCK 与代码同源全绿",
   "fix": "26 行维度覆盖表 + EARS 回补 + reviewer 不变量攻击",
   "expect": "specify/code 良率↑，返工↓",
@@ -27,7 +35,7 @@
   "date": "2026-12-25",
   "link": "gate",
   "problem": "sbt-protoc 1.0.6 FIFO 死锁，tier2 gate 卡 30 分钟",
-  "fix": "升级 sbt-protoc（修复中）",
+  "fix": "升级 sbt-protoc 1.0.7，死锁已修 (7591aa0)",
   "expect": "cycle↓，harden 不再多烧半小时",
   "after": "W2b1-03"
  },
@@ -35,8 +43,48 @@
   "date": "2026-12-25",
   "link": "gate",
   "problem": "magic number / hard code 字符串 / 错误码散落无人拦",
-  "fix": "搬 metarch 脚手架检查套件（已提需求）",
+  "fix": "Scala static check suite + hygiene gate 已落地 (f09a23f)",
   "expect": "良率↑，reviewer 少抓低级问题",
   "after": "W2b1-03"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "specifier",
+  "problem": "状态空间平铺，非法组合靠人肉排查",
+  "fix": "边车状态图分区 + verify-statechart 进 tier0，Z3 证明修 4 个跨 slice 缺陷 (20d5ade, ee26a44)",
+  "expect": "非法状态组合机器排除，specify 良率↑",
+  "after": "W2b2-00"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "gate",
+  "problem": "维度分开查，组合×action 的洞查不出来",
+  "fix": "覆盖矩阵进 tier0 + probe suite 进 tier2/tier3 (2449e82, 0740d44)",
+  "expect": "gap/deadlock/crash 机器 fail-closed",
+  "after": "W2b2-00"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "specifier",
+  "problem": "waitingJoinCount/activeBranchCount 无影子，矩阵靠假设放行",
+  "fix": "Lot 补影子字段 waitingJoinZero/activeBranchLe1，assumptions 29→27 (a3f0931)",
+  "expect": "假设↓，覆盖结论可信",
+  "after": "W2b2-00"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "ledger",
+  "problem": "gate 只记整条结果，工具级成本/良率算不出来",
+  "fix": "Ring-5 per-step gate 记账 + reviewer findings_count + R-20 (a5cf536)",
+  "expect": "成本/周期/良率可按工具拆",
+  "after": "W2b2-00"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "gate",
+  "problem": "端口/SQLite/SSE 等技术装配 EARS 表达不了，硬套规格",
+  "fix": "技术 Binding 门禁 + 路由/maxPageLimit 强制 (a5cf536, 16bb23b)",
+  "expect": "装配错误装配期暴露，不拖到运行期",
+  "after": "W2b2-00"
  }
 ]

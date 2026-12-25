@@ -1,11 +1,23 @@
 #!/usr/bin/env node
 /**
- * Deterministic Fail-Closed Scala Static Hygiene Gate (Brownfield Baseline Enforcer)
+ * Deterministic Fail-Closed Scala Static Hygiene Gate (21-Point Plain FP + R-21 + R-22 Enforcer)
  *
- * Enforces 3 categories beyond WartRemover / Scapegoat / Scalafix / Scalafmt:
- *   1. HYGIENE_MAGIC_NUMBER        - Bare numeric literals (excluding 0, 1, -1) outside val constant declarations
- *   2. HYGIENE_HARDCODED_STRING    - Bare status/event/error-code string literals outside centralized *Codes/*Constants val definitions
- *   3. HYGIENE_SCATTERED_ERROR_CODE - Inline string literals inside Left(...) / RejectCode(...) / CoreRejectCodes.harmless|fatal(...)
+ * Enforces 12 static categories beyond WartRemover / Scapegoat / Scalafix / Scalafmt:
+ *   Zero-tolerance rules (NEVER baseline-exempted):
+ *     1. HYGIENE_UNTYPED_JSON_OR_ANY               - Jackson DOM (JsonNode/ObjectNode/ArrayNode/ObjectMapper), Map[_, Any|Object], or raw JsValue/JsObject lookups outside *Codec/*JsonCodecs (R-21)
+ *     2. HYGIENE_DUPLICATE_PROJECTION_EVENT_MIRROR - Mirror *ProjectionEvent / *ReadSideEvent ADTs in readside/ (R-22)
+ *     3. HYGIENE_SQL_STRING_CONCAT                 - SQL/PRAGMA string interpolation (s"DELETE FROM $t", s"PRAGMA ...=$v") (Rule 21 / OWASP)
+ *     4. HYGIENE_PRAGMA_HARDCODE                   - Hardcoded PRAGMA journal_mode/synchronous/busy_timeout literals in Scala code (Rule 21)
+ *     5. HYGIENE_FABRICATED_MAX_DEFAULT            - Fabricated Long.MaxValue/Int.MaxValue fallbacks or silent identityHandler unknown-event pass-through (Rules 7, 10)
+ *
+ *   Brownfield-ratcheted rules (0 new violations above baseline; 0 tolerance in readside/ & new files):
+ *     6. HYGIENE_MAGIC_NUMBER                      - Bare numeric literals (excluding 0, 1, -1) outside val constant declarations (Rule 21)
+ *     7. HYGIENE_HARDCODED_STRING                  - Bare UPPER_SNAKE_CASE or dotted.Event.vN literals outside constant pools (Rule 21)
+ *     8. HYGIENE_SCATTERED_ERROR_CODE              - Inline string literals inside Left(...) / RejectCode(...) / CoreRejectCodes.harmless|fatal(...) (Rule 21)
+ *     9. HYGIENE_FILE_SIZE_LIMIT                   - Scala source file exceeding 600 LOC (Rule 15)
+ *    10. HYGIENE_SWALLOWED_ERROR                   - Try(...).toOption, catch { case _ => }, or silent recover wildcards (Rule 8)
+ *    11. HYGIENE_DOMAIN_REQUIRE_OR_THROW           - require(...) or throw new ... in domain/application/readside code (Rule 9)
+ *    12. HYGIENE_OPTION_GUARD_EXISTS_FORALL        - Fail-open .get(...).exists(...) / .get(...).forall(...) Option guards (Rule 6)
  *
  * Usage:
  *   node scripts/scala-hygiene-gate.mjs --root src/main/scala --baseline .scala-hygiene-baseline.json
@@ -15,11 +27,30 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const ZERO_TOLERANCE_RULES = new Set([
+  "HYGIENE_UNTYPED_JSON_OR_ANY",
+  "HYGIENE_DUPLICATE_PROJECTION_EVENT_MIRROR",
+  "HYGIENE_SQL_STRING_CONCAT",
+  "HYGIENE_PRAGMA_HARDCODE",
+  "HYGIENE_FABRICATED_MAX_DEFAULT",
+]);
+
 const RULES = [
   "HYGIENE_MAGIC_NUMBER",
   "HYGIENE_HARDCODED_STRING",
   "HYGIENE_SCATTERED_ERROR_CODE",
+  "HYGIENE_UNTYPED_JSON_OR_ANY",
+  "HYGIENE_DUPLICATE_PROJECTION_EVENT_MIRROR",
+  "HYGIENE_SQL_STRING_CONCAT",
+  "HYGIENE_PRAGMA_HARDCODE",
+  "HYGIENE_FABRICATED_MAX_DEFAULT",
+  "HYGIENE_FILE_SIZE_LIMIT",
+  "HYGIENE_SWALLOWED_ERROR",
+  "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
+  "HYGIENE_OPTION_GUARD_EXISTS_FORALL",
 ];
+
+const MAX_FILE_LOC = 600;
 
 function parseArgs(argv) {
   const args = { root: "src/main/scala", baseline: ".scala-hygiene-baseline.json", writeBaseline: null };
@@ -46,7 +77,6 @@ function walkScalaFiles(dir, out = []) {
 }
 
 function stripCommentsAndTrackStrings(line, inBlockComment) {
-  // Returns { codeWithoutStrings, strings: [{value, col}], inBlockComment }
   let i = 0;
   let code = "";
   const strings = [];
@@ -70,7 +100,6 @@ function stripCommentsAndTrackStrings(line, inBlockComment) {
       break;
     }
     if (line[i] === '"') {
-      // Triple-quoted string
       if (line.slice(i, i + 3) === '"""') {
         const end = line.indexOf('"""', i + 3);
         const val = end < 0 ? line.slice(i + 3) : line.slice(i + 3, end);
@@ -102,11 +131,23 @@ function stripCommentsAndTrackStrings(line, inBlockComment) {
 }
 
 const CONSTANT_DEF_RE = /^\s*(?:(?:private|protected)(?:\[[^\]]+\])?\s+)?(?:override\s+)?(?:final\s+|lazy\s+)*val\s+[A-Za-z0-9_]+\s*(?::[^=]+)?=\s*/;
-const CONST_FILE_RE = /(RejectCodes|ErrorCodes|Constants|Protocol|Vocabulary|EventNames)\.scala$/;
+const CONST_FILE_RE = /(RejectCodes|ErrorCodes|Constants|Protocol|Vocabulary|EventNames|Messages)\.scala$/;
+const JSON_CODEC_FILE_RE = /(Codec|Codecs|JsonFormat|JsonFormats)\.scala$/;
+const SERIALIZER_FILE_RE = /Serializer\.scala$/;
 const MAGIC_NUM_RE = /(?<![A-Za-z0-9_$.])(-?\d+(?:\.\d+)?[LlFfDd]?)(?![A-Za-z0-9_])/g;
 const ALLOWED_NUMS = new Set(["0", "1", "-1", "0L", "1L", "-1L", "0l", "1l", "-1l", "0.0", "1.0", "0.0d", "1.0d", "0.0f", "1.0f"]);
 const HARDCODED_ID_STR_RE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z]+\.[A-Z][A-Za-z0-9]+\.v\d+)$/;
 const SCATTERED_ERR_RE = /\b(?:CoreRejectCodes\.(?:harmless|fatal)|RejectCode|Rejected)\s*\([^)]*["'`]|\bLeft\s*\(\s*["'`]/;
+const UNTYPED_JACKSON_RE = /\b(?:com\.fasterxml\.jackson\.databind\.(?:JsonNode|ObjectNode|ArrayNode|ObjectMapper|node\.(?:ObjectNode|ArrayNode))|JsonNode|ObjectNode|ArrayNode|ObjectMapper)\b/;
+const UNTYPED_MAP_ANY_RE = /\bMap\s*\[\s*[^,\]]+\s*,\s*(?:Any|AnyRef|Object)\s*\]/;
+const RAW_JS_LOOKUP_RE = /\b(?:JsObject|JsValue)\b|\s\\\s*"/;
+const MIRROR_PROJECTION_EVENT_RE = /\b(?:sealed\s+trait|trait|class)\s+[A-Za-z0-9_]*(?:ProjectionEvent|ReadSideEvent)\b/;
+const SQL_CONCAT_RE = /\bs"(?:[^"\\]|\\.)*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|PRAGMA)\b[^"]*\$|\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|PRAGMA)\b[^"]*"\s*\+/i;
+const PRAGMA_HARDCODE_RE = /\bPRAGMA\s+(?:journal_mode|synchronous|busy_timeout|foreign_keys|cache_size|temp_store)\s*=/i;
+const FABRICATED_MAX_DEFAULT_RE = /\.getOrElse\s*\(\s*(?:Long|Int)\.MaxValue\s*\)|\bidentityHandler\b/;
+const SWALLOWED_ERROR_RE = /\bTry\s*\([^)]*\)\.toOption\b|\bcatch\s*\{\s*case\s+_\s*=>|\.recover\s*\{\s*case\s+_\s*=>/;
+const DOMAIN_REQUIRE_THROW_RE = /\brequire\s*\(|\bthrow\s+new\b/;
+const OPTION_GUARD_RE = /\.get\s*\([^)]*\)\s*\.\s*(?:exists|forall)\s*\(/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -114,6 +155,19 @@ function scanFile(filePath, repoRoot) {
   const findings = [];
   let inBlock = false;
   const isConstPoolFile = CONST_FILE_RE.test(rel);
+  const isJsonCodecFile = JSON_CODEC_FILE_RE.test(rel);
+  const isSerializerFile = SERIALIZER_FILE_RE.test(rel);
+  const isReadSideFile = rel.includes("/readside/");
+
+  // Rule 15: Single file LOC <= 600
+  if (lines.length > MAX_FILE_LOC) {
+    findings.push({
+      file: rel,
+      line: lines.length,
+      rule: "HYGIENE_FILE_SIZE_LIMIT",
+      excerpt: `file has ${lines.length} LOC (limit ${MAX_FILE_LOC})`,
+    });
+  }
 
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx];
@@ -121,15 +175,105 @@ function scanFile(filePath, repoRoot) {
     const { codeWithoutStrings, strings, inBlockComment } = stripCommentsAndTrackStrings(raw, inBlock);
     inBlock = inBlockComment;
     const trimmed = codeWithoutStrings.trim();
-    if (!trimmed || trimmed.startsWith("package ") || trimmed.startsWith("import ") || trimmed.startsWith("@")) {
+    if (!trimmed || trimmed.startsWith("package ") || trimmed.startsWith("@")) {
       continue;
+    }
+
+    // R-21: ban Jackson DOM, Map[_, Any], and raw JsValue/JsObject lookups outside codec boundaries
+    if (UNTYPED_JACKSON_RE.test(trimmed) || UNTYPED_MAP_ANY_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_UNTYPED_JSON_OR_ANY",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    } else if (!isJsonCodecFile && !trimmed.startsWith("import ") && RAW_JS_LOOKUP_RE.test(raw)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_UNTYPED_JSON_OR_ANY",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    if (trimmed.startsWith("import ")) {
+      continue;
+    }
+
+    // R-22: ban mirror *ProjectionEvent / *ReadSideEvent ADTs in readside/
+    if (isReadSideFile && MIRROR_PROJECTION_EVENT_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_DUPLICATE_PROJECTION_EVENT_MIRROR",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 21 / OWASP: SQL / PRAGMA string interpolation
+    if (SQL_CONCAT_RE.test(raw)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_SQL_STRING_CONCAT",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 21: hardcoded SQLite PRAGMA literals
+    if (strings.some((s) => PRAGMA_HARDCODE_RE.test(s.value))) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_PRAGMA_HARDCODE",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rules 7 & 10: fabricated Long.MaxValue / Int.MaxValue defaults & silent identityHandler pass-through
+    if (FABRICATED_MAX_DEFAULT_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_FABRICATED_MAX_DEFAULT",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 8: swallowed errors
+    if (SWALLOWED_ERROR_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_SWALLOWED_ERROR",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 9: require(...) / throw new in domain/application/readside (serializers exempt for Akka Serializer contract)
+    if (!isSerializerFile && DOMAIN_REQUIRE_THROW_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 6: fail-open Option.exists/forall guards on Map.get
+    if (OPTION_GUARD_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_OPTION_GUARD_EXISTS_FORALL",
+        excerpt: raw.trim().slice(0, 120),
+      });
     }
 
     const isConstantVal = CONSTANT_DEF_RE.test(trimmed);
 
-    // 1. HYGIENE_SCATTERED_ERROR_CODE: inline string literal in Left(...) / CoreRejectCodes.harmless("...") / RejectCode(..., "...")
+    // Rule 21: inline string literal in Left(...) / CoreRejectCodes.harmless("...") / RejectCode(..., "...")
     if (SCATTERED_ERR_RE.test(raw) && strings.some((s) => s.value.trim().length > 0)) {
-      // Allow interpolated references to RejectCodes constants like s"${ControlPlaneRejectCodes.X}:..."
       const hasOnlyRejectCodeRef = /RejectCodes\.[A-Za-z0-9_]+/.test(raw) && !/"[A-Z][A-Z0-9_]{2,}"/.test(raw);
       if (!hasOnlyRejectCodeRef && !isConstPoolFile) {
         findings.push({
@@ -141,7 +285,7 @@ function scanFile(filePath, repoRoot) {
       }
     }
 
-    // 2. HYGIENE_HARDCODED_STRING: bare UPPER_SNAKE_CASE or dotted.Event.v1 literals outside constant pools & val defs
+    // Rule 21: bare UPPER_SNAKE_CASE or dotted.Event.vN literals outside constant pools & val defs
     if (!isConstPoolFile && !isConstantVal) {
       for (const s of strings) {
         if (HARDCODED_ID_STR_RE.test(s.value.trim())) {
@@ -156,14 +300,13 @@ function scanFile(filePath, repoRoot) {
       }
     }
 
-    // 3. HYGIENE_MAGIC_NUMBER: bare numeric literals (except 0, 1, -1) outside val constant declarations & default case-class params
+    // Rule 21: bare numeric literals (except 0, 1, -1) outside val constant declarations & default case-class params
     if (!isConstantVal && !/^\s*[a-zA-Z0-9_]+\s*:\s*(?:Int|Long|Double|Float|FiniteDuration)\s*=/.test(trimmed)) {
       let m;
       MAGIC_NUM_RE.lastIndex = 0;
       while ((m = MAGIC_NUM_RE.exec(codeWithoutStrings)) !== null) {
         const tok = m[1];
         if (ALLOWED_NUMS.has(tok)) continue;
-        // Skip tuple accessors ._2 ._3 etc.
         if (m.index > 0 && codeWithoutStrings[m.index - 1] === "_") continue;
         findings.push({
           file: rel,
@@ -202,11 +345,21 @@ function main() {
   for (const f of allFindings) totals[f.rule] = (totals[f.rule] || 0) + 1;
 
   if (args.writeBaseline) {
+    // Strip zero-tolerance rules and any readside/ files from baseline so they can NEVER be grandfathered
+    const filteredCounts = {};
+    for (const [file, ruleMap] of Object.entries(counts)) {
+      if (file.includes("/readside/")) continue;
+      for (const [rule, cnt] of Object.entries(ruleMap)) {
+        if (ZERO_TOLERANCE_RULES.has(rule)) continue;
+        if (!filteredCounts[file]) filteredCounts[file] = {};
+        filteredCounts[file][rule] = cnt;
+      }
+    }
     const out = {
-      schema: "scala-hygiene-baseline/v1",
+      schema: "scala-hygiene-baseline/v2",
       root: args.root,
       totals,
-      files: counts,
+      files: filteredCounts,
     };
     fs.writeFileSync(path.resolve(repoRoot, args.writeBaseline), JSON.stringify(out, null, 2) + "\n", "utf8");
     console.log(
@@ -227,7 +380,9 @@ function main() {
   const regressions = [];
   for (const [file, ruleMap] of Object.entries(counts)) {
     for (const [rule, cnt] of Object.entries(ruleMap)) {
-      const allowed = (baseFiles[file] && baseFiles[file][rule]) || 0;
+      const allowed = ZERO_TOLERANCE_RULES.has(rule) || file.includes("/readside/")
+        ? 0
+        : (baseFiles[file] && baseFiles[file][rule]) || 0;
       if (cnt > allowed) {
         const fileRuleFindings = allFindings.filter((f) => f.file === file && f.rule === rule);
         regressions.push({ file, rule, cnt, allowed, findings: fileRuleFindings });
@@ -236,9 +391,9 @@ function main() {
   }
 
   if (regressions.length > 0) {
-    console.error(`FAIL [scala-hygiene-gate]: ${regressions.length} new hygiene violation group(s) exceed brownfield baseline:`);
+    console.error(`FAIL [scala-hygiene-gate]: ${regressions.length} violation group(s) exceed allowed baseline:`);
     for (const r of regressions) {
-      console.error(`  - [${r.rule}] ${r.file}: found=${r.cnt} > baseline=${r.allowed}`);
+      console.error(`  - [${r.rule}] ${r.file}: found=${r.cnt} > allowed=${r.allowed}`);
       for (const f of r.findings) {
         console.error(`      ${f.file}:${f.line}: [${f.rule}] ${f.excerpt}`);
       }
@@ -247,7 +402,7 @@ function main() {
   }
 
   console.log(
-    `PASS [scala-hygiene-gate]: scanned ${files.length} files (0 new violations above baseline; brownfield totals: ` +
+    `PASS [scala-hygiene-gate]: scanned ${files.length} files (0 regressions; totals: ` +
       RULES.map((r) => `${r}=${totals[r]}`).join(", ") +
       ")"
   );

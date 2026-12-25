@@ -370,7 +370,7 @@ object LotSerialization {
 
   def validate(system: ActorSystem[_]): Either[RejectCode, Unit] = {
     val serialization = SerializationExtension(system)
-    val requiredTypes: Vector[(String, Class[_])] = Vector(
+    val requiredTypes: Vector[(String, Class[_ <: AnyRef])] = Vector(
       "LotEvent" -> classOf[LotEvent],
       "LotState" -> classOf[LotState]
     )

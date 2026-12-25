@@ -41,6 +41,131 @@ function dedupeAuditUsage(audit){
   return {...a,usage:delta,usage_is_delta:true,cumulative_usage:next};
  });
 }
+// Driver （主控） + sidecar （边车/流程升级） session cost, read from agy
+// conversation DBs: gen_metadata protobuf wire format, usage at field 1.4
+// (2=input uncached, 3=output, 5=cache_read, 9=thinking; audit total=input+output),
+// dated by last_step_index (field 1.20 kv) -> steps.metadata field 1 timestamp,
+// bucketed by Asia/Shanghai calendar date. Active DBs are copied (db+wal+shm)
+// to a temp file before reading; results cached on db/wal mtime+size.
+const CONV_DIR=path.join(HOME,'.gemini/antigravity-cli/conversations');
+const KNOWN_SESSIONS=[
+ {id:'fe70b063-bf7d-4a9f-8ad7-17ea9daeca91',kind:'driver',label:'Monarch Pipeline Kit Analysis'},
+ {id:'97074740-d001-4933-affa-d8570df98c8f',kind:'driver',label:'Wave 2b2 启动（当前主控）'},
+ {id:'6869b568-15f6-4462-b40e-7d7d85f25c54',kind:'sidecar',label:'specify-state-complexity-simplification-by-statechart-and-z3'},
+];
+function pbFields(buf){
+ const out=[];let i=0;
+ const varint=()=>{let r=0n,s=0n;while(i<buf.length){const x=buf[i++];r|=BigInt(x&127)<<s;if(!(x&128))return r;s+=7n}return r};
+ while(i<buf.length){
+  const tag=Number(varint()),fn=tag>>3,wt=tag&7;
+  if(wt===0)out.push([fn,wt,varint()]);
+  else if(wt===2){const ln=Number(varint());out.push([fn,wt,buf.subarray(i,i+ln)]);i+=ln}
+  else if(wt===1){out.push([fn,wt,buf.subarray(i,i+8)]);i+=8}
+  else if(wt===5){out.push([fn,wt,buf.subarray(i,i+4)]);i+=4}
+  else break;
+ }
+ return out;
+}
+function genUsage(data){
+ let usage=null,lastStep=null;
+ for(const[fn,wt,v]of pbFields(data)){
+  if(fn!==1||wt!==2)continue;
+  for(const[a,b,c]of pbFields(v)){
+   if(a===4&&b===2){usage={};for(const[x,y,z]of pbFields(c))if(y===0)usage[x]=Number(z)}
+   else if(a===20&&b===2){
+    const kv={};for(const[x,y,z]of pbFields(c))if(y===2)kv[x]=z.toString('utf8');
+    if(kv[1]==='last_step_index')lastStep=parseInt(kv[2],10);
+   }
+  }
+ }
+ return{usage,lastStep};
+}
+function stepTs(meta){
+ for(const[fn,wt,v]of pbFields(meta)){
+  if(fn===1&&wt===2){for(const[a,b,c]of pbFields(v))if(a===1&&b===0)return Number(c)}
+ }
+ return null;
+}
+const cstDate=ts=>new Date(ts*1000+8*3600*1000).toISOString().slice(0,10);
+let driverCache={key:'',value:null};
+function sessionCost(id){
+ const src=path.join(CONV_DIR,id+'.db');
+ const tmp=path.join(require('os').tmpdir(),'dash-conv-'+id.slice(0,8)+'.db');
+ for(const suf of['','-wal','-shm']){
+  try{fs.copyFileSync(src+suf,tmp+suf)}catch{try{fs.unlinkSync(tmp+suf)}catch{}}
+ }
+ const q=sql=>cp.execSync(`sqlite3 -json ${JSON.stringify(tmp)} ${JSON.stringify(sql)}`,{timeout:20000,maxBuffer:64*1024*1024}).toString();
+ const ts={};
+ for(const r of JSON.parse(q('select idx,hex(substr(metadata,1,64)) h from steps'))){
+  if(r.h){const t=stepTs(Buffer.from(r.h,'hex'));if(t)ts[r.idx]=t}
+ }
+ const byDate={};
+ for(const r of JSON.parse(q('select idx,hex(data) h from gen_metadata'))){
+  const{usage,lastStep}=genUsage(Buffer.from(r.h,'hex'));
+  if(!usage)continue;
+  const t=lastStep!=null?ts[lastStep]:null;
+  const d=t?cstDate(t):'unknown';
+  const a=byDate[d]||(byDate[d]={date:d,gens:0,input:0,output:0,cacheRead:0,thinking:0,total:0});
+  a.gens++;a.input+=usage[2]||0;a.output+=usage[3]||0;a.cacheRead+=usage[5]||0;a.thinking+=usage[9]||0;
+  a.total=a.input+a.output;
+ }
+ const allTs=Object.values(ts).sort((a,b)=>a-b);
+ // Driver cycle time: active minutes = sum of inter-step gaps capped at
+ // 300s each. First-to-last span includes idle/sleep/human wait and is not
+ // comparable to slice cycle (sum of audit elapsed_sec); capped gaps are.
+ let activeSec=0;for(let i=1;i<allTs.length;i++)activeSec+=Math.min(allTs[i]-allTs[i-1],300);
+ return {byDate:Object.values(byDate).sort((x,y)=>x.date<y.date?-1:1),
+  firstTs:allTs[0]||null,lastTs:allTs[allTs.length-1]||null,
+  spanMin:allTs.length?Math.round((allTs[allTs.length-1]-allTs[0])/60):0,
+  activeMin:Math.round(activeSec/60)};
+}
+function liveSessions(){
+ // Current driver: agy --conversation=<id> (interactive tty).
+ // Current sidecar: interactive agy without --conversation; its open
+ // conversation DB is found via lsof. Worker agy runs have no tty.
+ const found=[];
+ try{
+  const lines=cp.execSync('ps -ww -o pid,tty,command',{timeout:5000}).toString().split('\n').slice(1);
+  for(const l of lines){
+   const m=l.trim().match(/^(\d+)\s+(\S+)\s+(.*agy.*)$/);if(!m)continue;
+   const pid=+m[1],tty=m[2],cmd=m[3];
+   if(tty==='??'||/--hub|--no-server/.test(cmd))continue;
+   const cm=cmd.match(/--conversation=([0-9a-f-]{36})/);
+   if(cm)found.push({id:cm[1],kind:'driver',pid});
+   else if(/(^|\/)agy(\s|$)/.test(cmd)){
+    try{
+     const ls=cp.execSync(`lsof -p ${pid} 2>/dev/null | grep -oE '(conversations|brain)/[0-9a-f-]{36}' | head -1`,{timeout:5000}).toString();
+     const im=ls.match(/(?:conversations|brain)\/([0-9a-f-]{36})/);
+     if(im)found.push({id:im[1],kind:'sidecar',pid});
+    }catch{}
+   }
+  }
+ }catch{}
+ return found;
+}
+function driverSessions(){
+ const live=liveSessions();
+ const byId=new Map();
+ for(const s of KNOWN_SESSIONS)byId.set(s.id,{...s});
+ for(const s of live){
+  const prev=byId.get(s.id);
+  byId.set(s.id,{id:s.id,kind:s.kind,pid:s.pid,label:prev?prev.label:(s.kind==='driver'?'当前主控':'当前边车')});
+ }
+ const sessions=[...byId.values()];
+ const key=sessions.map(s=>{
+  const p=path.join(CONV_DIR,s.id+'.db');
+  const st=f=>{try{const x=fs.statSync(f);return x.mtimeMs+':'+x.size}catch{return '-'}};
+  return s.id+s.kind+(s.pid||'')+st(p)+st(p+'-wal');
+ }).join('|');
+ if(driverCache.key===key&&driverCache.value)return driverCache.value;
+ const value=sessions.map(s=>{
+  let sc={byDate:[],firstTs:null,lastTs:null,spanMin:0,activeMin:0},error=null;
+  try{sc=sessionCost(s.id)}catch(e){error=String(e.message||e).slice(0,160)}
+  return{...s,...sc,error};
+ });
+ driverCache={key,value};
+ return value;
+}
 function data(){
  const slices=JSON.parse(read(path.join(PIPE,'slices.json'),'[]'));
  const audit=dedupeAuditUsage(jsonl(path.join(PIPE,'logs/audit.jsonl')));
@@ -60,9 +185,9 @@ function data(){
  let lockMtime=null;try{lockMtime=fs.statSync(path.join(PIPE,'runtime/pipeline.lock')).mtime.toISOString()}catch{}
 const sliceEars=slices.map(sl=>({id:sl.id,files:(sl.ears_files||[]).map(f=>{let rules=0,ax=0,pred=0,rej=0,emit=0;try{const txt=read(path.join(EARS,f),"");for(const l of txt.split('\n')){const m=l.match(/^\s*\[([A-Z][A-Z0-9_-]*)\]/);if(m){if(m[1].startsWith("AX-"))ax++;else rules++}if(/^\s+\w+\s+=.+\bas\b/.test(l))pred++;if(/SHALL\s+reject/.test(l))rej++;if(/\bemit\b/i.test(l))emit++}}catch{}return{file:f,rules,axioms:ax,pred,rej,emit}})}));
 const sliceScale=slices.map(sl=>{const targets=(sl.target_files||[]).filter(f=>!f.includes('*')&&!f.startsWith('..'));let files=0,loc=0;for(const tf of targets){const p=path.join(REPO,tf);try{if(fs.existsSync(p)&&fs.statSync(p).isFile()){files++;loc+=read(p,'').split('\n').length}}catch{}}return{id:sl.id,kind:sl.slice_kind||(sl.id.endsWith('-00')?'spec':'rules'),targetCount:(sl.target_files||[]).length,files,loc}});
- return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit:audit.slice(-80),gateAudit:audit.filter(a=>a.event!=='start'&&(a.phase==='gate'||a.phase==='pre_gate_baseline')),reviewerAudit:audit.filter(a=>a.event!=='start'&&a.phase==='reviewer'),feedback,logs,lock,commits,skills,coverage,coverageWave,
+ return {now:new Date().toISOString(),progress:{lockMtime,newestSrc,lastAuditTs:audit.length?audit[audit.length-1].ts:null},slices,audit,gateAudit:audit.filter(a=>a.event!=='start'&&(a.phase==='gate'||a.phase==='pre_gate_baseline')),reviewerAudit:audit.filter(a=>a.event!=='start'&&a.phase==='reviewer'),feedback,logs,lock,commits,skills,coverage,coverageWave,
   ears:earsStats(),git:gitStatus(),recent:recentFiles(),procs:procs(),
-  sliceEars,sliceScale,improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
+  sliceEars,sliceScale,driverSessions:driverSessions(),improvements:(()=>{try{return JSON.parse(read(path.join(__dirname,'improvements.json'),'[]'))}catch{return[]}})(),packet:read(path.join(PIPE,'slice_packet.md'),'').slice(0,2000)}}
 const HTML=`<!doctype html><html lang=zh><meta charset=utf-8><title>Monarch Pipeline</title>
 <style>body{font:14px/1.5 -apple-system,sans-serif;background:#0d1420;color:#dbe4f0;margin:20px;max-width:1200px}
 h1{font-size:20px}h2{font-size:16px;margin-top:28px;color:#8fd0ff}table{border-collapse:collapse;width:100%}
@@ -113,7 +238,7 @@ function render(d){
  for(const s of d.slices){const ev=d.audit.filter(a=>a.slice_id===s.id&&a.event!=='start');
   const sum=(f)=>ev.reduce((x,a)=>x+(f(a)||0),0);
   html+='<tr><td>'+s.id+'</td><td>'+s.status+'</td><td>'+ev.filter(a=>a.phase==='worker').length+'</td><td>'+ev.filter(a=>a.phase==='reviewer').length+'</td><td>'+ev.filter(a=>a.phase==='gate').length+'/'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'</td><td>'+min(sum(a=>a.elapsed_sec))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td>'+fmt(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td>'+ev.filter(a=>a.rc===124).length+'/'+ev.filter(a=>a.rc===3).length+'</td></tr>'}
- html+='</table><div class=dim>注：audit 只保留最近 80 条汇总，早期切片可能低估。</div>';
+ html+='</table><div class=dim>注：audit 全量汇总（.pipeline/logs/audit.jsonl）。</div>';
  // ears per wave + amortized
  html+='<h2>每波次 EARS 与规则</h2><table><tr><th>波次</th><th>EARS 文件</th><th>行</th><th>规则</th><th>axioms</th><th>reject</th><th>emit</th><th>规则/文件</th></tr>';
  for(const [w,e] of Object.entries(d.ears))html+='<tr><td>'+w+'</td><td>'+e.files+'</td><td>'+fmt(e.lines)+'</td><td>'+e.rules+'</td><td>'+e.axioms+'</td><td>'+e.reject+'</td><td>'+e.emit+'</td><td>'+(e.files?(e.rules/e.files).toFixed(1):'—')+'</td></tr>';

@@ -391,6 +391,9 @@ run_grep_redlines() {
     fail_if_grep_matches "v4-no-unbounded-http-primitives" \
       -nE "Executors\.newCachedThreadPool|Executors\.newFixedThreadPool|getRequestBody\.readAllBytes" \
       "${v4_main_files[@]}"
+    fail_if_grep_matches "v4-no-untyped-json-dom" \
+      -nE "\b(JsonNode|ObjectNode|ArrayNode|ObjectMapper)\b|Map\[[^,\]]+,\s*(Any|AnyRef|Object)\]" \
+      "${v4_main_files[@]}"
     local v4_pure_files=()
     local v4_sealed_files=()
     local pf
@@ -423,6 +426,7 @@ run_grep_redlines() {
     echo "PASS [v4-no-conservation-clamp]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-fail-open-map-exists-reject]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-unbounded-http-primitives]: 0 hits (0 v0.4 production files yet)"
+    echo "PASS [v4-no-untyped-json-dom]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-mutable-state-vars]: 0 hits (0 v0.4 production files yet)"
     echo "PASS [v4-no-sealed-silent-wildcard]: 0 hits (0 v0.4 actor/entity/state files yet)"
   fi
@@ -442,8 +446,13 @@ run_grep_redlines() {
 }
 
 run_scala_hygiene() {
-  echo "=== Tier 0: Scala Hygiene Gate (Magic Numbers / Hardcoded Strings / Scattered Error Codes) ==="
+  echo "=== Tier 0: Scala Hygiene Gate (21-Point Plain FP + R-21 + R-22) ==="
   node scripts/scala-hygiene-gate.mjs
+}
+
+run_journal_protobuf_gate() {
+  echo "=== Tier 0: Event Journal Protobuf & Single Event Source of Truth Gate (R-22) ==="
+  node scripts/verify-journal-protobuf-gate.mjs
 }
 
 run_scala_static_suite() {
@@ -453,6 +462,7 @@ run_scala_static_suite() {
 
 run_tier0() {
   record_step "grep_redlines" run_grep_redlines
+  record_step "journal_protobuf_gate" run_journal_protobuf_gate
   record_step "scala_hygiene" run_scala_hygiene
   if [[ "${SPEC_LOCK}" != "true" ]]; then
     record_step "scala_static_suite" run_scala_static_suite

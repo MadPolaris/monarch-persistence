@@ -83,6 +83,8 @@ libraryDependencies ++= Seq(
   "com.typesafe.akka" %% "akka-persistence-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-serialization-jackson" % akkaVersion,
   "com.typesafe.akka" %% "akka-cluster-sharding-typed" % akkaVersion,
+  "org.xerial" % "sqlite-jdbc" % "3.46.1.3",
+  "com.typesafe.play" %% "play-json" % "2.9.4",
   "com.typesafe.akka" %% "akka-actor-testkit-typed" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-persistence-testkit" % akkaVersion % Test,
   "org.scalatest" %% "scalatest" % "3.2.18" % Test,

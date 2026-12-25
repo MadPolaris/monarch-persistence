@@ -75,7 +75,7 @@ private[batch] object WorkflowStageRuntime {
   }
 
   def runDefinition(program: WorkflowProgram, area: String): RunDefinition[String] =
-    RunDefinition(
+    RunDefinition[String](
       program.definition.id + "/" + area,
       program.definition.version,
       "batch-codec-1",

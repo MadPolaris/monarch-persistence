@@ -3,10 +3,11 @@ package net.imadz.monarch.persistence.controlplane
 import akka.actor.typed.scaladsl.AskPattern._
 import akka.actor.typed.{ActorRef, ActorSystem}
 import akka.util.Timeout
-import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneCommand._
+import net.imadz.monarch.persistence.controlplane.ControlPlaneHttpJsonCodecs._
+import play.api.libs.json.Writes
 
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -16,7 +17,7 @@ import java.util.concurrent.{ArrayBlockingQueue, Executor, ThreadFactory, Thread
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success, Try}
+import scala.util.{Failure, Success}
 
 /** Authenticated control-plane caller resolved from an HTTP `Authorization` header. */
 final case class AuthenticatedOperator(
@@ -143,8 +144,10 @@ object ControlPlaneHttpConfig {
     } yield new ControlPlaneHttpConfig(host.trim, port, askTimeout, maxBodyBytes, maxWorkers, maxQueueSize) {}
 
   private def requireNonBlankHost(host: String): Either[RejectCode, Unit] =
-    if (host != null && host.trim.nonEmpty) Right(())
-    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
+    Option(host).map(_.trim).filter(_.nonEmpty) match {
+      case Some(_) => Right(())
+      case None    => Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:httpHost"))
+    }
 
   private def requireValidPort(port: Int): Either[RejectCode, Unit] =
     if (port >= 0 && port <= 65535) Right(())
@@ -175,13 +178,9 @@ final class ControlPlaneHttpRoutes(
 
   private implicit val timeout: Timeout     = Timeout(askTimeout)
   private implicit val ec: ExecutionContext = system.executionContext
-  private val mapper                        = new ObjectMapper()
-
-  private val KindByName: Map[String, LifecycleCommandKind] =
-    LifecycleCommandKind.all.map(k => k.name -> k).toMap
 
   private val ExactRoutes: Map[(String, String), ControlHttpRequest => Future[ControlHttpResponse]] = Map(
-    ("GET", "/control/health") -> (_ => Future.successful(okJson(Map("status" -> "ok", "controlPlaneId" -> controlPlaneId)))),
+    ("GET", "/control/health") -> (_ => Future.successful(okJson(HealthResponse("ok", controlPlaneId)))),
     ("GET", "/control/state") -> (req => withAuth(req)(_ => handleGetState())),
     ("GET", "/control/breakpoint-waits") -> (req => withAuth(req)(_ => handleGetBreakpointWaits())),
     ("GET", "/control/tokens/audits") -> (req => withAuth(req)(_ => handleGetTokenAudits())),
@@ -241,169 +240,120 @@ final class ControlPlaneHttpRoutes(
     }
 
   private def handleGetState(): Future[ControlHttpResponse] =
-    controlPlane.ask[ControlPlaneView](GetControlPlaneSnapshot.apply).map(v => okJson(viewToMap(v)))
+    controlPlane.ask[ControlPlaneView](GetControlPlaneSnapshot.apply).map(okJson(_))
 
   private def handleGetBreakpointWaits(): Future[ControlHttpResponse] =
     controlPlane.ask[ControlPlaneView](GetControlPlaneSnapshot.apply).map { v =>
-      okJson(
-        Map(
-          "controlPlaneId"   -> v.controlPlaneId,
-          "neverAutoRelease" -> true,
-          "items"            -> v.breakpointWaits.map(waitEntryToMap)
-        )
-      )
+      okJson(BreakpointWaitsResponse(v.controlPlaneId, neverAutoRelease = true, v.breakpointWaits))
     }
 
   private def handleGetTokenAudits(): Future[ControlHttpResponse] =
     controlPlane.ask[ControlPlaneView](GetControlPlaneSnapshot.apply).map { v =>
-      okJson(
-        Map(
-          "controlPlaneId" -> v.controlPlaneId,
-          "audits"         -> v.recentTokenAudits.map(auditToMap)
-        )
-      )
+      okJson(TokenAuditsResponse(v.controlPlaneId, v.recentTokenAudits))
     }
 
   private def handleIssueToken(op: AuthenticatedOperator, req: ControlHttpRequest): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[IssueTokenRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
-        val parsed = for {
-          actor   <- buildActorContext(op, optText(node, "reason"))
-          scope   <- parseTokenScope(node)
-          expMs   <- reqLong(node, "expiresAtMillis")
-        } yield (actor, scope, Instant.ofEpochMilli(expMs))
-        parsed match {
-          case Left(err) => Future.successful(rejectResponse(err))
-          case Right((actor, scope, exp)) =>
-            controlPlane.ask[Either[RejectCode, IssueToken]](IssueTokenCommand(scope, exp, actor, _)).map {
-              case Left(err) => rejectResponse(err)
-              case Right(issued) =>
-                val tok = issued.token
-                okJson(
-                  Map(
-                    "tokenFingerprintSha256" -> ControlPlaneActor.tokenFingerprintSha256(tok),
-                    "issuerId"               -> tok.proof.issuerId,
-                    "keyId"                  -> tok.proof.keyId,
-                    "expiresAtMillis"        -> tok.expiresAt.toEpochMilli,
-                    "generations" -> Map(
-                      "system"    -> tok.generations.system,
-                      "workOrder" -> tok.generations.workOrder,
-                      "lot"       -> tok.generations.lot,
-                      "area"      -> tok.generations.area
-                    )
-                  )
+      case Right(dto) =>
+        val actor = buildActorContext(op, dto.reason)
+        controlPlane
+          .ask[Either[RejectCode, IssueToken]](IssueTokenCommand(dto.scope, Instant.ofEpochMilli(dto.expiresAtMillis), actor, _))
+          .map {
+            case Left(err) => rejectResponse(err)
+            case Right(issued) =>
+              val tok = issued.token
+              okJson(
+                IssuedTokenResponse(
+                  tokenFingerprintSha256 = ControlPlaneActor.tokenFingerprintSha256(tok),
+                  issuerId = tok.proof.issuerId,
+                  keyId = tok.proof.keyId,
+                  expiresAtMillis = tok.expiresAt.toEpochMilli,
+                  generations = tok.generations
                 )
-            }
-        }
+              )
+          }
     }
 
   private def handleInitiateRotation(op: AuthenticatedOperator, req: ControlHttpRequest): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[InitiateRotationRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
-        val parsed = for {
-          actor  <- buildActorContext(op, optText(node, "reason"))
-          scope  <- parseRotationScope(node)
-          areas   = stringSet(node, "expectedAreas").map(AreaId.apply)
-          jumpTo  = optLong(node, "jumpTo")
-        } yield (actor, scope, areas, jumpTo)
-        parsed match {
-          case Left(err) => Future.successful(rejectResponse(err))
-          case Right((actor, scope, areas, jumpTo)) =>
-            controlPlane
-              .ask[Either[RejectCode, UpdateAuthoritativeGeneration]](InitiateRotationCommand(scope, areas, jumpTo, actor, _))
-              .map {
-                case Left(err) => rejectResponse(err)
-                case Right(cmd) =>
-                  okJson(
-                    Map(
-                      "scope"         -> scopeLabel(cmd.scope),
-                      "newGeneration" -> cmd.newGeneration,
-                      "issuerId"      -> cmd.proof.issuerId,
-                      "keyId"         -> cmd.proof.keyId
-                    )
-                  )
-              }
-        }
+      case Right(dto) =>
+        val actor = buildActorContext(op, dto.reason)
+        controlPlane
+          .ask[Either[RejectCode, UpdateAuthoritativeGeneration]](
+            InitiateRotationCommand(dto.scope, dto.expectedAreas, dto.jumpTo, actor, _)
+          )
+          .map {
+            case Left(err) => rejectResponse(err)
+            case Right(cmd) =>
+              okJson(
+                RotationInitiatedResponse(
+                  scope = scopeLabel(cmd.scope),
+                  newGeneration = cmd.newGeneration,
+                  issuerId = cmd.proof.issuerId,
+                  keyId = cmd.proof.keyId
+                )
+              )
+          }
     }
 
   private def handleSupersedeRotation(op: AuthenticatedOperator, req: ControlHttpRequest): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[SupersedeRotationRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
-        val parsed = for {
-          actor  <- buildActorContext(op, optText(node, "reason"))
-          scope  <- parseRotationScope(node)
-          jumpTo <- reqLong(node, "jumpTo")
-          areas   = stringSet(node, "expectedAreas").map(AreaId.apply)
-        } yield (actor, scope, areas, jumpTo)
-        parsed match {
-          case Left(err) => Future.successful(rejectResponse(err))
-          case Right((actor, scope, areas, jumpTo)) =>
-            controlPlane
-              .ask[Either[RejectCode, UpdateAuthoritativeGeneration]](SupersedeRotationCommand(scope, areas, jumpTo, actor, _))
-              .map {
-                case Left(err)  => rejectResponse(err)
-                case Right(cmd) => okJson(Map("scope" -> scopeLabel(cmd.scope), "newGeneration" -> cmd.newGeneration))
-              }
-        }
+      case Right(dto) =>
+        val actor = buildActorContext(op, dto.reason)
+        controlPlane
+          .ask[Either[RejectCode, UpdateAuthoritativeGeneration]](
+            SupersedeRotationCommand(dto.scope, dto.expectedAreas, dto.jumpTo, actor, _)
+          )
+          .map {
+            case Left(err)  => rejectResponse(err)
+            case Right(cmd) => okJson(RotationSupersededResponse(scopeLabel(cmd.scope), cmd.newGeneration))
+          }
     }
 
   private def handleUnlockWithExclusions(op: AuthenticatedOperator, req: ControlHttpRequest): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[UnlockWithExclusionsRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
-        val parsed = for {
-          actor <- buildActorContext(op, optText(node, "reason"))
-          fence <- parseFenceConfirmation(node)
-          areas  = stringSet(node, "areasToExclude").map(AreaId.apply)
-        } yield (actor, areas, fence)
-        parsed match {
-          case Left(err) => Future.successful(rejectResponse(err))
-          case Right((actor, areas, fence)) =>
-            controlPlane
-              .ask[Either[RejectCode, BarrierExclusionCommitResult]](UnlockBarrierWithExclusionsCommand(areas, fence, actor, _))
-              .map {
-                case Left(err) => rejectResponse(err)
-                case Right(res) =>
-                  okJson(
-                    Map(
-                      "targetGeneration"   -> res.barrier.targetGeneration,
-                      "newlyExcludedAreas" -> res.newlyExcludedAreas.map(_.value).toVector.sorted
-                    )
-                  )
-              }
-        }
+      case Right(dto) =>
+        val actor = buildActorContext(op, dto.reason)
+        controlPlane
+          .ask[Either[RejectCode, BarrierExclusionCommitResult]](
+            UnlockBarrierWithExclusionsCommand(dto.areasToExclude, dto.fence, actor, _)
+          )
+          .map {
+            case Left(err) => rejectResponse(err)
+            case Right(res) =>
+              okJson(
+                UnlockExclusionResponse(
+                  targetGeneration = res.barrier.targetGeneration,
+                  newlyExcludedAreas = res.newlyExcludedAreas.map(_.value).toVector.sorted
+                )
+              )
+          }
     }
 
   private def handleUpsertBreakpointPolicy(op: AuthenticatedOperator, req: ControlHttpRequest): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[UpsertBreakpointPolicyRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
-        val parsed = for {
-          actor   <- buildActorContext(op, optText(node, "reason"))
-          ruleId  <- reqNonEmptyText(node, "ruleId")
-          scope   <- parseBreakpointScopeRequest(node)
-          judgeId <- reqNonEmptyText(node, "judgeId")
-          ruleVer <- reqNonEmptyText(node, "ruleVersion")
-        } yield (actor, BreakpointRuleId(ruleId), scope, JudgeAttribution(JudgeId(judgeId), RuleVersion(ruleVer), ReasonCode.Breakpoint))
-        parsed match {
-          case Left(err) => Future.successful(rejectResponse(err))
-          case Right((actor, ruleId, scopeReq, attr)) =>
-            controlPlane
-              .ask[Either[RejectCode, BreakpointPolicy]](UpsertBreakpointPolicyCommand(ruleId, scopeReq, attr, actor, _))
-              .map {
-                case Left(err)     => rejectResponse(err)
-                case Right(policy) => okJson(Map("ruleCount" -> policy.rules.size, "ruleIds" -> policy.rules.keys.map(_.value).toVector.sorted))
-              }
-        }
+      case Right(dto) =>
+        val actor = buildActorContext(op, dto.reason)
+        controlPlane
+          .ask[Either[RejectCode, BreakpointPolicy]](
+            UpsertBreakpointPolicyCommand(dto.ruleId, dto.scope, dto.attribution, actor, _)
+          )
+          .map {
+            case Left(err) => rejectResponse(err)
+            case Right(policy) =>
+              okJson(UpsertPolicyResponse(policy.rules.size, policy.rules.keys.map(_.value).toVector.sorted))
+          }
     }
 
   private def handleRemoveBreakpointPolicy(op: AuthenticatedOperator, ruleId: String, req: ControlHttpRequest): Future[ControlHttpResponse] = {
     val reasonFromBody =
       if (req.body.trim.isEmpty) None
-      else parseJsonObject(req.body).toOption.flatMap(optText(_, "reason"))
+      else decodeRequest[ReasonOnlyRequest](req.body).toOption.flatMap(_.reason)
     val reason = reasonFromBody.orElse(req.header("X-Audit-Reason"))
     if (ruleId.isEmpty) {
       Future.successful(rejectResponse(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState)))
@@ -413,7 +363,7 @@ final class ControlPlaneHttpRoutes(
         .ask[Either[RejectCode, BreakpointPolicy]](RemoveBreakpointPolicyCommand(BreakpointRuleId(ruleId), actor, _))
         .map {
           case Left(err)     => rejectResponse(err)
-          case Right(policy) => okJson(Map("ruleCount" -> policy.rules.size, "removedRuleId" -> ruleId))
+          case Right(policy) => okJson(RemovePolicyResponse(policy.rules.size, ruleId))
         }
     }
   }
@@ -424,22 +374,20 @@ final class ControlPlaneHttpRoutes(
       stepToNext: Boolean,
       req: ControlHttpRequest
   ): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[LotBreakpointReleaseRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
+      case Right(dto) =>
         val parsed = for {
-          _      <- requireOperateRole(op.role)
-          actor  <- requireAudit(ControlActorContext(op.operatorId, op.role, optText(node, "reason").getOrElse("")))
-          _      <- if (lotIdRaw.nonEmpty) Right(()) else Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-          woId   <- reqNonEmptyText(node, "workOrderId")
-          holdId <- reqNonEmptyText(node, "holdId")
-        } yield (actor, WorkOrderId(woId), LotId(lotIdRaw), HoldId(holdId))
+          _     <- requireOperateRole(op.role)
+          actor <- requireAudit(ControlActorContext(op.operatorId, op.role, dto.reason.getOrElse("")))
+          _     <- if (lotIdRaw.nonEmpty) Right(()) else Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
+        } yield (actor, dto.workOrderId, LotId(lotIdRaw), dto.holdId)
         parsed match {
           case Left(err) => Future.successful(rejectResponse(err))
           case Right((actor, woId, lotId, holdId)) =>
             lotGateway.releaseBreakpoint(woId, lotId, holdId, stepToNext, actor).map {
               case Left(err)  => rejectResponse(err)
-              case Right(ack) => okJson(lotAckToMap(ack))
+              case Right(ack) => okJson(ack)
             }
         }
     }
@@ -449,23 +397,20 @@ final class ControlPlaneHttpRoutes(
       lotIdRaw: String,
       req: ControlHttpRequest
   ): Future[ControlHttpResponse] =
-    parseJsonObject(req.body) match {
+    decodeRequest[LotBreakpointDispositionRequest](req.body) match {
       case Left(err) => Future.successful(rejectResponse(err))
-      case Right(node) =>
+      case Right(dto) =>
         val parsed = for {
-          _       <- requireOperateRole(op.role)
-          actor   <- requireAudit(ControlActorContext(op.operatorId, op.role, optText(node, "reason").getOrElse("")))
-          _       <- if (lotIdRaw.nonEmpty) Right(()) else Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-          woId    <- reqNonEmptyText(node, "workOrderId")
-          holdId  <- reqNonEmptyText(node, "holdId")
-          summary <- reqNonEmptyText(node, "disposition")
-        } yield (actor, WorkOrderId(woId), LotId(lotIdRaw), HoldId(holdId), summary)
+          _     <- requireOperateRole(op.role)
+          actor <- requireAudit(ControlActorContext(op.operatorId, op.role, dto.reason.getOrElse("")))
+          _     <- if (lotIdRaw.nonEmpty) Right(()) else Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
+        } yield (actor, dto.workOrderId, LotId(lotIdRaw), dto.holdId, dto.disposition)
         parsed match {
           case Left(err) => Future.successful(rejectResponse(err))
           case Right((actor, woId, lotId, holdId, summary)) =>
             lotGateway.applyBreakpointDisposition(woId, lotId, holdId, summary, actor).map {
               case Left(err)  => rejectResponse(err)
-              case Right(ack) => okJson(lotAckToMap(ack))
+              case Right(ack) => okJson(ack)
             }
         }
     }
@@ -479,169 +424,8 @@ final class ControlPlaneHttpRoutes(
   private def requireAudit(actor: ControlActorContext): Either[RejectCode, ControlActorContext] =
     if (actor.hasAudit) Right(actor) else Left(CoreRejectCodes.harmless(CoreRejectCodes.ControlAuditRequired))
 
-  private def buildActorContext(op: AuthenticatedOperator, reasonOpt: Option[String]): Either[RejectCode, ControlActorContext] =
-    Right(ControlActorContext(op.operatorId, op.role, reasonOpt.getOrElse("")))
-
-  private def parseJsonObject(body: String): Either[RejectCode, JsonNode] =
-    Try(mapper.readTree(body)) match {
-      case Success(node) if node != null && node.isObject => Right(node)
-      case _                                              => Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-    }
-
-  private def optText(node: JsonNode, field: String): Option[String] =
-    Option(node.get(field)).filter(_.isTextual).map(_.asText())
-
-  private def reqNonEmptyText(node: JsonNode, field: String): Either[RejectCode, String] =
-    optText(node, field).map(_.trim).filter(_.nonEmpty).toRight(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-
-  private def optLong(node: JsonNode, field: String): Option[Long] =
-    Option(node.get(field)).filter(_.isIntegralNumber).map(_.asLong())
-
-  private def reqLong(node: JsonNode, field: String): Either[RejectCode, Long] =
-    optLong(node, field).toRight(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-
-  private def stringSet(node: JsonNode, field: String): Set[String] =
-    Option(node.get(field))
-      .filter(_.isArray)
-      .map(_.elements().asScala.filter(_.isTextual).map(_.asText().trim).filter(_.nonEmpty).toSet)
-      .getOrElse(Set.empty)
-
-  private def parseTokenScope(node: JsonNode): Either[RejectCode, TokenScope] =
-    optText(node, "scopeKind").map(_.trim) match {
-      case Some("LotTokenScope") =>
-        for {
-          wo  <- reqNonEmptyText(node, "workOrderId")
-          lot <- reqNonEmptyText(node, "lotId")
-          area = optText(node, "areaId").map(_.trim).filter(_.nonEmpty).map(AreaId.apply)
-        } yield LotTokenScope(WorkOrderId(wo), LotId(lot), area)
-      case Some("AreaOpsTokenScope") =>
-        for {
-          area     <- reqNonEmptyText(node, "areaId")
-          purpose  <- reqNonEmptyText(node, "purpose")
-          maxTtlMs <- reqLong(node, "maxTtlMillis")
-          actions  <- parseLifecycleActions(stringSet(node, "allowedActions"))
-          scope    <- AreaOpsTokenScope.create(AreaId(area), purpose, actions, maxTtlMs.millis)
-        } yield scope
-      case _ =>
-        Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-    }
-
-  private def parseLifecycleActions(names: Set[String]): Either[RejectCode, Set[LifecycleCommandKind]] = {
-    val resolved = names.toVector.map(n => KindByName.get(n).toRight(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState)))
-    resolved.collectFirst { case Left(err) => err } match {
-      case Some(err) => Left(err)
-      case None      => Right(resolved.collect { case Right(k) => k }.toSet)
-    }
-  }
-
-  private def parseRotationScope(node: JsonNode): Either[RejectCode, RotationScope] =
-    optText(node, "scopeKind").map(_.trim) match {
-      case Some("SystemScope") => Right(RotationScope.SystemScope)
-      case Some("WorkOrderScope") =>
-        reqNonEmptyText(node, "workOrderId").map(id => RotationScope.WorkOrderScope(WorkOrderId(id)))
-      case Some("LotScope") =>
-        for {
-          wo  <- reqNonEmptyText(node, "workOrderId")
-          lot <- reqNonEmptyText(node, "lotId")
-        } yield RotationScope.LotScope(WorkOrderId(wo), LotId(lot))
-      case Some("AreaScope") =>
-        reqNonEmptyText(node, "areaId").map(id => RotationScope.AreaScope(AreaId(id)))
-      case _ =>
-        Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-    }
-
-  private def parseFenceConfirmation(node: JsonNode): Either[RejectCode, BarrierFenceConfirmation] =
-    for {
-      kind <- reqNonEmptyText(node, "fenceKind")
-      ref  <- reqNonEmptyText(node, "evidenceRef")
-      fence <- kind match {
-        case "PhysicalIsolation"               => Right(BarrierFenceConfirmation.PhysicalIsolation(ref))
-        case "OldTokensExpired"                => Right(BarrierFenceConfirmation.OldTokensExpired(ref))
-        case "ConfirmedNoInFlightAcceptedRisk" => Right(BarrierFenceConfirmation.ConfirmedNoInFlightAcceptedRisk(ref))
-        case _                                 => Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-      }
-    } yield fence
-
-  private def parseBreakpointScopeRequest(node: JsonNode): Either[RejectCode, BreakpointScopeRequest] =
-    optText(node, "scopeKind").map(_.trim) match {
-      case Some("GlobalSingleStep") => Right(BreakpointScopeRequest.GlobalSingleStepForbidden)
-      case Some("LotNodes") =>
-        reqNonEmptyText(node, "workOrderId").map { wo =>
-          BreakpointScopeRequest.LotNodes(
-            workOrderId = WorkOrderId(wo),
-            lotIds = stringSet(node, "lotIds").map(LotId.apply),
-            targetNodes = stringSet(node, "targetNodes").map(NodeId.apply)
-          )
-        }
-      case _ => Left(CoreRejectCodes.harmless(CoreRejectCodes.InvalidState))
-    }
-
-  private def scopeLabel(scope: RotationScope): String = scope match {
-    case RotationScope.SystemScope        => "SystemScope"
-    case RotationScope.WorkOrderScope(wo) => s"WorkOrderScope:${wo.value}"
-    case RotationScope.LotScope(wo, lot)  => s"LotScope:${wo.value}:${lot.value}"
-    case RotationScope.AreaScope(area)    => s"AreaScope:${area.value}"
-  }
-
-  private def viewToMap(v: ControlPlaneView): Map[String, Any] =
-    Map(
-      "controlPlaneId" -> v.controlPlaneId,
-      "authoritative" -> Map(
-        "system"     -> v.authoritative.system,
-        "workOrders" -> v.authoritative.workOrders.map { case (k, g) => k.value -> g },
-        "lots"       -> v.authoritative.lots.map { case (k, g) => k.value -> g },
-        "areas"      -> v.authoritative.areas.map { case (k, g) => k.value -> g }
-      ),
-      "activeBarrier" -> v.activeBarrier.map { m =>
-        Map[String, Any](
-          "scope"             -> scopeLabel(m.barrier.scope),
-          "targetGeneration"  -> m.barrier.targetGeneration,
-          "expectedAreas"     -> m.barrier.expectedAreas.map(_.value).toVector.sorted,
-          "ackedAreas"        -> m.barrier.ackedAreas.map(_.value).toVector.sorted,
-          "pendingAreas"      -> m.barrier.pendingAreas.map(_.value).toVector.sorted,
-          "phase"             -> m.barrier.phase.toString,
-          "initiatedAtMillis" -> m.initiatedAtMillis,
-          "operatorId"        -> m.operatorId,
-          "reason"            -> m.reason
-        )
-      }.orNull,
-      "excludedAreas"     -> v.excludedAreas.map(_.value).toVector.sorted,
-      "breakpointRules"   -> v.breakpointPolicy.rules.keys.map(_.value).toVector.sorted,
-      "recentTokenAudits" -> v.recentTokenAudits.map(auditToMap),
-      "breakpointWaits"   -> v.breakpointWaits.map(waitEntryToMap)
-    )
-
-  private def auditToMap(a: TokenAuditRecord): Map[String, Any] =
-    Map(
-      "tokenFingerprintSha256" -> a.tokenFingerprintSha256,
-      "issuerId"               -> a.issuerId,
-      "keyId"                  -> a.keyId,
-      "expiresAtMillis"        -> a.expiresAtMillis,
-      "issuedAtMillis"         -> a.issuedAtMillis,
-      "operatorId"             -> a.operatorId,
-      "reason"                 -> a.reason
-    )
-
-  private def waitEntryToMap(e: BreakpointWaitEntryView): Map[String, Any] =
-    Map(
-      "workOrderId"    -> e.workOrderId.value,
-      "lotId"          -> e.lotId.value,
-      "primaryHoldId"  -> e.primaryHoldId.value,
-      "targetNode"     -> e.targetNode.value,
-      "parkedAtMillis" -> e.parkedAtMillis,
-      "level"          -> e.level.name,
-      "timerActive"    -> e.timerActive
-    )
-
-  private def lotAckToMap(a: LotBreakpointActionAck): Map[String, Any] =
-    Map(
-      "workOrderId" -> a.workOrderId.value,
-      "lotId"       -> a.lotId.value,
-      "holdId"      -> a.holdId.value,
-      "action"      -> a.action,
-      "operatorId"  -> a.operatorId,
-      "reason"      -> a.reason
-    )
+  private def buildActorContext(op: AuthenticatedOperator, reasonOpt: Option[String]): ControlActorContext =
+    ControlActorContext(op.operatorId, op.role, reasonOpt.getOrElse(""))
 
   private def rejectResponse(code: RejectCode): ControlHttpResponse = {
     val status = statusForReject(code.businessCode)
@@ -669,24 +453,11 @@ final class ControlPlaneHttpRoutes(
       businessCode.startsWith(CoreRejectCodes.BreakpointRuleNotFound)) 404
     else 409
 
-  private def okJson(payload: Map[String, Any]): ControlHttpResponse =
-    ControlHttpResponse(200, toJsonString(payload))
+  private def okJson[A: Writes](payload: A): ControlHttpResponse =
+    ControlHttpResponse(200, encodeResponse(payload))
 
   private def errorResponse(status: Int, code: String, message: String): ControlHttpResponse =
-    ControlHttpResponse(status, toJsonString(Map("error" -> code, "message" -> message)))
-
-  private def toJsonString(value: Any): String =
-    mapper.writeValueAsString(toJavaStructure(value))
-
-  private def toJavaStructure(value: Any): AnyRef = value match {
-    case null          => null
-    case m: Map[_, _]  => m.map { case (k, v) => k.toString -> toJavaStructure(v) }.asJava
-    case s: Iterable[_] => s.map(toJavaStructure).toSeq.asJava
-    case b: Boolean    => java.lang.Boolean.valueOf(b)
-    case i: Int        => java.lang.Integer.valueOf(i)
-    case l: Long       => java.lang.Long.valueOf(l)
-    case other         => other.toString
-  }
+    ControlHttpResponse(status, encodeResponse(ErrorResponse(code, message)))
 }
 
 /** Running JDK 11 `HttpServer` handle for standalone `monarch-control-plane` (strictly non-blocking). */

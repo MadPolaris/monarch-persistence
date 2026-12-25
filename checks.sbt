@@ -17,6 +17,10 @@ Compile / compile / wartremoverErrors ++= Seq(
   Wart.Var,
   Wart.OptionPartial,
   Wart.TryPartial,
+  Wart.EitherProjectionPartial,
+  Wart.While,
+  Wart.MutableDataStructures,
+  Wart.Any,
 )
 
 // Brownfield baseline: 18 pre-existing files with Wart.Var / Wart.OptionPartial / Wart.Return debt (112 hits).
@@ -107,7 +111,6 @@ Compile / scalafix / unmanagedSources := {
     "BatchModel.scala",
     "BatchSerializer.scala",
     "ControlPlaneActor.scala",
-    "ControlPlaneHttpRoutes.scala",
     "ControlPlaneSerializer.scala",
     "DeliveryClient.scala",
     "DeliveryProtoConverters.scala",

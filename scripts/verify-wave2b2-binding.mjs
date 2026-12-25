@@ -309,9 +309,13 @@ function checkCodeAssemblyParity(binding) {
     }
   } else {
     const combined = scalaFiles.map((f) => f.text).join("\n");
-    // 1. SQLite WAL mode check
-    if (binding.readside?.store?.dialect === "sqlite-wal" && !/journal_mode\s*=\s*WAL/i.test(combined)) {
-      fail("BINDING_SQLITE_WAL_MISSING", "binding declares sqlite-wal, but no 'journal_mode=WAL' pragma found in readside Scala code");
+    // 1. SQLite WAL mode check (Rule 21: typed SQLiteConfig.JournalMode.WAL via setJournalMode, zero hardcoded PRAGMA string)
+    const hasTypedWal = /setJournalMode\s*\(/.test(combined) && /JournalMode\.WAL\b/.test(combined);
+    if (binding.readside?.store?.dialect === "sqlite-wal" && !hasTypedWal) {
+      fail(
+        "BINDING_SQLITE_WAL_MISSING",
+        "binding declares sqlite-wal, but no typed SQLiteConfig setJournalMode(...JournalMode.WAL) found in readside Scala code"
+      );
     }
     // 2. SPI source files declared in spiSeamBindings exist
     for (const seam of binding.spiSeamBindings ?? []) {

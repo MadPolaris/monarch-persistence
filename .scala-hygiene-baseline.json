@@ -1,13 +1,26 @@
 {
-  "schema": "scala-hygiene-baseline/v1",
+  "schema": "scala-hygiene-baseline/v2",
   "root": "src/main/scala",
   "totals": {
     "HYGIENE_MAGIC_NUMBER": 107,
     "HYGIENE_HARDCODED_STRING": 3,
-    "HYGIENE_SCATTERED_ERROR_CODE": 23
+    "HYGIENE_SCATTERED_ERROR_CODE": 23,
+    "HYGIENE_UNTYPED_JSON_OR_ANY": 0,
+    "HYGIENE_DUPLICATE_PROJECTION_EVENT_MIRROR": 0,
+    "HYGIENE_SQL_STRING_CONCAT": 0,
+    "HYGIENE_PRAGMA_HARDCODE": 0,
+    "HYGIENE_FABRICATED_MAX_DEFAULT": 0,
+    "HYGIENE_FILE_SIZE_LIMIT": 7,
+    "HYGIENE_SWALLOWED_ERROR": 0,
+    "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 176,
+    "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 20
   },
   "files": {
+    "src/main/scala/net/imadz/monarch/persistence/ManagedRunScope.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 2
+    },
     "src/main/scala/net/imadz/monarch/persistence/MonarchProtoConverters.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 9,
       "HYGIENE_MAGIC_NUMBER": 5
     },
     "src/main/scala/net/imadz/monarch/persistence/MonarchSerializer.scala": {
@@ -17,79 +30,148 @@
       "HYGIENE_MAGIC_NUMBER": 3,
       "HYGIENE_SCATTERED_ERROR_CODE": 6
     },
+    "src/main/scala/net/imadz/monarch/persistence/PersistentMonarchSettings.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 3
+    },
     "src/main/scala/net/imadz/monarch/persistence/ProtocolLimits.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 4,
       "HYGIENE_MAGIC_NUMBER": 5
     },
     "src/main/scala/net/imadz/monarch/persistence/RunSubmission.scala": {
-      "HYGIENE_MAGIC_NUMBER": 1
+      "HYGIENE_MAGIC_NUMBER": 1,
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/batch/BatchCodec.scala": {
-      "HYGIENE_MAGIC_NUMBER": 1
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 57,
+      "HYGIENE_MAGIC_NUMBER": 1,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/batch/BatchCoordinator.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1,
       "HYGIENE_SCATTERED_ERROR_CODE": 7,
-      "HYGIENE_MAGIC_NUMBER": 5
+      "HYGIENE_MAGIC_NUMBER": 5,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 2
     },
     "src/main/scala/net/imadz/monarch/persistence/batch/BatchProtocol.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 15,
       "HYGIENE_MAGIC_NUMBER": 8
     },
+    "src/main/scala/net/imadz/monarch/persistence/batch/BatchState.scala": {
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 4
+    },
     "src/main/scala/net/imadz/monarch/persistence/batch/ShardedWorkflowHost.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 8,
       "HYGIENE_MAGIC_NUMBER": 5,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 1,
       "HYGIENE_SCATTERED_ERROR_CODE": 2
     },
     "src/main/scala/net/imadz/monarch/persistence/batch/WorkflowHost.scala": {
       "HYGIENE_SCATTERED_ERROR_CODE": 3,
-      "HYGIENE_MAGIC_NUMBER": 5
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 10,
+      "HYGIENE_MAGIC_NUMBER": 5,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 1
+    },
+    "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActor.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala": {
       "HYGIENE_MAGIC_NUMBER": 13,
       "HYGIENE_HARDCODED_STRING": 2
     },
     "src/main/scala/net/imadz/monarch/persistence/delivery/DeliveryClient.scala": {
-      "HYGIENE_MAGIC_NUMBER": 1
+      "HYGIENE_MAGIC_NUMBER": 1,
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 2
+    },
+    "src/main/scala/net/imadz/monarch/persistence/delivery/DeliveryProtoConverters.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 11
     },
     "src/main/scala/net/imadz/monarch/persistence/delivery/DeliverySettings.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 8,
       "HYGIENE_MAGIC_NUMBER": 2
     },
     "src/main/scala/net/imadz/monarch/persistence/delivery/DeliveryValidation.scala": {
-      "HYGIENE_MAGIC_NUMBER": 7
+      "HYGIENE_MAGIC_NUMBER": 7,
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
+    },
+    "src/main/scala/net/imadz/monarch/persistence/delivery/PersistentInbox.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
+    },
+    "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHost.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostSerializer.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1,
       "HYGIENE_MAGIC_NUMBER": 26,
       "HYGIENE_SCATTERED_ERROR_CODE": 1
     },
+    "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostState.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
+    },
     "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManager.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1,
       "HYGIENE_HARDCODED_STRING": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerState.scala": {
       "HYGIENE_MAGIC_NUMBER": 1
     },
+    "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 5
+    },
+    "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala": {
+      "HYGIENE_FILE_SIZE_LIMIT": 1
+    },
     "src/main/scala/net/imadz/monarch/persistence/lot/LotState.scala": {
-      "HYGIENE_MAGIC_NUMBER": 6
+      "HYGIENE_FILE_SIZE_LIMIT": 1,
+      "HYGIENE_MAGIC_NUMBER": 6,
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/operation/ExternalOperationPort.scala": {
       "HYGIENE_SCATTERED_ERROR_CODE": 2
     },
+    "src/main/scala/net/imadz/monarch/persistence/operation/OperationProtoConverters.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 9
+    },
     "src/main/scala/net/imadz/monarch/persistence/operation/OperationSettings.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 10,
       "HYGIENE_MAGIC_NUMBER": 2
     },
+    "src/main/scala/net/imadz/monarch/persistence/operation/OperationValidation.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
+    },
+    "src/main/scala/net/imadz/monarch/persistence/operation/PersistentOperation.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1
+    },
     "src/main/scala/net/imadz/monarch/persistence/resource/ResourceAdmissionPort.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 2,
       "HYGIENE_MAGIC_NUMBER": 2
     },
     "src/main/scala/net/imadz/monarch/persistence/resource/ResourceCoordinator.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1,
       "HYGIENE_SCATTERED_ERROR_CODE": 1,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 1,
       "HYGIENE_MAGIC_NUMBER": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/resource/ResourceEvidenceValidator.scala": {
       "HYGIENE_SCATTERED_ERROR_CODE": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/resource/ResourceProtoConverters.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 9,
       "HYGIENE_MAGIC_NUMBER": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/resource/ResourceSettings.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 3,
       "HYGIENE_MAGIC_NUMBER": 3
     },
+    "src/main/scala/net/imadz/monarch/persistence/resource/ResourceState.scala": {
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 2
+    },
+    "src/main/scala/net/imadz/monarch/persistence/resource/ResourceValidation.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 1,
+      "HYGIENE_OPTION_GUARD_EXISTS_FORALL": 3
+    },
     "src/main/scala/net/imadz/monarch/persistence/workflow/BatchModel.scala": {
+      "HYGIENE_DOMAIN_REQUIRE_OR_THROW": 4,
       "HYGIENE_MAGIC_NUMBER": 1
     },
     "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderState.scala": {
