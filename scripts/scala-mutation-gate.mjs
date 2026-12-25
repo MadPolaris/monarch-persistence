@@ -1,0 +1,1132 @@
+#!/usr/bin/env node
+/**
+ * Deterministic Scala Mutation Testing Gate for monarch-persistence (Zero npm dependencies, Node >= 18)
+ *
+ * Compiles each mutant into an isolated temporary overlay classes directory using
+ * Scala 2.13.14 (`scala.tools.nsc.Main` via Coursier jars or verified 2.13 `scalac`)
+ * and executes ScalaTest directly in a warm JVM pool (with Akka context classloader
+ * isolation and continuous `proc.stderr` draining to prevent pipe saturation).
+ * NEVER modifies `src/main` or `target` files.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+
+const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
+
+function discoverProductionTargets(cwd) {
+  const results = [];
+  for (const sub of V4_SUBPACKAGES) {
+    const relRoot = `src/main/scala/net/imadz/monarch/persistence/${sub}`;
+    const absRoot = path.resolve(cwd, relRoot);
+    if (!fs.existsSync(absRoot)) continue;
+    const entries = fs.readdirSync(absRoot, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".scala")) {
+        results.push(path.posix.join(relRoot, entry.name));
+      }
+    }
+  }
+  return results;
+}
+
+function discoverSuitesForSubpackage(cwd, sub) {
+  const suites = [];
+  const testDir = path.resolve(cwd, `src/test/scala/net/imadz/monarch/persistence/${sub}`);
+  if (!fs.existsSync(testDir)) return suites;
+  const entries = fs.readdirSync(testDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.endsWith("Spec.scala")) {
+      const content = fs.readFileSync(path.join(testDir, entry.name), "utf8");
+      for (const m of content.matchAll(/^(?:final\s+)?class\s+([A-Za-z0-9_]+Spec)\b/gm)) {
+        suites.push(`net.imadz.monarch.persistence.${sub}.${m[1]}`);
+      }
+    }
+  }
+  return suites;
+}
+
+function discoverV4Suites(cwd) {
+  const suites = [];
+  for (const sub of V4_SUBPACKAGES) {
+    suites.push(...discoverSuitesForSubpackage(cwd, sub));
+  }
+  return suites;
+}
+
+/**
+ * Dynamically resolve two-stage short-circuit suites for any production file:
+ *  - Stage 1 (primary): fast unit / serializer specs matching the file's aggregate stem in the same subpackage.
+ *  - Stage 2 (secondary): remaining suites in the same subpackage (e.g. *ContractDriverSpec).
+ *  When --full-cross-package is set (e.g. Tier 3), unrelated subpackages are also included in secondary.
+ * Zero hardcoded entity/suite whitelists!
+ */
+function resolveSuitesForMutantFile(relFile, availableSuites, fullCrossPackage) {
+  const posixPath = relFile.replace(/\\/g, "/");
+  const pkgMatch = posixPath.match(/net\/imadz\/monarch\/persistence\/([^/]+)\/([^/]+)\.scala$/);
+  if (!pkgMatch) {
+    return { primary: availableSuites, secondary: [] };
+  }
+  const sub = pkgMatch[1];
+  const baseNoExt = pkgMatch[2];
+  const pkgPrefix = `net.imadz.monarch.persistence.${sub}.`;
+  const samePkgSuites = availableSuites.filter((s) => s.startsWith(pkgPrefix));
+  const otherPkgSuites = fullCrossPackage ? availableSuites.filter((s) => !s.startsWith(pkgPrefix)) : [];
+
+  // Derive aggregate stem (e.g. WorkOrderEntity -> WorkOrder, EquipmentHostState -> EquipmentHost)
+  const stem = baseNoExt.replace(/(Entity|Actor|State|Protocol|Serializer|Routes|HttpRoutes|Settings)$/, "");
+  const isSerializer = baseNoExt.endsWith("Serializer");
+
+  const fastPrimary = [];
+  const remainingSamePkg = [];
+  for (const s of samePkgSuites) {
+    const simple = s.slice(pkgPrefix.length);
+    const isContractDriver = simple.includes("ContractDriver") || simple.includes("EarsContract");
+    const matchesStem = stem && simple.startsWith(stem);
+    if (isSerializer && simple === `${baseNoExt}Spec`) {
+      fastPrimary.unshift(s);
+    } else if (!isContractDriver && matchesStem) {
+      fastPrimary.push(s);
+    } else {
+      remainingSamePkg.push(s);
+    }
+  }
+
+  if (fastPrimary.length === 0) {
+    return { primary: samePkgSuites.length > 0 ? samePkgSuites : availableSuites, secondary: otherPkgSuites };
+  }
+  return {
+    primary: fastPrimary,
+    secondary: [...remainingSamePkg, ...otherPkgSuites],
+  };
+}
+
+function resolveGitBinary() {
+  const cltGit = "/Library/Developer/CommandLineTools/usr/bin/git";
+  if (fs.existsSync(cltGit)) return cltGit;
+  return "git";
+}
+
+function discoverChangedTargetsSince(cwd, gitRef) {
+  const gitBin = resolveGitBinary();
+  const allProd = new Set(discoverProductionTargets(cwd));
+  const changed = new Set();
+  const diffRes = spawnSync(gitBin, ["diff", "--name-only", gitRef], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (diffRes.status !== 0) {
+    throw new Error(`git diff --name-only ${gitRef} failed: ${diffRes.stderr || diffRes.stdout}`);
+  }
+  for (const line of (diffRes.stdout || "").split(/\r?\n/)) {
+    const f = line.trim();
+    if (allProd.has(f)) changed.add(f);
+  }
+  const untrackedRes = spawnSync(gitBin, ["ls-files", "--others", "--exclude-standard"], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (untrackedRes.status === 0) {
+    for (const line of (untrackedRes.stdout || "").split(/\r?\n/)) {
+      const f = line.trim();
+      if (allProd.has(f)) changed.add(f);
+    }
+  }
+  return Array.from(changed).sort();
+}
+
+function parseArgs(argv) {
+  const cwd = process.cwd();
+  const opts = {
+    targets: discoverProductionTargets(cwd),
+    explicitTargets: false,
+    changedSince: null,
+    suites: discoverV4Suites(cwd),
+    classpath: null,
+    scalac: null,
+    jobs: Math.min(6, Math.max(2, Math.floor(os.cpus().length / 2))),
+    coldJvm: false,
+    fullCrossPackage: false,
+    allowEmpty: false,
+    minKillRate: 85,
+    maxCompileErrors: 0,
+    json: false,
+    verbose: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--targets" && argv[i + 1]) {
+      opts.targets = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+      opts.explicitTargets = true;
+    } else if (arg === "--changed-since" && argv[i + 1]) opts.changedSince = argv[++i].trim();
+    else if (arg === "--suites" && argv[i + 1]) opts.suites = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    else if (arg === "--classpath" && argv[i + 1]) opts.classpath = argv[++i];
+    else if (arg === "--scalac" && argv[i + 1]) opts.scalac = argv[++i];
+    else if (arg === "--jobs" && argv[i + 1]) opts.jobs = Math.max(1, Number(argv[++i]) || 1);
+    else if (arg === "--cold-jvm") opts.coldJvm = true;
+    else if (arg === "--full-cross-package") opts.fullCrossPackage = true;
+    else if (arg === "--allow-empty") opts.allowEmpty = true;
+    else if (arg === "--min-kill-rate" && argv[i + 1]) opts.minKillRate = Number(argv[++i]);
+    else if (arg === "--max-compile-errors" && argv[i + 1]) opts.maxCompileErrors = Number(argv[++i]);
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--verbose") opts.verbose = true;
+    else if (arg === "--help" || arg === "-h") {
+      console.log(
+        "Usage: node scripts/scala-mutation-gate.mjs [--targets f1,f2] [--changed-since gitRef] [--allow-empty] [--suites s1,s2] [--classpath cp] [--scalac path] [--jobs N] [--cold-jvm] [--min-kill-rate pct] [--max-compile-errors N] [--json] [--verbose]"
+      );
+      process.exit(0);
+    } else {
+      console.error(`Unknown argument: ${arg}`);
+      process.exit(2);
+    }
+  }
+  if (opts.changedSince && !opts.explicitTargets) {
+    opts.targets = discoverChangedTargetsSince(cwd, opts.changedSince);
+  }
+  return opts;
+}
+
+function findJarsInDir(dir, predicate, results = []) {
+  if (!fs.existsSync(dir)) return results;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) findJarsInDir(full, predicate, results);
+    else if (entry.name.endsWith(".jar") && predicate(entry.name, full)) results.push(full);
+  }
+  return results;
+}
+
+function resolveScala213Compiler(explicitPath) {
+  function isScala213Binary(cand) {
+    const res = spawnSync(cand, ["-version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const combined = `${res.stdout || ""}${res.stderr || ""}`;
+    return res.status === 0 && /Scala compiler version 2\.13\./.test(combined);
+  }
+
+  const explicitCandidates = [explicitPath, process.env.SCALAC_BIN].filter(Boolean);
+  for (const cand of explicitCandidates) {
+    if (isScala213Binary(cand)) return { cmd: cand, prefixArgs: [], label: cand };
+    throw new Error(`Explicit scalac '${cand}' is not Scala 2.13.x.`);
+  }
+
+  const cacheRoots = [
+    path.join(os.homedir(), "Library/Caches/Coursier/v1"),
+    path.join(os.homedir(), ".cache/coursier/v1"),
+  ].filter((p) => fs.existsSync(p));
+  const compilerPatterns = [
+    /scala-compiler-2\.13\.14\.jar$/,
+    /scala-library-2\.13\.14\.jar$/,
+    /scala-reflect-2\.13\.14\.jar$/,
+    /jna-[0-9.]+\.jar$/,
+    /jline-[0-9.]+\.jar$/,
+  ];
+  const foundByBase = new Map();
+  for (const root of cacheRoots) {
+    const jars = findJarsInDir(root, (name) => compilerPatterns.some((re) => re.test(name)));
+    for (const jar of jars) {
+      const base = path.basename(jar);
+      if (!foundByBase.has(base)) foundByBase.set(base, jar);
+    }
+  }
+  const hasCompiler = Array.from(foundByBase.keys()).some((k) => k.startsWith("scala-compiler-2.13.14"));
+  const hasLib = Array.from(foundByBase.keys()).some((k) => k.startsWith("scala-library-2.13.14"));
+  const hasReflect = Array.from(foundByBase.keys()).some((k) => k.startsWith("scala-reflect-2.13.14"));
+  if (hasCompiler && hasLib && hasReflect) {
+    const compilerCp = Array.from(foundByBase.values()).sort().join(path.delimiter);
+    return {
+      cmd: "java",
+      prefixArgs: ["-cp", compilerCp, "scala.tools.nsc.Main"],
+      label: "java:scala-compiler-2.13.14",
+    };
+  }
+  throw new Error("Unable to locate Scala 2.13.14 compiler in Coursier cache. Pass --scalac <path>.");
+}
+
+function resolveTestClasspath(explicitCp, cwd) {
+  if (explicitCp) return explicitCp;
+  const out = execFileSync("sbt", ["-batch", "--error", "export Test / fullClasspath"], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cpLine = lines[lines.length - 1];
+  if (!cpLine || !cpLine.includes("scala-library")) {
+    throw new Error(`Failed to extract classpath from sbt output: ${out}`);
+  }
+  return cpLine;
+}
+
+function buildLineIndex(src) {
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === "\n") starts.push(i + 1);
+  }
+  return {
+    lineOf(offset) {
+      let lo = 0;
+      let hi = starts.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (starts[mid] <= offset) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return hi + 1;
+    },
+    lineText(lineNum) {
+      const s = starts[lineNum - 1] ?? 0;
+      const e = lineNum < starts.length ? starts[lineNum] - 1 : src.length;
+      return src.slice(s, e).replace(/\r$/, "");
+    },
+  };
+}
+
+function computeCodeMask(src) {
+  const n = src.length;
+  const mask = new Uint8Array(n);
+  mask.fill(1);
+  let i = 0;
+  let blockCommentDepth = 0;
+  while (i < n) {
+    if (blockCommentDepth > 0) {
+      if (src[i] === "/" && src[i + 1] === "*") {
+        mask[i] = mask[i + 1] = 0;
+        blockCommentDepth++;
+        i += 2;
+      } else if (src[i] === "*" && src[i + 1] === "/") {
+        mask[i] = mask[i + 1] = 0;
+        blockCommentDepth--;
+        i += 2;
+      } else {
+        mask[i] = 0;
+        i++;
+      }
+      continue;
+    }
+    if (src[i] === "/" && src[i + 1] === "/") {
+      while (i < n && src[i] !== "\n") {
+        mask[i] = 0;
+        i++;
+      }
+      continue;
+    }
+    if (src[i] === "/" && src[i + 1] === "*") {
+      mask[i] = mask[i + 1] = 0;
+      blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (src[i] === '"' && src[i + 1] === '"' && src[i + 2] === '"') {
+      mask[i] = mask[i + 1] = mask[i + 2] = 0;
+      i += 3;
+      while (i < n) {
+        if (src[i] === '"' && src[i + 1] === '"' && src[i + 2] === '"') {
+          mask[i] = mask[i + 1] = mask[i + 2] = 0;
+          i += 3;
+          break;
+        }
+        mask[i] = 0;
+        i++;
+      }
+      continue;
+    }
+    if (src[i] === '"') {
+      mask[i] = 0;
+      i++;
+      while (i < n) {
+        if (src[i] === "\\" && i + 1 < n) {
+          mask[i] = mask[i + 1] = 0;
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') {
+          mask[i] = 0;
+          i++;
+          break;
+        }
+        mask[i] = 0;
+        i++;
+      }
+      continue;
+    }
+    if (src[i] === "'") {
+      if (src[i + 1] === "\\" && i + 3 < n && src[i + 3] === "'") {
+        mask[i] = mask[i + 1] = mask[i + 2] = mask[i + 3] = 0;
+        i += 4;
+        continue;
+      } else if (i + 2 < n && src[i + 2] === "'") {
+        mask[i] = mask[i + 1] = mask[i + 2] = 0;
+        i += 3;
+        continue;
+      }
+    }
+    i++;
+  }
+  const lines = src.split("\n");
+  let offset = 0;
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("package ") || trimmed.startsWith("import ")) {
+      for (let k = offset; k < offset + line.length; k++) mask[k] = 0;
+    }
+    offset += line.length + 1;
+  }
+  return mask;
+}
+
+function isIdentChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function generateMutants(relFile, src) {
+  const mask = computeCodeMask(src);
+  const lineIdx = buildLineIndex(src);
+  const mutants = [];
+  const seen = new Set();
+
+  function addMutant(category, start, end, replacement, description) {
+    for (let k = start; k < end; k++) {
+      if (!mask[k]) return;
+    }
+    const key = `${start}:${end}:${replacement}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const original = src.slice(start, end);
+    const line = lineIdx.lineOf(start);
+    mutants.push({
+      id: `${path.basename(relFile, ".scala")}#${mutants.length + 1}`,
+      file: relFile,
+      line,
+      category,
+      original,
+      replacement,
+      description,
+      lineText: lineIdx.lineText(line).trim(),
+      start,
+      end,
+    });
+  }
+
+  const n = src.length;
+  for (let i = 0; i < n; i++) {
+    if (!mask[i]) continue;
+    const ch = src[i];
+    const next = src[i + 1];
+    const prev = src[i - 1];
+
+    if (ch === "<" && next === "=") {
+      addMutant("RELATIONAL_BOUNDARY", i, i + 2, "<", "<= -> <");
+      i++;
+      continue;
+    }
+    if (ch === ">" && next === "=") {
+      addMutant("RELATIONAL_BOUNDARY", i, i + 2, ">", ">= -> >");
+      i++;
+      continue;
+    }
+    if (ch === "=" && next === "=" && prev !== "=" && src[i + 2] !== "=") {
+      addMutant("RELATIONAL_EQ", i, i + 2, "!=", "== -> !=");
+      i++;
+      continue;
+    }
+    if (ch === "!" && next === "=" && src[i + 2] !== "=") {
+      addMutant("RELATIONAL_EQ", i, i + 2, "==", "!= -> ==");
+      i++;
+      continue;
+    }
+    if (ch === "<" && next !== "=" && next !== ":" && next !== "-" && next !== "<" && next !== ">" && prev !== "<") {
+      addMutant("RELATIONAL_BOUNDARY", i, i + 1, "<=", "< -> <=");
+      continue;
+    }
+    if (ch === ">" && next !== "=" && next !== ":" && next !== ">" && prev !== "=" && prev !== "-" && prev !== ">" && prev !== "<") {
+      addMutant("RELATIONAL_BOUNDARY", i, i + 1, ">=", "> -> >=");
+      continue;
+    }
+    if (ch === "&" && next === "&") {
+      addMutant("BOOLEAN_CONNECTOR", i, i + 2, "||", "&& -> ||");
+      i++;
+      continue;
+    }
+    if (ch === "|" && next === "|") {
+      addMutant("BOOLEAN_CONNECTOR", i, i + 2, "&&", "|| -> &&");
+      i++;
+      continue;
+    }
+    if (ch === "!" && next !== "=") {
+      const isUnaryNegation =
+        next !== undefined &&
+        !/\s/.test(next) &&
+        !isIdentChar(prev) &&
+        prev !== ")" &&
+        prev !== "]";
+      if (isUnaryNegation) {
+        addMutant("BOOLEAN_NEGATION", i, i + 1, "", "remove unary !");
+        const tail = src.slice(i + 1, Math.min(n, i + 80));
+        const beforeMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isBefore\(/);
+        if (beforeMatch) {
+          addMutant("TEMPORAL_BOUNDARY", i, i + 1 + beforeMatch[0].length, `${beforeMatch[1]}.isAfter(`, `!isBefore -> isAfter`);
+        }
+        const afterMatch = tail.match(/^([A-Za-z_][A-Za-z0-9_.]*)\.isAfter\(/);
+        if (afterMatch) {
+          addMutant("TEMPORAL_BOUNDARY", i, i + 1 + afterMatch[0].length, `${afterMatch[1]}.isBefore(`, `!isAfter -> isBefore`);
+        }
+      }
+      continue;
+    }
+    if (ch === "+" && prev === " " && next === " ") {
+      const trimmedLine = lineIdx.lineText(lineIdx.lineOf(i)).trim();
+      if (!trimmedLine.startsWith('s"') && !trimmedLine.startsWith('"')) {
+        addMutant("ARITHMETIC", i, i + 1, "-", "+ -> -");
+      }
+      continue;
+    }
+    if (ch === "-" && prev === " " && next === " ") {
+      addMutant("ARITHMETIC", i, i + 1, "+", "- -> +");
+      continue;
+    }
+    if (ch === ".") {
+      const rest = src.slice(i);
+      const guardRules = [
+        [".isEmpty", ".nonEmpty", "COLLECTION_GUARD", ".isEmpty -> .nonEmpty", true],
+        [".nonEmpty", ".isEmpty", "COLLECTION_GUARD", ".nonEmpty -> .isEmpty", true],
+        [".isDefined", ".isEmpty", "OPTION_GUARD", ".isDefined -> .isEmpty", true],
+        [".exists(", ".forall(", "COLLECTION_GUARD", ".exists( -> .forall(", false],
+        [".forall(", ".exists(", "COLLECTION_GUARD", ".forall( -> .exists(", false],
+        [".filterNot(", ".filter(", "COLLECTION_GUARD", ".filterNot( -> .filter(", false],
+        [".filter(", ".filterNot(", "COLLECTION_GUARD", ".filter( -> .filterNot(", false],
+      ];
+      for (const [pat, rep, cat, desc, requireWordBoundary] of guardRules) {
+        if (rest.startsWith(pat)) {
+          const endPos = i + pat.length;
+          if (!requireWordBoundary || !isIdentChar(src[endPos])) {
+            addMutant(cat, i, endPos, rep, desc);
+            break;
+          }
+        }
+      }
+      if (rest.startsWith(".removed(")) {
+        let depth = 0;
+        let k = i + ".removed".length;
+        while (k < n) {
+          if (mask[k]) {
+            if (src[k] === "(") depth++;
+            else if (src[k] === ")") {
+              depth--;
+              if (depth === 0) {
+                addMutant("MAP_REMOVAL", i, k + 1, "", "drop .removed(...)");
+                break;
+              }
+            }
+          }
+          k++;
+        }
+      }
+      continue;
+    }
+    if (!isIdentChar(prev) && prev !== ".") {
+      if (src.startsWith("true", i) && !isIdentChar(src[i + 4])) {
+        addMutant("BOOLEAN_LITERAL", i, i + 4, "false", "true -> false");
+        i += 3;
+        continue;
+      }
+      if (src.startsWith("false", i) && !isIdentChar(src[i + 5])) {
+        addMutant("BOOLEAN_LITERAL", i, i + 5, "true", "false -> true");
+        i += 4;
+        continue;
+      }
+    }
+  }
+  return mutants;
+}
+
+function runCommandAsync(cmd, args, cwd) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.on("error", (err) => resolve({ code: 1, stdout, stderr: String(err) }));
+  });
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  async function loop() {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => loop());
+  await Promise.all(workers);
+  return results;
+}
+
+const WARM_WORKER_JAVA_SOURCE = `
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+public final class MutationWorker {
+
+  private static String escapeRunpath(List<String> paths) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < paths.size(); i++) {
+      if (i > 0) sb.append(' ');
+      sb.append(paths.get(i).replace(" ", "\\\\ "));
+    }
+    return sb.toString();
+  }
+
+  private static boolean runSuites(
+      ClassLoader depsLoader,
+      Method runMethod,
+      List<String> runpathDirs,
+      String suitesCsv
+  ) throws Exception {
+    if (suitesCsv == null || suitesCsv.isEmpty()) {
+      return true;
+    }
+    String[] suites = suitesCsv.split(",");
+    List<String> args = new ArrayList<String>(4 + suites.length * 2);
+    args.add("-R");
+    args.add(escapeRunpath(runpathDirs));
+    args.add("-oNCXEHLO");
+    for (String s : suites) {
+      if (!s.isEmpty()) {
+        args.add("-s");
+        args.add(s);
+      }
+    }
+    URL[] evalUrls = new URL[runpathDirs.size()];
+    for (int i = 0; i < runpathDirs.size(); i++) {
+      evalUrls[i] = new File(runpathDirs.get(i)).toURI().toURL();
+    }
+    ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+    try (URLClassLoader evalLoader = new URLClassLoader(evalUrls, depsLoader)) {
+      Thread.currentThread().setContextClassLoader(evalLoader);
+      Object res = runMethod.invoke(null, (Object) args.toArray(new String[0]));
+      return Boolean.TRUE.equals(res);
+    } finally {
+      Thread.currentThread().setContextClassLoader(prevTccl);
+    }
+  }
+
+  private static String sanitizeDetail(String raw) {
+    if (raw == null || raw.isEmpty()) return "";
+    String[] lines = raw.split("\\\\r?\\\\n");
+    StringBuilder sb = new StringBuilder();
+    int count = 0;
+    for (String line : lines) {
+      String trimmed = line.trim();
+      if (!trimmed.isEmpty()) {
+        if (count > 0) sb.append(" | ");
+        sb.append(trimmed.replace('\\t', ' '));
+        count++;
+        if (count >= 3) break;
+      }
+    }
+    return sb.toString();
+  }
+
+  public static void main(String[] args) throws Exception {
+    if (args.length < 2) {
+      System.err.println("Usage: MutationWorker <compileClasspath> <testClasspath>");
+      System.exit(2);
+    }
+    final String compileClasspath = args[0];
+    final String testClasspath = args[1];
+
+    final PrintStream protoOut = System.out;
+    final List<URL> jarUrls = new ArrayList<URL>();
+    final List<String> baseDirs = new ArrayList<String>();
+    for (String entry : testClasspath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+      if (entry.isEmpty()) continue;
+      File f = new File(entry);
+      if (entry.endsWith(".jar") && f.isFile()) {
+        jarUrls.add(f.toURI().toURL());
+      } else {
+        baseDirs.add(f.getAbsolutePath());
+      }
+    }
+
+    final URLClassLoader depsLoader = new URLClassLoader(
+        jarUrls.toArray(new URL[0]),
+        ClassLoader.getPlatformClassLoader()
+    );
+    final Class<?> runnerClass = depsLoader.loadClass("org.scalatest.tools.Runner");
+    final Method runMethod = runnerClass.getMethod("run", String[].class);
+
+    final BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    String line;
+    while ((line = in.readLine()) != null) {
+      if (line.equals("QUIT")) {
+        break;
+      }
+      String[] parts = line.split("\\t", -1);
+      if (parts.length == 2 && parts[0].equals("BASELINE")) {
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        PrintStream capPs = new PrintStream(cap, true, StandardCharsets.UTF_8);
+        System.setOut(capPs);
+        System.setErr(capPs);
+        try {
+          boolean ok = runSuites(depsLoader, runMethod, baseDirs, parts[1]);
+          capPs.flush();
+          protoOut.println(ok ? "BASELINE_OK" : ("BASELINE_FAIL\\t" + sanitizeDetail(cap.toString(StandardCharsets.UTF_8))));
+          protoOut.flush();
+        } catch (Throwable t) {
+          protoOut.println("BASELINE_FAIL\\t" + sanitizeDetail(t.toString()));
+          protoOut.flush();
+        }
+        continue;
+      }
+      if (parts.length < 5 || !parts[0].equals("EVAL")) {
+        protoOut.println("INFRA_ERROR\\tinvalid protocol command");
+        protoOut.flush();
+        continue;
+      }
+      final String mutatedFile = parts[1];
+      final String outDir = parts[2];
+      final String primaryCsv = parts[3];
+      final String secondaryCsv = parts[4];
+
+      ByteArrayOutputStream cap = new ByteArrayOutputStream();
+      PrintStream capPs = new PrintStream(cap, true, StandardCharsets.UTF_8);
+      System.setOut(capPs);
+      System.setErr(capPs);
+      try {
+        scala.tools.nsc.MainClass driver = new scala.tools.nsc.MainClass();
+        boolean compileOk = driver.process(new String[]{
+            "-release:11", "-cp", compileClasspath, "-d", outDir, mutatedFile
+        });
+        boolean hasErrors = !compileOk || (driver.reporter() != null && driver.reporter().hasErrors());
+        capPs.flush();
+        if (hasErrors) {
+          protoOut.println("COMPILE_ERROR\\t" + sanitizeDetail(cap.toString(StandardCharsets.UTF_8)));
+          protoOut.flush();
+          continue;
+        }
+        List<String> runpath = new ArrayList<String>(1 + baseDirs.size());
+        runpath.add(new File(outDir).getAbsolutePath());
+        runpath.addAll(baseDirs);
+
+        boolean primaryPassed = runSuites(depsLoader, runMethod, runpath, primaryCsv);
+        if (!primaryPassed) {
+          protoOut.println("KILLED\\t");
+          protoOut.flush();
+          continue;
+        }
+        boolean secondaryPassed = runSuites(depsLoader, runMethod, runpath, secondaryCsv);
+        protoOut.println(secondaryPassed ? "SURVIVED\\t" : "KILLED\\t");
+        protoOut.flush();
+      } catch (Throwable t) {
+        protoOut.println("INFRA_ERROR\\t" + sanitizeDetail(t.toString()));
+        protoOut.flush();
+      }
+    }
+    depsLoader.close();
+  }
+}
+`;
+
+function compileWarmWorker(tmpRoot, compilerCp, cwd) {
+  const workerDir = path.join(tmpRoot, "warm-worker");
+  const srcFile = path.join(workerDir, "MutationWorker.java");
+  const outDir = path.join(workerDir, "classes");
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(srcFile, WARM_WORKER_JAVA_SOURCE, "utf8");
+  const res = spawnSync("javac", ["-cp", compilerCp, "-d", outDir, srcFile], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (res.status !== 0) {
+    throw new Error(`Failed to compile warm JVM worker: ${res.stderr || res.stdout}`);
+  }
+  return outDir;
+}
+
+class WarmJvmWorker {
+  constructor(workerClassesDir, compilerCp, compileClasspath, testClasspath, cwd) {
+    this.proc = spawn(
+      "java",
+      [
+        "-Xmx1024m",
+        "-cp",
+        `${workerClassesDir}${path.delimiter}${compilerCp}`,
+        "MutationWorker",
+        compileClasspath,
+        testClasspath,
+      ],
+      { cwd, stdio: ["pipe", "pipe", "pipe"] }
+    );
+    this.buffer = "";
+    this.stderrTail = "";
+    this.pendingResolve = null;
+    this.pendingReject = null;
+    this.closed = false;
+
+    // Continuously drain stderr to prevent OS pipe buffer saturation on noisy Akka/Logback workers.
+    this.proc.stderr.on("data", (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-2048);
+    });
+
+    this.proc.stdout.on("data", (chunk) => {
+      this.buffer += chunk.toString("utf8");
+      const nl = this.buffer.indexOf("\n");
+      if (nl !== -1 && this.pendingResolve) {
+        const line = this.buffer.slice(0, nl).replace(/\r$/, "");
+        this.buffer = this.buffer.slice(nl + 1);
+        const resolve = this.pendingResolve;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        resolve(line);
+      }
+    });
+
+    this.proc.on("exit", (code) => {
+      this.closed = true;
+      if (this.pendingReject) {
+        const reject = this.pendingReject;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        const tailNote = this.stderrTail.trim() ? ` (stderr: ${this.stderrTail.trim()})` : "";
+        reject(new Error(`Warm worker JVM exited unexpectedly with code ${code}${tailNote}`));
+      }
+    });
+  }
+
+  request(line) {
+    return new Promise((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error("Warm worker JVM is closed"));
+        return;
+      }
+      this.pendingResolve = resolve;
+      this.pendingReject = reject;
+      this.proc.stdin.write(`${line}\n`, "utf8");
+    });
+  }
+
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      try {
+        this.proc.stdin.write("QUIT\n", "utf8");
+        this.proc.stdin.end();
+      } catch {
+        // ignore
+      }
+      try {
+        this.proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const cwd = process.cwd();
+
+  if (opts.targets.length === 0) {
+    if (opts.allowEmpty) {
+      console.log("Monarch Persistence Mutation Gate: 0 target files (--allow-empty enabled; PASS)");
+      return;
+    }
+    const reason = opts.changedSince
+      ? `--changed-since ${opts.changedSince} matched 0 v0.4 production files`
+      : "0 v0.4 production files discovered";
+    console.error(
+      `FAIL: ${reason}. Pass the pre-slice base commit or pass --allow-empty explicitly for guardrail/test-only commits.`
+    );
+    process.exit(1);
+  }
+
+  if (opts.suites.length === 0) {
+    console.error("FAIL: No v0.4 test suites discovered to execute mutation gate.");
+    process.exit(1);
+  }
+
+  const compiler = resolveScala213Compiler(opts.scalac);
+  const testClasspath = resolveTestClasspath(opts.classpath, cwd);
+  const cpEntries = testClasspath.split(path.delimiter);
+  const compileClasspath = cpEntries.filter((p) => !p.endsWith("test-classes")).join(path.delimiter);
+  const suiteArgs = opts.suites.flatMap((s) => ["-s", s]);
+
+  const allMutants = [];
+  const sourceByFile = new Map();
+  for (const relFile of opts.targets) {
+    const absFile = path.resolve(cwd, relFile);
+    if (!fs.existsSync(absFile)) throw new Error(`Target file not found: ${relFile}`);
+    const src = fs.readFileSync(absFile, "utf8");
+    sourceByFile.set(relFile, src);
+    allMutants.push(...generateMutants(relFile, src));
+  }
+
+  const canUseWarmJvm =
+    !opts.coldJvm &&
+    compiler.cmd === "java" &&
+    compiler.prefixArgs.length >= 2 &&
+    compiler.prefixArgs[0] === "-cp";
+  const engineLabel = canUseWarmJvm ? "warm-jvm-pool" : "cold-jvm";
+
+  if (!opts.json) {
+    const scopeNote = opts.changedSince ? `, changedSince=${opts.changedSince}` : "";
+    console.log(
+      `Monarch Persistence Mutation Gate: ${allMutants.length} candidate mutants across ${opts.targets.length} files (compiler=${compiler.label}, engine=${engineLabel}, jobs=${opts.jobs}, maxCompileErrors=${opts.maxCompileErrors}${scopeNote})`
+    );
+  }
+
+  if (allMutants.length === 0) {
+    console.log("\n=== Mutation Summary ===");
+    console.log(`  Compiler:       ${compiler.label} (${engineLabel})`);
+    console.log("  Candidates:     0 (no mutable operators in target scope)");
+    console.log("  Kill rate:      N/A (PASS)");
+    return;
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "monarch-pers-mutation-"));
+  const warmWorkers = [];
+  const cleanup = () => {
+    for (const w of warmWorkers) w.close();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+  process.on("SIGINT", () => {
+    cleanup();
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    cleanup();
+    process.exit(143);
+  });
+
+  const startedAt = Date.now();
+  let completedCount = 0;
+
+  try {
+    let results;
+    if (canUseWarmJvm) {
+      const compilerCp = compiler.prefixArgs[1];
+      const workerClassesDir = compileWarmWorker(tmpRoot, compilerCp, cwd);
+      const poolSize = Math.min(opts.jobs, allMutants.length);
+      for (let i = 0; i < poolSize; i++) {
+        warmWorkers.push(new WarmJvmWorker(workerClassesDir, compilerCp, compileClasspath, testClasspath, cwd));
+      }
+
+      const relevantSuites = new Set();
+      for (const relFile of opts.targets) {
+        const routed = resolveSuitesForMutantFile(relFile, opts.suites, opts.fullCrossPackage);
+        for (const s of routed.primary) relevantSuites.add(s);
+        for (const s of routed.secondary) relevantSuites.add(s);
+      }
+      const baselineSuites = relevantSuites.size > 0 ? Array.from(relevantSuites) : opts.suites;
+      const baselineResp = await warmWorkers[0].request(`BASELINE\t${baselineSuites.join(",")}`);
+      if (!baselineResp.startsWith("BASELINE_OK")) {
+        console.error(`Baseline test execution FAILED in warm JVM worker: ${baselineResp}`);
+        process.exit(1);
+      }
+
+      results = new Array(allMutants.length);
+      let cursor = 0;
+      await Promise.all(
+        warmWorkers.map(async (worker) => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= allMutants.length) break;
+            const mutant = allMutants[idx];
+            const workDir = path.join(tmpRoot, `m-${idx}`);
+            const srcDir = path.join(workDir, "src");
+            const outDir = path.join(workDir, "classes");
+            fs.mkdirSync(srcDir, { recursive: true });
+            fs.mkdirSync(outDir, { recursive: true });
+
+            const origSrc = sourceByFile.get(mutant.file);
+            const mutatedSrc = origSrc.slice(0, mutant.start) + mutant.replacement + origSrc.slice(mutant.end);
+            const mutatedFile = path.join(srcDir, path.basename(mutant.file));
+            fs.writeFileSync(mutatedFile, mutatedSrc, "utf8");
+
+            const routed = resolveSuitesForMutantFile(mutant.file, opts.suites, opts.fullCrossPackage);
+            const pCsv = routed.primary.join(",");
+            const sCsv = routed.secondary.join(",");
+
+            const resp = await worker.request(`EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`);
+            const tabIdx = resp.indexOf("\t");
+            const statusRaw = tabIdx === -1 ? resp : resp.slice(0, tabIdx);
+            const detail = tabIdx === -1 ? "" : resp.slice(tabIdx + 1);
+            if (statusRaw === "INFRA_ERROR") throw new Error(`Warm worker infra error on ${mutant.id}: ${detail}`);
+
+            fs.rmSync(workDir, { recursive: true, force: true });
+            completedCount++;
+            if (opts.verbose && !opts.json) {
+              console.log(
+                `[${completedCount}/${allMutants.length}] ${statusRaw.padEnd(13)} ${mutant.id} (${mutant.file}:${mutant.line}) ${mutant.description}`
+              );
+            }
+            results[idx] = { ...mutant, status: statusRaw, detail };
+          }
+        })
+      );
+    } else {
+      const baseline = await runCommandAsync(
+        "java",
+        ["-cp", testClasspath, "org.scalatest.tools.Runner", "-oNCXEHLO", ...suiteArgs],
+        cwd
+      );
+      if (baseline.code !== 0) {
+        console.error("Baseline test execution FAILED!");
+        console.error(baseline.stdout);
+        console.error(baseline.stderr);
+        process.exit(1);
+      }
+      results = await runWithConcurrency(allMutants, opts.jobs, async (mutant, idx) => {
+        const workDir = path.join(tmpRoot, `m-${idx}`);
+        const srcDir = path.join(workDir, "src");
+        const outDir = path.join(workDir, "classes");
+        fs.mkdirSync(srcDir, { recursive: true });
+        fs.mkdirSync(outDir, { recursive: true });
+
+        const origSrc = sourceByFile.get(mutant.file);
+        const mutatedSrc = origSrc.slice(0, mutant.start) + mutant.replacement + origSrc.slice(mutant.end);
+        const mutatedFile = path.join(srcDir, path.basename(mutant.file));
+        fs.writeFileSync(mutatedFile, mutatedSrc, "utf8");
+
+        const comp = await runCommandAsync(
+          compiler.cmd,
+          [...compiler.prefixArgs, "-release:11", "-cp", compileClasspath, "-d", outDir, mutatedFile],
+          cwd
+        );
+        let status;
+        let detail = "";
+        if (comp.code !== 0) {
+          status = "COMPILE_ERROR";
+          detail = (comp.stderr || comp.stdout).split(/\r?\n/).slice(0, 3).join(" | ");
+        } else {
+          const runCp = `${outDir}${path.delimiter}${testClasspath}`;
+          const testRes = await runCommandAsync(
+            "java",
+            ["-cp", runCp, "org.scalatest.tools.Runner", "-oNCXEHLO", ...suiteArgs],
+            cwd
+          );
+          status = testRes.code !== 0 ? "KILLED" : "SURVIVED";
+        }
+        fs.rmSync(workDir, { recursive: true, force: true });
+        completedCount++;
+        return { ...mutant, status, detail };
+      });
+    }
+
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const byFile = new Map();
+    for (const f of opts.targets) {
+      byFile.set(f, { file: f, totalCandidates: 0, valid: 0, killed: 0, survived: 0, compileError: 0 });
+    }
+    let valid = 0;
+    let killed = 0;
+    let survived = 0;
+    let compileError = 0;
+    const survivors = [];
+    for (const r of results) {
+      const stats = byFile.get(r.file);
+      stats.totalCandidates++;
+      if (r.status === "COMPILE_ERROR") {
+        compileError++;
+        stats.compileError++;
+      } else {
+        valid++;
+        stats.valid++;
+        if (r.status === "KILLED") {
+          killed++;
+          stats.killed++;
+        } else {
+          survived++;
+          stats.survived++;
+          survivors.push(r);
+        }
+      }
+    }
+    const killRate = allMutants.length === 0 ? 100 : valid > 0 ? (killed / valid) * 100 : 0;
+
+    console.log("\n=== Per-File Mutation Breakdown (All Target Files) ===");
+    for (const s of byFile.values()) {
+      const pctStr =
+        s.totalCandidates === 0 ? "   N/A" : s.valid > 0 ? `${((s.killed / s.valid) * 100).toFixed(2)}%`.padStart(7) : "  0.00%";
+      console.log(
+        `  ${path.basename(s.file).padEnd(30)} cand=${String(s.totalCandidates).padStart(3)} valid=${String(s.valid).padStart(3)} compErr=${String(s.compileError).padStart(2)} killed=${String(s.killed).padStart(3)} survived=${String(s.survived).padStart(2)} (${pctStr})`
+      );
+    }
+    console.log("\n=== Mutation Summary ===");
+    console.log(`  Compiler:       ${compiler.label} (${engineLabel})`);
+    console.log(`  Candidates:     ${allMutants.length}`);
+    console.log(`  Valid mutants:  ${valid}`);
+    console.log(`  Compile errors: ${compileError} (limit: ${opts.maxCompileErrors})`);
+    console.log(`  Killed:         ${killed}`);
+    console.log(`  Survived:       ${survived}`);
+    console.log(`  Kill rate:      ${killed} / ${valid} = ${killRate.toFixed(2)}%`);
+    console.log(`  Elapsed:        ${elapsedSec}s`);
+
+    const compErrors = results.filter((r) => r.status === "COMPILE_ERROR");
+    if (compErrors.length > 0) {
+      console.log("\n=== Compile Errors (NOT silently ignored) ===");
+      for (const ce of compErrors) {
+        console.log(`  [COMPILE_ERROR] ${ce.id} ${ce.file}:${ce.line} [${ce.category}] ${ce.description}\n                  ${ce.detail}`);
+      }
+    }
+    if (survivors.length > 0) {
+      console.log("\n=== Surviving Mutants ===");
+      for (const s of survivors) {
+        console.log(`  [SURVIVED] ${s.id} ${s.file}:${s.line} [${s.category}] ${s.description}\n             ${s.lineText}`);
+      }
+    }
+
+    if (allMutants.length > 0 && valid === 0) {
+      console.error(`FAIL: 0 valid mutants out of ${allMutants.length} candidates`);
+      process.exit(1);
+    }
+    if (compileError > opts.maxCompileErrors) {
+      console.error(`FAIL: ${compileError} mutant compile errors exceed --max-compile-errors ${opts.maxCompileErrors}`);
+      process.exit(1);
+    }
+    if (opts.minKillRate !== null && killRate < opts.minKillRate) {
+      console.error(`FAIL: Mutation kill rate ${killRate.toFixed(2)}% < required threshold ${opts.minKillRate}%`);
+      process.exit(1);
+    }
+  } finally {
+    cleanup();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -58,14 +58,27 @@ resolvers ++= Seq(
   "Aliyun" at "https://maven.aliyun.com/repository/public/"
 )
 
-Compile / scalacOptions ++= Seq("-target:11", "-deprecation", "-feature", "-unchecked", "-Xlint")
+// Strict -release:11 -Werror for all v0.4 main & test code; silence only pre-existing warnings in legacy files
+// scheduled for Wave 2a2-2c retirement so legacy files stay untouched in Wave 2a1 (and MiMa 0.2 stays intact).
+Compile / scalacOptions ++= Seq(
+  "-release:11",
+  "-deprecation",
+  "-feature",
+  "-unchecked",
+  "-Xlint",
+  "-Wconf:src=.*/persistence/(RunSubmission|batch/BatchCoordinator|delivery/DeliveryClient|delivery/DeliveryValidation|PersistenceCompatibilitySpec|PersistenceLifecycleSpec|RemoteCommandCompatibilitySpec)\\.scala&cat=unused:s",
+  "-Wconf:src=.*/persistence/resource/ResourceCoordinator\\.scala&msg=already introduced in an enclosing scope:s",
+  "-Wconf:src=.*/persistence/(DeliveryRecoverySpec|OperationRecoverySpec)\\.scala&msg=outer reference in this type test:s",
+  "-Werror"
+)
 Compile / javacOptions ++= Seq("--release", "11")
+coverageExcludedPackages := ".*\\.proto\\..*"
 
 Compile / PB.targets := Seq(scalapb.gen() -> (Compile / sourceManaged).value / "protobuf")
 
 libraryDependencies ++= Seq(
   "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.14" % "protobuf",
-  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0"),
+  "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+10-f045917d-SNAPSHOT"),
   "com.typesafe.akka" %% "akka-actor-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-persistence-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-serialization-jackson" % akkaVersion,

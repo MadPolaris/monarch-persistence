@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Monarch Pipeline Dashboard</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-container": "#f59e0b",
+            "on-tertiary-container": "#8d0012",
+            "on-surface-variant": "#d8c3ad",
+            "tertiary": "#ffbcb7",
+            "surface-bright": "#31394d",
+            "on-primary-fixed": "#2a1700",
+            "inverse-on-surface": "#283044",
+            "on-tertiary-fixed": "#410004",
+            "on-secondary-fixed": "#002113",
+            "on-background": "#dae2fd",
+            "primary-fixed-dim": "#ffb95f",
+            "background": "#0b1326",
+            "on-primary-container": "#613b00",
+            "surface-container": "#171f33",
+            "surface": "#0b1326",
+            "surface-dim": "#0b1326",
+            "tertiary-fixed": "#ffdad7",
+            "inverse-surface": "#dae2fd",
+            "secondary-container": "#00a572",
+            "on-error": "#690005",
+            "inverse-primary": "#855300",
+            "outline-variant": "#534434",
+            "secondary": "#4edea3",
+            "secondary-fixed": "#6ffbbe",
+            "primary": "#ffc174",
+            "surface-container-high": "#222a3d",
+            "on-primary": "#472a00",
+            "surface-container-highest": "#2d3449",
+            "surface-container-lowest": "#060e20",
+            "on-primary-fixed-variant": "#653e00",
+            "surface-tint": "#ffb95f",
+            "error-container": "#93000a",
+            "primary-fixed": "#ffddb8",
+            "on-secondary-fixed-variant": "#005236",
+            "on-secondary": "#003824",
+            "on-tertiary-fixed-variant": "#930013",
+            "on-secondary-container": "#00311f",
+            "secondary-fixed-dim": "#4edea3",
+            "on-error-container": "#ffdad6",
+            "surface-variant": "#2d3449",
+            "on-tertiary": "#68000a",
+            "error": "#ffb4ab",
+            "surface-container-low": "#131b2e",
+            "tertiary-container": "#ff938c",
+            "outline": "#a08e7a",
+            "on-surface": "#dae2fd",
+            "tertiary-fixed-dim": "#ffb3ad"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1rem",
+            "space-md": "0.5rem",
+            "space-lg": "0.75rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.375rem"
+          },
+          "fontFamily": {
+            "label-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-lg": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .material-symbols-outlined { font-size: 16px; line-height: 1; vertical-align: middle; }
+  </style>
+<style>tbody td{padding:6px 8px}tbody tr{border-bottom:1px solid rgba(255,255,255,.08)}tbody tr:hover{background:rgba(255,255,255,.04)}</style></head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-primary-container">
+<!-- 1. Header Bar / TopNavBar -->
+<header class="sticky top-0 z-30 docked full-width bg-surface-container dark:bg-surface-container border-b border-outline-variant dark:border-outline-variant">
+<div class="flex justify-between items-center w-full px-margin h-12">
+<!-- Left: Brand + Active Slice Context + Nav -->
+<div class="flex items-center gap-4 min-w-0">
+<div class="flex items-center gap-2.5 shrink-0">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<span class="text-headline-md font-headline-md text-on-surface dark:text-on-surface tracking-tight">Monarch Pipeline Dashboard</span>
+</div>
+<div class="hidden xl:flex items-center gap-2 pl-3 border-l border-outline-variant min-w-0">
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/40 text-primary font-label-md text-label-md tabular-nums shrink-0">W2b1-02</span>
+<span class="text-body-md font-body-md text-on-surface-variant truncate">LotEntity hardening — live</span>
+</div>
+<nav class="hidden md:flex items-center gap-5 ml-4">
+<a class="border-b-2 border-primary text-primary font-label-lg text-label-lg pb-1 dark:border-primary dark:text-primary transition-colors duration-150" href="#">Overview</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface px-1.5 py-0.5 rounded-lg transition-colors duration-150" href="#">Pipelines</a>
+<a class="text-on-surface-variant dark:text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface px-1.5 py-0.5 rounded-lg transition-colors duration-150" href="#">Logs</a>
+</nav>
+</div>
+<!-- Right: Live Clock + Auto-Refresh + Actions -->
+<div class="flex items-center gap-3 shrink-0">
+<div class="flex items-center gap-1.5 text-on-surface-variant font-label-md text-label-md tabular-nums">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="schedule">schedule</span>
+<span id="live-clock">--</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-secondary">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-secondary opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-secondary"></span>
+</span>
+<span>Auto-Refresh: 5s</span>
+</div>
+<button class="p-1 rounded-lg bg-surface-container-high border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-primary transition-colors duration-150" id="refresh-btn" title="Manual refresh">
+<span class="material-symbols-outlined" data-icon="refresh">refresh</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Main Telemetry Canvas -->
+<main class="w-full px-margin py-space-lg space-y-space-lg">
+<!-- 2. Flow Diagram Row -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="grid grid-cols-1 md:grid-cols-4 gap-gutter items-stretch">
+<!-- Node 1: specify (done) -->
+<div class="relative flex flex-col justify-between bg-surface-container border border-secondary/40 rounded-lg p-space-md">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary" data-icon="check_circle">check_circle</span>
+<span class="font-label-lg text-label-lg text-on-surface">specify</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            spec_hash: 9f41c0a · 00:01:48
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-secondary bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 2: code (now) -->
+<div class="relative flex flex-col justify-between bg-surface-container-high border-2 border-primary-container rounded-lg p-space-md">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label-lg text-label-lg text-primary">code</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/50 text-primary font-label-sm text-label-sm">now</span>
+</div>
+<div class="mt-1.5 flex items-center gap-3 font-label-sm text-label-sm text-on-surface tabular-nums">
+<span>attempt: <strong class="text-primary">2</strong></span>
+<span>phase: <strong class="text-primary">gate</strong></span>
+</div>
+<div class="mt-1 font-label-sm text-label-sm text-on-surface-variant tabular-nums truncate">
+            lastEvent: ts 14:31:42 | rc: 0 | ok: true | elapsed: 42.8s
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-on-surface-variant bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 3: harden (todo) -->
+<div class="relative flex flex-col justify-between bg-surface-container border border-outline-variant rounded-lg p-space-md opacity-70">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">harden</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">todo</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-outline tabular-nums">
+            awaiting code gate pass
+          </div>
+<span class="hidden md:flex absolute -right-2.5 top-1/2 -translate-y-1/2 z-10 text-outline bg-surface-container-low rounded-full">
+<span class="material-symbols-outlined" data-icon="arrow_forward">arrow_forward</span>
+</span>
+</div>
+<!-- Node 4: ring5_retro (todo) -->
+<div class="flex flex-col justify-between bg-surface-container border border-outline-variant rounded-lg p-space-md opacity-70">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-label-lg text-label-lg text-on-surface-variant">ring5_retro</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">todo</span>
+</div>
+<div class="mt-1.5 font-label-sm text-label-sm text-outline tabular-nums">
+            awaiting harden completion
+          </div>
+</div>
+</div>
+<!-- Phase order strip -->
+<div class="mt-space-md pt-space-sm border-t border-outline-variant/60 flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant">
+<div class="flex items-center gap-2">
+<span class="text-outline">phase order:</span>
+<span>worker</span>
+<span class="text-outline">-&gt;</span>
+<span class="px-1.5 py-0.5 rounded bg-primary-container/20 border border-primary/40 text-primary font-medium">gate</span>
+<span class="text-outline">-&gt;</span>
+<span>reviewer</span>
+</div>
+<div class="tabular-nums text-outline">
+          slice: W2b1-02 · wave: wave_2b1
+        </div>
+</div>
+</section>
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
+<!-- Left Column (7 cols) -->
+<div class="lg:col-span-7 flex flex-col gap-gutter">
+<!-- Running processes -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Running processes</h2>
+<span class="font-label-sm text-label-sm text-secondary tabular-nums">2 active</span>
+</div>
+<div class="space-y-1 font-label-md text-label-md tabular-nums">
+<div class="flex items-center gap-2 px-2 py-1 rounded bg-surface-container border border-outline-variant/60 overflow-x-auto whitespace-nowrap">
+<span class="text-primary shrink-0">pid 48192</span>
+<span class="text-on-surface">node scripts/gate-runner.mjs --slice W2b1-02 --attempt 2</span>
+</div>
+<div class="flex items-center gap-2 px-2 py-1 rounded bg-surface-container border border-outline-variant/60 overflow-x-auto whitespace-nowrap">
+<span class="text-primary shrink-0">pid 48204</span>
+<span class="text-on-surface">cargo test --package monarch-core --lib ears_validator</span>
+</div>
+</div>
+</div>
+<!-- Recently changed files (30 min) -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Recently changed files (30 min)</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">3 files</span>
+</div>
+<div class="divide-y divide-outline-variant/50 font-label-md text-label-md tabular-nums">
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">src/ears/validator.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:31:39</span>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">src/ears/emit.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:29:12</span>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="text-on-surface truncate">tests/wave_2b1_ears.rs</span>
+<span class="text-on-surface-variant shrink-0 ml-4">14:26:04</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Right Column (5 cols): git working tree -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg flex flex-col">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">git working tree</h2>
+<span class="font-label-sm text-label-sm text-primary tabular-nums">4 dirty</span>
+</div>
+<div class="flex-1 bg-surface-container-lowest border border-outline-variant/70 rounded-lg p-space-md font-label-md text-label-md tabular-nums space-y-1.5 overflow-x-auto">
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-primary w-5 inline-block">M</span>
+<span class="text-on-surface">monarch-core/src/ears/validator.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-primary w-5 inline-block">M</span>
+<span class="text-on-surface">monarch-core/src/ears/emit.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-secondary w-5 inline-block">A</span>
+<span class="text-on-surface">monarch-core/tests/wave_2b1_ears.rs</span>
+</div>
+<div class="flex items-center gap-2 whitespace-nowrap">
+<span class="text-on-surface-variant w-5 inline-block">??</span>
+<span class="text-on-surface-variant">.monarch/run_state.json</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. Table: Slice statistics <span style="font-weight:normal;font-size:11px;opacity:.7">audit only · define work in main window not counted</span> -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Slice statistics</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">wave_2b1 · 4 slices</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse font-label-md text-label-md tabular-nums">
+<thead>
+<tr class="border-b border-outline-variant text-on-surface-variant">
+<th class="py-1.5 pr-3 font-medium">sliceId</th>
+<th class="py-1.5 px-2 font-medium">status</th><th class="py-1.5 px-2 font-medium">kind</th><th class="py-1.5 px-2 font-medium text-right">ears</th><th class="py-1.5 px-2 font-medium text-right">rules</th><th class="py-1.5 px-2 font-medium text-right">axioms</th>
+<th class="py-1.5 px-2 font-medium text-right">workerRuns</th>
+<th class="py-1.5 px-2 font-medium text-right">reviewerRuns</th>
+<th class="py-1.5 px-2 font-medium text-right">gate pass/runs</th>
+<th class="py-1.5 px-2 font-medium text-right">elapsedMin</th><th class="py-1.5 px-2 font-medium text-right">stageMin s/c/h/r5</th><th class="py-1.5 px-2 font-medium text-right">stageTok k s/c/h/r5</th><th class="py-1.5 px-2 font-medium text-right">tok k w/r/retro</th><th class="py-1.5 px-2 font-medium text-right">rounds s/c/h</th>
+<th class="py-1.5 px-2 font-medium text-right">uncachedInput</th>
+<th class="py-1.5 px-2 font-medium text-right">cacheRead</th>
+<th class="py-1.5 px-2 font-medium text-right">output</th>
+<th class="py-1.5 px-2 font-medium text-right">timeouts</th>
+<th class="py-1.5 px-2 font-medium text-right">quota</th>
+<th class="py-1.5 pl-2 font-medium text-right">rejects</th><th class="py-1.5 px-2 font-medium text-right">min/rule</th><th class="py-1.5 px-2 font-medium text-right">tok/rule</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/50">
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">W2b1-00</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2/2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">11.4</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18,420</td>
+<td class="py-1.5 px-2 text-right text-on-surface">142,800</td>
+<td class="py-1.5 px-2 text-right text-on-surface">4,110</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">W2b1-01</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">done</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">3/4</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18.7</td>
+<td class="py-1.5 px-2 text-right text-on-surface">24,190</td>
+<td class="py-1.5 px-2 text-right text-on-surface">198,450</td>
+<td class="py-1.5 px-2 text-right text-on-surface">6,320</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-primary">1</td>
+</tr>
+<tr class="bg-surface-container/60 hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-primary font-medium">W2b1-02</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-primary-container/15 border border-primary/40 text-primary font-label-sm text-label-sm">in_progress</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1/2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">14.2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">21,050</td>
+<td class="py-1.5 px-2 text-right text-on-surface">164,200</td>
+<td class="py-1.5 px-2 text-right text-on-surface">5,180</td>
+<td class="py-1.5 px-2 text-right text-error font-semibold">1</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors opacity-70">
+<td class="py-1.5 pr-3 text-on-surface-variant font-medium">W2b1-03</td>
+<td class="py-1.5 px-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-surface-container-highest border border-outline-variant text-on-surface-variant font-label-sm text-label-sm">pending</span>
+</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0/0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0.0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 px-2 text-right text-on-surface-variant">0</td>
+<td class="py-1.5 pl-2 text-right text-on-surface-variant">0</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- 5. Table: EARS by wave -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Acceptance rules by wave <span style="font-weight:normal;font-size:11px;opacity:.7">EARS</span></h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 waves</span>
+</div>
+<div class="overflow-x-auto">
+<table class="w-full text-left border-collapse font-label-md text-label-md tabular-nums">
+<thead>
+<tr class="border-b border-outline-variant text-on-surface-variant">
+<th class="py-1.5 pr-3 font-medium">wave</th>
+<th class="py-1.5 px-2 font-medium text-right">files</th>
+<th class="py-1.5 px-2 font-medium text-right">lines</th>
+<th class="py-1.5 px-2 font-medium text-right">rules</th>
+<th class="py-1.5 px-3 font-medium text-right bg-primary-container/10 text-primary border-x border-primary/20">axioms</th>
+<th class="py-1.5 px-2 font-medium text-right">reject</th>
+<th class="py-1.5 px-2 font-medium text-right">emit</th>
+<th class="py-1.5 pl-2 font-medium text-right">rulesPerFile</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant/50">
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_1_5</td>
+<td class="py-1.5 px-2 text-right text-on-surface">12</td>
+<td class="py-1.5 px-2 text-right text-on-surface">1,420</td>
+<td class="py-1.5 px-2 text-right text-on-surface">148</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">19</td>
+<td class="py-1.5 px-2 text-right text-on-surface">4</td>
+<td class="py-1.5 px-2 text-right text-secondary">144</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">12.33</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_2a1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">18</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2,190</td>
+<td class="py-1.5 px-2 text-right text-on-surface">241</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">34</td>
+<td class="py-1.5 px-2 text-right text-on-surface">7</td>
+<td class="py-1.5 px-2 text-right text-secondary">234</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">13.39</td>
+</tr>
+<tr class="hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-on-surface font-medium">wave_2a2</td>
+<td class="py-1.5 px-2 text-right text-on-surface">21</td>
+<td class="py-1.5 px-2 text-right text-on-surface">2,680</td>
+<td class="py-1.5 px-2 text-right text-on-surface">295</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">48</td>
+<td class="py-1.5 px-2 text-right text-on-surface">9</td>
+<td class="py-1.5 px-2 text-right text-secondary">286</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">14.05</td>
+</tr>
+<tr class="bg-surface-container/60 hover:bg-surface-container-high/60 transition-colors">
+<td class="py-1.5 pr-3 text-primary font-medium">wave_2b1</td>
+<td class="py-1.5 px-2 text-right text-on-surface">26</td>
+<td class="py-1.5 px-2 text-right text-on-surface">3,412</td>
+<td class="py-1.5 px-2 text-right text-on-surface">377</td>
+<td class="py-1.5 px-3 text-right bg-primary-container/15 text-primary border-x border-primary/30 font-semibold">67</td>
+<td class="py-1.5 px-2 text-right text-on-surface">11</td>
+<td class="py-1.5 px-2 text-right text-secondary">366</td>
+<td class="py-1.5 pl-2 text-right text-on-surface">14.50</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- 6. Bottom Two Columns + Recent Events Strip -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-gutter">
+<!-- Left: Toolchain commits -->
+<div class="lg:col-span-12 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">持续改进时间线 <span style="font-size:11px;opacity:.6">cost · cycle · yield · 问题规模</span></h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant">3 repos</span>
+</div>
+<div class="space-y-2.5 font-label-md text-label-md tabular-nums">
+<div>
+<div class="text-primary font-medium mb-1">monarch-core</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-14</span>
+<span class="text-secondary">a3f9c12</span>
+<span class="text-on-surface">feat(ears): add wave_2b1 rule validator</span>
+</div>
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-14</span>
+<span class="text-secondary">8b21e04</span>
+<span class="text-on-surface">fix(gate): handle rc124 timeout exit</span>
+</div>
+</div>
+</div>
+<div>
+<div class="text-primary font-medium mb-1">monarch-persistence</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-13</span>
+<span class="text-secondary">4d90a77</span>
+<span class="text-on-surface">chore(sqlite): index sliceId on run_events</span>
+</div>
+</div>
+</div>
+<div>
+<div class="text-primary font-medium mb-1">metarch-truthsrc</div>
+<div class="space-y-0.5 pl-2 border-l border-outline-variant">
+<div class="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+<span class="text-on-surface-variant">2025-05-13</span>
+<span class="text-secondary">e17c502</span>
+<span class="text-on-surface">docs(ears): freeze wave_2b1 axiom set</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Right: Skills -->
+<div class="lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Skills</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 loaded</span>
+</div>
+<div class="divide-y divide-outline-variant/50 font-label-md text-label-md tabular-nums">
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">ears-validator</span>
+<span class="text-on-surface-variant">2025-05-14 11:20</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">gate-runner</span>
+<span class="text-on-surface-variant">2025-05-14 09:45</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">slice-planner</span>
+<span class="text-on-surface-variant">2025-05-12 18:10</span>
+</div>
+<div class="flex items-center justify-between py-1.5">
+<span class="text-on-surface">ring5-retro</span>
+<span class="text-on-surface-variant">2025-05-10 16:02</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Recent events strip -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-md">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-space-xs pb-space-xs">
+<span class="font-label-md text-label-md text-on-surface font-medium">Recent events</span>
+<span class="font-label-sm text-label-sm text-primary">no live stdout; liveness via process + file mtime + git status</span>
+</div>
+<div class="font-label-sm text-label-sm tabular-nums space-y-0.5 overflow-x-auto">
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:31:42</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">gate</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">42.8s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:28:15</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">worker</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">118.4s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:21:03</span> · <span class="text-primary">W2b1-02</span> · phase=<span class="text-on-surface">gate</span> · rc=<span class="text-error">124</span> · ok=<span class="text-error">false</span> · elapsed=<span class="text-on-surface">300.0s</span>
+</div>
+<div class="whitespace-nowrap text-on-surface-variant">
+<span class="text-outline">14:12:49</span> · <span class="text-on-surface">W2b1-01</span> · phase=<span class="text-on-surface">reviewer</span> · rc=<span class="text-secondary">0</span> · ok=<span class="text-secondary">true</span> · elapsed=<span class="text-on-surface">64.2s</span>
+</div>
+</div>
+</section>
+</main>
+<script>
+    (function () {
+      const clockEl = document.getElementById('live-clock');
+      const refreshBtn = document.getElementById('refresh-btn');
+
+      function updateClock() {
+        const now = new Date();
+        const iso = now.toLocaleString('sv-SE',{hour12:false});
+        if (clockEl) clockEl.textContent = iso;
+      }
+
+      updateClock();
+      setInterval(updateClock, 1000);
+
+      if (refreshBtn) {
+        refreshBtn.addEventListener('click', () => {
+          updateClock();
+          refreshBtn.classList.add('border-primary', 'text-primary');
+          setTimeout(() => refreshBtn.classList.remove('border-primary', 'text-primary'), 300);
+        });
+      }
+    })();
+  </script>
+<script>
+const F=n=>Math.round(n||0).toLocaleString();
+async function upd(){try{const d=await(await fetch('/api')).json();
+ {const seen={};(d.audit||[]).forEach(a=>{if(a.usage&&a.conversation_id&&!a.usage_is_delta){const pv=seen[a.conversation_id]||{};const u={...a.usage};['input_tokens','output_tokens','cache_read_tokens','thinking_tokens'].forEach(k=>{if(u[k]!=null)u[k]=Math.max(0,u[k]-(pv[k]||0))});seen[a.conversation_id]={...a.usage};a.usage=u;a.usage_is_delta=true}})}
+ const tb=document.querySelectorAll('tbody');
+ if(tb[0])tb[0].innerHTML=d.slices.map(s=>{const ev=d.audit.filter(a=>a.slice_id===s.id);
+  const sum=f=>ev.reduce((x,a)=>x+(f(a)||0),0);
+  return '<tr class="'+(s.status!=='done'&&s.status!=='pending'?'bg-primary-container/20 ':'')+'hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+s.id+'</td><td class="py-1.5 px-2"><span class="inline-flex items-center px-1.5 py-0.5 rounded-lg border font-label-sm text-label-sm '+(s.status==='done'?'bg-secondary/10 border-secondary/30 text-secondary':s.status==='pending'?'bg-surface-container-highest border-outline-variant text-on-surface-variant':'bg-primary-container/15 border-primary/40 text-primary')+'">'+s.status+'</span></td><td>'+(s.id.endsWith('-00')?'define':'implement')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.length)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.axioms,0))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='worker').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='reviewer').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.phase==='gate'&&a.ok).length+'/'+ev.filter(a=>a.phase==='gate').length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(sum(a=>a.elapsed_sec)/60).toFixed(1)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden','ring5_retro'].map(st=>{const v=(ev.filter(a=>a.stage===st).reduce((x,a)=>x+(a.elapsed_sec||0),0)/60).toFixed(0);const curSt=(ev[ev.length-1]||{}).stage;return s.status!=='done'&&s.status!=='pending'&&st===curSt?'<b style=color:#ff79c6>'+v+'</b>':v}).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden','ring5_retro'].map(st=>Math.round(ev.filter(a=>a.stage===st).reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0)/1000)).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['worker','reviewer','retrospective'].map(ph=>Math.round(ev.filter(a=>a.phase===ph).reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0)/1000)).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden'].map(st=>ev.filter(a=>a.stage===st&&a.phase==='worker').length).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.input_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.cache_read_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(sum(a=>a.usage&&a.usage.output_tokens))+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===124).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+ev.filter(a=>a.rc===3).length+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+['specify','code','harden'].map(st=>ev.filter(a=>a.verdict==='REJECT'&&a.stage===st).length).join('/')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?(sum(a=>a.elapsed_sec)/60/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0))).toFixed(2):'-')+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(((d.sliceEars||[]).find(x=>x.id===s.id)||{files:[]}).files.reduce((a,f)=>a+f.rules,0)?sum(a=>a.usage&&a.usage.input_tokens)/((d.sliceEars||[]).find(x=>x.id===s.id).files.reduce((a,f)=>a+f.rules,0)):0)+'</td></tr>'}).join('');
+ if(tb[0]){const r=[...tb[0].rows].find(x=>!x.textContent.includes('done')&&!x.textContent.includes('pending'));if(r)[9,11,13,14,15,19,20].forEach(i=>{if(r.cells[i])r.cells[i].style.color='#ff79c6'})}
+ if(tb[0]){window._pv=window._pv||{};[...tb[0].rows].forEach((r,ri)=>[...r.cells].forEach((c,ci)=>{const k=ri+'-'+ci,v=c.textContent;if(window._pv[k]!==undefined&&window._pv[k]!==v){c.style.transition='none';c.style.background='rgba(255,121,198,.45)';requestAnimationFrame(()=>{c.style.transition='background 1.2s';c.style.background='transparent'})}window._pv[k]=v}))}
+ {let cb=document.getElementById('costBreak');if(!cb&&tb[0]){cb=document.createElement('div');cb.id='costBreak';cb.className=tb[0].closest('section')?tb[0].closest('section').className:'';cb.style.cssText='margin-top:12px';(tb[0].closest('section')||tb[0].closest('table')).after(cb)}
+ if(cb){const rows=d.slices.map(sl=>{const ev=d.audit.filter(a=>a.slice_id===sl.id);const cell=(st,ph)=>{const e=ev.filter(a=>a.stage===st&&a.phase===ph);const t=Math.round(e.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0)/1000);const m=Math.round(e.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60);return t?('<b>'+t+'k</b> / '+m+'min'):'—'};
+ return '<tr><td style="padding:3px 8px;color:#8ab4ff">'+sl.id+'</td>'+[['specify','worker'],['specify','reviewer'],['code','worker'],['code','reviewer'],['harden','worker'],['harden','reviewer'],['ring5_retro','retrospective']].map(x=>'<td class="py-1.5 px-2 text-right text-on-surface">'+cell(x[0],x[1])+'</td>').join('')+'</tr>'}).join('');
+ cb.innerHTML='<div style="font-weight:600;margin-bottom:6px">成本拆分 cost breakdown <span style="opacity:.6;font-weight:400">uncached token / 分钟，按阶段×角色</span></div><table style="width:100%;border-collapse:collapse"><tr style="opacity:.7"><td style="padding:3px 8px">slice</td>'+['specify w','specify r','code w','code r','harden w','harden r','retro'].map(x=>'<th class="py-1.5 px-2 font-medium text-right">'+x+'</th>').join('')+'</tr>'+rows+'</table>'}}
+ if(tb[1])tb[1].innerHTML=Object.entries(d.ears).filter(([w,e])=>e.files).map(([w,e])=>'<tr class="'+(w==='wave_2b1'?'bg-surface-container/60 ':'')+'hover:bg-surface-container-high/60 transition-colors"><td class="py-1.5 pr-3 text-on-surface font-medium">'+w+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.files+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+F(e.lines)+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.rules+'</td><td class="py-1.5 px-3 text-right bg-primary-container/10 text-primary border-x border-primary/20 font-medium">'+e.axioms+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+e.reject+'</td><td class="py-1.5 px-2 text-right text-secondary">'+e.emit+'</td><td class="py-1.5 px-2 text-right text-on-surface">'+(e.rules/e.files).toFixed(2)+'</td></tr>').join('');
+ const cur=d.slices.find(s=>s.status==='in_progress');const le=d.audit[d.audit.length-1]||{};
+ document.title="Monarch Pipeline";
+ const h=document.querySelector('header')||document.body;
+ let bar=document.getElementById('livebar');
+ if(!bar){bar=document.createElement('div');bar.id='livebar';bar.style.cssText='margin:14px 18px 0;padding:10px 16px;border-radius:12px;font:500 13px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9fb3c8;background:rgba(20,32,54,.55);border:1px solid rgba(138,180,255,.22);letter-spacing:.01em';h.after(bar)}
+ document.querySelectorAll('header span').forEach(e=>{if(/^W\w+-\d+$/.test(e.textContent.trim()))e.textContent=cur?cur.id:e.textContent;if(e.textContent.includes('— live'))e.textContent=(cur?cur.title.split('(')[0].trim():'')+' — live'});
+ document.querySelectorAll('div').forEach(e=>{if(e.children.length===0&&/^\s*slice: W/.test(e.textContent))e.textContent='slice: '+(cur?cur.id:'-')+' · wave: wave_2b1'});
+ const ago=Math.round((Date.now()-new Date(le.ts))/60000);const vc=(le.verdict==='REJECT'||le.ok===false)?'#ff7a7a':'#7ee787';
+ bar.innerHTML="<b style=font-size:17px;color:#fff>NOW <span style=color:#8ab4ff>"+(cur?cur.id:"")+"</span> <span style=color:#ff79c6>"+(le.stage||le.log_tag||"")+"/"+le.phase+"</span> attempt <span style=color:#d2a8ff>"+(le.attempt??"-")+"</span></b> 上一完成 <span style=color:#79c0ff>"+ago+" 分钟前</span> · <span style=color:"+vc+">"+(le.verdict||(le.ok!=null?(le.ok?"PASS":"FAIL"):"rc="+le.rc))+"</span> · 进程 <span style=color:#ffa657>"+d.procs.length+"</span> · dirty <span style=color:#f778ba>"+d.git.length+"</span>";
+ const sp=d.audit.filter(a=>a.slice_id==='W2b1-00');const su=sp.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
+ const sm=sp.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;const rules=(d.ears.wave_2b1||{}).rules||377;
+ bar.innerHTML+=' · [W2b1-00 定义] 每 rule <span style=color:#79c0ff>'+(sm/rules).toFixed(2)+'min</span> <span style=color:#d2a8ff>'+F(su/rules)+' tok</span>';
+ const rv=d.audit.filter(a=>a.phase==='reviewer'&&(a.verdict==='APPROVE'||a.verdict==='REJECT'));
+ const ap=rv.filter(a=>a.verdict==='APPROVE').length;
+ bar.innerHTML+=' · [wave_2b1 全 slice] 良率 reviewer approve <span style=color:#7ee787>'+ap+'</span>/<span style=color:#79c0ff>'+rv.length+'</span> (<span style=color:#ff79c6>'+Math.round(ap/rv.length*100)+'%</span>)';
+  const panel=(title,lines)=>{
+   const els=[...document.querySelectorAll('div,span,h2,h3')].filter(e=>e.children.length===0&&e.textContent.trim().toLowerCase().startsWith(title.toLowerCase()));
+   if(!els.length)return;let card=els[0];
+   let hops=0;while(card&&hops<8&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
+   if(!card)return;
+   if(!card.dataset.tpl){const lists=[...card.querySelectorAll('div')].filter(d=>d.children.length>1&&!d.contains(els[0]));
+     const box=lists.sort((a,b)=>b.children.length-a.children.length)[0];
+     if(!box)return;card.dataset.tpl='1';card._box=box;card._tpl=box.children[0].cloneNode(true);
+     card._groupTpl=[...box.children].find(c=>c.querySelector&&c.children.length>1)||null}
+   const box=card._box;box.innerHTML='';
+   (lines.length?lines:['—']).forEach(l=>{const n=card._tpl.cloneNode(true);
+     const leaf=[...n.querySelectorAll('*')].filter(e=>e.children.length===0);
+     if(l.startsWith('== ')){n.style.fontWeight='700';l=l.slice(3)} if(leaf.length>1){const parts=l.split(/\s{2,}/);leaf.forEach((e,i)=>e.textContent=i<leaf.length-1?(parts[i]||''):parts.slice(i).join('  '))}else if(leaf.length)leaf[0].textContent=l;else n.textContent=l;
+     box.appendChild(n)})};
+  panel('Running processes',(()=>{const ps=(d.procs||[]).map(l=>{const p=l.trim().split(/\s+/);return{pid:+p[0],ppid:+p[1],cmd:p.slice(2).join(' ')}});const ids=new Set(ps.map(x=>x.pid));const out=[];const walk=(pp,dep)=>ps.filter(x=>x.ppid===pp).sort((a,b)=>b.pid-a.pid).forEach(x=>{out.push('pid '+x.pid+'  '+'　'.repeat(dep)+(dep?'└ ':'')+x.cmd);walk(x.pid,dep+1)});ps.filter(x=>!ids.has(x.ppid)).sort((a,b)=>b.pid-a.pid).forEach(x=>{out.push('pid '+x.pid+'  '+x.cmd);walk(x.pid,1)});return out})());
+  {const tm={};(d.recent||[]).forEach(l=>{const m=l.match(/\s(\w{3} \d+ \d+:\d+)\s+(\S+)$/);if(m)tm[m[2]]=m[1]});
+   panel('git working tree',(d.git||[]).map(l=>l.slice(0,2).trim()+'  '+l.slice(3)+'  '+(tm[l.slice(3)]||'—')).sort((a,b)=>(b.split('  ')[2]||'').localeCompare(a.split('  ')[2]||'')));
+   const rh=[...document.querySelectorAll('h2')].find(e=>e.textContent.startsWith('Recently changed'));
+   if(rh){let c=rh;let hops=0;while(c&&hops<8&&!(c.className||'').toString().includes('border')){c=c.parentElement;hops++}if(c){c.style.display='none';
+   const eh=[...document.querySelectorAll('span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
+   if(eh){let sec=eh;while(sec&&sec.tagName!=='SECTION')sec=sec.parentElement;
+   if(sec&&!sec._placed){sec._placed=1;c.after(sec)}}}}}
+  panel('Skills',d.skills||[]);
+  {const els=[...document.querySelectorAll('h2')].filter(e=>e.textContent.trim().startsWith('持续改进时间线'));
+   if(els.length){let card=els[0];let hops=0;while(card&&hops<8&&!(card.className||'').toString().includes('border')){card=card.parentElement;hops++}
+   if(card&&!card._tc){const box=[...card.querySelectorAll('div')].filter(d=>d.children.length>1&&!d.contains(els[0])).sort((a,b)=>b.children.length-a.children.length)[0];
+     if(box){card._tc=box;card._group=box.children[0].cloneNode(true)}}
+   if(card&&card._tc){const box=card._tc;box.style.display="none";box.innerHTML='';
+     {const imp=(d.improvements||[]).map(x=>[x.date,x.link,x.problem,x.fix+(x.expect?'（预期：'+x.expect+'）':'')]);
+document.querySelectorAll('#imp-box').forEach(e=>e.remove());
+const box=document.createElement('div');box.id='imp-box';box.style.cssText='padding:6px 14px 10px;font-size:12px';
+const met=(ev,rules)=>{const tok=ev.reduce((x,a)=>x+((a.usage||{}).input_tokens||0),0);
+ const min=ev.reduce((x,a)=>x+(a.elapsed_sec||0),0)/60;
+ const rv=ev.filter(a=>a.phase==='reviewer'&&(a.verdict==='APPROVE'||a.verdict==='REJECT'));
+ const ap=rv.filter(a=>a.verdict==='APPROVE').length;
+ const cache=ev.reduce((x,a)=>x+((a.usage||{}).cache_read_tokens||0),0);
+ const out=ev.reduce((x,a)=>x+((a.usage||{}).output_tokens||0),0);
+ return {rules,cost:Math.round(tok/1000)+'k',unit:rules?(Math.round(tok/rules/100)/10)+'k':'—',
+ cache:Math.round(cache/1000)+'k',out:Math.round(out/1000)+'k',ucache:rules?(Math.round(cache/rules/100)/10)+'k':'—',uout:rules?(Math.round(out/rules/100)/10)+'k':'—',
+ cycle:min.toFixed(0)+'min'+(rules?' ('+(min/rules).toFixed(2)+'/rule)':''),
+ yield:rv.length?ap+'/'+rv.length+' '+Math.round(ap/rv.length*100)+'%':'—'}};
+const sRules=id=>(((d.sliceEars||[]).find(x=>x.id===id)||{files:[]}).files.reduce((y,f)=>y+f.rules,0));
+const vec=id=>{const fs=((d.sliceEars||[]).find(x=>x.id===id)||{files:[]}).files;const sum=k=>fs.reduce((y,f)=>y+(f[k]||0),0);const r=sum('rules');const td=v=>'<td class="py-1.5 px-2 text-right">'+v+'</td>';return td(sum('pred'))+td(sum('axioms'))+td(sum('emit'))+td((r?Math.round(sum('rej')/r*100):0)+'%')};
+const row=(label,m,bold,indent,vid)=>'<tr'+(bold?' style="font-weight:700;background:rgba(138,180,255,.08)"':'')+'><td class="py-1.5 px-2" style="padding-left:'+(indent?28:8)+'px">'+label+'</td><td class="py-1.5 px-2 text-right">'+m.rules+'</td>'+(vid?vec(vid):'<td></td><td></td><td></td><td></td>')+'<td class="py-1.5 px-2 text-right">'+m.cost+'</td><td class="py-1.5 px-2 text-right">'+m.cache+'</td><td class="py-1.5 px-2 text-right">'+m.out+'</td><td class="py-1.5 px-2 text-right">'+m.unit+'</td><td class="py-1.5 px-2 text-right">'+m.ucache+'</td><td class="py-1.5 px-2 text-right">'+m.uout+'</td><td class="py-1.5 px-2 text-right">'+m.cycle+'</td><td class="py-1.5 px-2 text-right">'+m.yield+'</td></tr>';
+const impRow=x=>'<tr style="background:transparent;border-bottom:1px dashed rgba(138,180,255,.12)"><td colspan="14" style="padding:10px 8px 10px 28px;line-height:1.65;opacity:.62"><span style="color:#8ab4ff">'+x.date+'</span> <b>'+x.link+'</b><br><span style="opacity:.6">问题</span> '+x.problem+'<br><span style="opacity:.6">改进</span> <span style="color:#7ee787">'+x.fix+'</span>'+(x.expect?'<br><span style="opacity:.6">预期</span> '+x.expect:'')+'</td></tr>';
+let rows=row('wave_2b1 合计',met((d.audit||[]).filter(a=>a.slice_id),sRules('W2b1-00')),true,0,'W2b1-00');
+(d.slices||[]).forEach(s=>{rows+=row(s.id.slice(-2)+(s.id.endsWith('-00')?' define':' implement'),met((d.audit||[]).filter(a=>a.slice_id===s.id),sRules(s.id)),false,1,s.id);
+ (d.improvements||[]).filter(x=>x.after===s.id).forEach(x=>rows+=impRow(x))});
+(d.improvements||[]).filter(x=>!x.after).forEach(x=>rows+=impRow(x));
+box.innerHTML='<table class="w-full text-left border-collapse font-label-md text-label-md tabular-nums" style="table-layout:fixed"><colgroup><col style="width:11%"><col style="width:4.6%"><col style="width:4.6%"><col style="width:4.6%"><col style="width:4.6%"><col style="width:4.6%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:9%"><col style="width:8%"></colgroup><thead>'
++'<tr class="text-on-surface-variant"><th rowspan="2" class="py-1.5 px-2 font-medium">波次 / 切片</th>'
++'<th colspan="5" class="py-1 px-2 font-medium text-center "><span style="display:block;margin:0 14px;padding-bottom:2px;border-bottom:1px solid rgba(138,180,255,.18)">问题规模</span></th>'
++'<th colspan="3" class="py-1 px-2 font-medium text-center "><span style="display:block;margin:0 14px;padding-bottom:2px;border-bottom:1px solid rgba(138,180,255,.18)">成本</span></th>'
++'<th colspan="3" class="py-1 px-2 font-medium text-center"><span style="display:block;margin:0 14px;padding-bottom:2px;border-bottom:1px solid rgba(138,180,255,.18)">单位成本 (/rule)</span></th>'
++'<th rowspan="2" class="py-1.5 px-2 font-medium text-right">周期 cycle</th><th rowspan="2" class="py-1.5 px-2 font-medium text-right">良率 yield</th></tr>'
++'<tr class="border-b border-outline-variant text-on-surface-variant">'
++'<th class="py-1.5 px-2 font-medium text-right">rules</th><th class="py-1.5 px-2 font-medium text-right">状态谓词</th><th class="py-1.5 px-2 font-medium text-right">守恒axiom</th><th class="py-1.5 px-2 font-medium text-right">边emit</th><th class="py-1.5 px-2 font-medium text-right">异常占比</th>'
++'<th class="py-1.5 px-2 font-medium text-right">未命中读</th><th class="py-1.5 px-2 font-medium text-right">命中读</th><th class="py-1.5 px-2 font-medium text-right">输出</th><th class="py-1.5 px-2 font-medium text-right">未命中读</th><th class="py-1.5 px-2 font-medium text-right">命中读</th><th class="py-1.5 px-2 font-medium text-right">输出</th></tr></thead>'+rows+'</table>';
+card.insertBefore(box,card.children[1]);}
+Object.entries(d.commits||{}).forEach(([r,cs])=>{const g=card._group.cloneNode(true);
+       const leaves=[...g.querySelectorAll('*')].filter(e=>e.children.length===0);
+       if(leaves[0])leaves[0].textContent=r;
+       const list=g.children[1];const rowTpl=list?list.children[0].cloneNode(true):null;
+       if(list&&rowTpl){list.innerHTML='';cs.slice(0,8).forEach(c=>{const m=c.match(/^(\S+) (\S+) (.*)$/);const n=rowTpl.cloneNode(true);
+         const lf=[...n.querySelectorAll('*')].filter(e=>e.children.length===0);
+         if(m&&lf.length>=3){lf[0].textContent=m[1];lf[1].textContent=m[2];lf[2].textContent=m[3]}else if(lf.length)lf[0].textContent=c;
+         list.appendChild(n)})}
+       box.appendChild(g)})}}}
+  {const eh=[...document.querySelectorAll('span')].find(e=>e.children.length===0&&e.textContent.trim()==='Recent events');
+   if(eh){let sec=eh;while(sec&&sec.tagName!=='SECTION')sec=sec.parentElement;
+   if(sec){const box=sec.querySelector('div.space-y-0\\.5')||sec.children[1];
+   if(box&&!box._tpl)box._tpl=box.children[0].cloneNode(true);
+   if(box&&box._tpl){box.innerHTML='';
+     const hd=box._tpl.cloneNode(true);hd.style.cssText='display:grid;grid-template-columns:72px 88px 100px 136px 48px 84px 72px;gap:8px;white-space:nowrap;border-bottom:1px solid rgba(255,255,255,.18);padding-bottom:4px;margin-bottom:2px';
+     const hs=[...hd.querySelectorAll('span')];const hst=hs[2].cloneNode(true);hs[2].before(hst);
+     [...hd.querySelectorAll('span')].forEach((e,i)=>{e.className='font-medium text-on-surface-variant';e.textContent=['time','slice','stage','phase','rc','ok','elapsed'][i]});
+     [...hd.childNodes].forEach(x=>{if(x.nodeType===3)x.remove()});box.appendChild(hd);d.audit.slice(-12).reverse().forEach(a=>{const n=box._tpl.cloneNode(true);
+     n.style.cssText='display:grid;grid-template-columns:72px 88px 100px 136px 48px 84px 72px;gap:8px;white-space:nowrap';
+     const lf=[...n.querySelectorAll('span')];
+     const st=lf[2].cloneNode(true);lf[2].before(st);
+     const all=[...n.querySelectorAll('span')];
+     const tg=(a.log_tag||'').match(/^(W\w+-\d+)_(\w+)_(\w+)_a\d+$/);
+     const vals=[new Date(a.ts).toLocaleTimeString([],{hour12:false}),(a.slice_id||(tg?tg[1]:'-')),(a.stage||(tg?tg[2]:'-')),((a.phase||(tg?tg[3]:'-'))+(a.gate&&a.gate.match(/--tier\d/)?' '+a.gate.match(/--tier\d/)[0].slice(2):'')),(a.rc!=null?a.rc:'-'),(a.ok!=null?a.ok:(a.verdict||'-')),(a.elapsed_sec?a.elapsed_sec.toFixed(1)+'s':'-')];
+     all.forEach((e,i)=>{e.textContent=(vals[i]==null?'':vals[i]);e.style.cssText='overflow:hidden;text-overflow:ellipsis';e.title=(vals[i]==null?'':vals[i])});
+     [...n.childNodes].forEach(x=>{if(x.nodeType===3)x.remove()});
+     box.appendChild(n)})}}}}
+}catch(e){}}
+upd();setInterval(upd,5000);
+</script>
+<script>
+setInterval(async()=>{try{const d=await(await fetch("/api")).json();const cur=d.slices.find(x=>x.status==="in_progress")||d.slices[d.slices.length-1];const ev=d.audit.filter(a=>a.slice_id===cur.id);const le=ev[ev.length-1]||{};const order=["specify","code","harden","ring5_retro"];const idx=order.indexOf(le.stage==="ring5"?"ring5_retro":le.stage);document.querySelectorAll("section .grid > div").forEach((el,i)=>{if(i>3)return;const badge=el.querySelector("span[class*=rounded-lg]");el.style.opacity=i===idx?1:0.45;el.style.filter=i===idx?String.fromCharCode(39,39):String.fromCharCode(39)+String.fromCharCode(39);el.style.filter=i<idx?"grayscale(0.8)":"none";el.style.outline=i===idx?"2px solid #ffb020":"none";if(badge)badge.textContent=i<idx?"done":i===idx?"now · "+(le.phase||"")+" a"+(le.attempt??"-"):"todo";});}catch(e){}},5000);
+</script></body></html>

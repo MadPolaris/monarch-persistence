@@ -1,0 +1,322 @@
+[
+  {
+    "id": "W2b1-00",
+    "profile": "scala-persistence",
+    "stages": [
+      "specify"
+    ],
+    "title": "Wave 2b1 Stage 1 Spec Lock (WorkOrder + Lot + ControlPlane EARS, monarch_types.json & 27 Locked Contract TCKs)",
+    "status": "done",
+    "depends_on": [],
+    "slice_spec": "*EarsContractSpec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.1",
+      "REQ-3.2",
+      "REQ-3.3",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.1",
+      "REQ-5.1",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-03",
+      "F-04",
+      "F-06",
+      "F-11",
+      "F-13",
+      "C-06",
+      "C-08",
+      "C-09",
+      "C-10",
+      "C-11",
+      "C-12",
+      "R-02",
+      "R-10",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "ears_files": [
+      "wave_2b1/control_plane_breakpoint_wait_timer_tick.ears",
+      "wave_2b1/control_plane_clear_breakpoint_wait.ears",
+      "wave_2b1/control_plane_escalate_breakpoint_wait.ears",
+      "wave_2b1/control_plane_track_breakpoint_wait.ears",
+      "wave_2b1/lot_apply_breakpoint_disposition.ears",
+      "wave_2b1/lot_apply_disposition.ears",
+      "wave_2b1/lot_apply_hold.ears",
+      "wave_2b1/lot_await_decision_point.ears",
+      "wave_2b1/lot_decision_timeout_tick.ears",
+      "wave_2b1/lot_dispatch_batch.ears",
+      "wave_2b1/lot_initialize.ears",
+      "wave_2b1/lot_mark_awaiting_token.ears",
+      "wave_2b1/lot_on_recovery_completed.ears",
+      "wave_2b1/lot_record_topology_edge.ears",
+      "wave_2b1/lot_release_breakpoint_hold.ears",
+      "wave_2b1/lot_release_hold.ears",
+      "wave_2b1/lot_settle_feedback.ears",
+      "wave_2b1/lot_time_elapsed.ears",
+      "wave_2b1/lot_update_token.ears",
+      "wave_2b1/work_order_activate.ears",
+      "wave_2b1/work_order_advance_feeder_cursor.ears",
+      "wave_2b1/work_order_compact_tombstone.ears",
+      "wave_2b1/work_order_on_recovery_completed.ears",
+      "wave_2b1/work_order_tombstone_timer_tick.ears",
+      "wave_2b1/work_order_transition_phase.ears",
+      "wave_2b1/work_order_update_conwip.ears"
+    ],
+    "target_files": [
+      "../knowledge_base/monarch/slice_specs/monarch_types.json",
+      "../knowledge_base/monarch/slice_specs/wave_2b1/*.ears",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/controlplane/*EarsContractSpec.scala"
+    ],
+    "ears_focus": "Wave-wide Stage 1 EARS + ES durable/transient + implicit Crash liveness + atomic reject branches + locked 4-step Contract TCKs for WorkOrder, Lot, and ControlPlane BreakpointWait",
+    "slice_start_sha": "35dfd5b",
+    "completed_stages": [
+      "specify"
+    ],
+    "approved_gates": [
+      "specify"
+    ],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T05:14:34.603179+00:00",
+        "gate": "specify",
+        "note": "Step 1 spec approved (26 wave_2b1 EARS + 27 locked 4-step Contract TCKs, fresh Neon-High Reviewer APPROVED)"
+      }
+    ],
+    "worker_sessions": {
+      "specify": "8b634460-39ee-4468-9d00-844d5147f9e1"
+    },
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b1-01",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "WorkOrderEntity (P3 activation/tombstone, passive Feeder cursor & CONWIP ledger)",
+    "status": "done",
+    "depends_on": [
+      "W2b1-00"
+    ],
+    "slice_spec": "WorkOrder*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder",
+    "reqs": [
+      "REQ-3.1",
+      "REQ-3.2",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-04",
+      "F-06",
+      "C-06",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "ears_files": [
+      "wave_2b1/work_order_activate.ears",
+      "wave_2b1/work_order_advance_feeder_cursor.ears",
+      "wave_2b1/work_order_compact_tombstone.ears",
+      "wave_2b1/work_order_on_recovery_completed.ears",
+      "wave_2b1/work_order_tombstone_timer_tick.ears",
+      "wave_2b1/work_order_transition_phase.ears",
+      "wave_2b1/work_order_update_conwip.ears"
+    ],
+    "target_files": [
+      "src/main/protobuf/work_order.proto",
+      "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntity.scala",
+      "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderEntitySpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/workorder/WorkOrderSerializerSpec.scala"
+    ],
+    "ears_focus": "WorkOrder durable/transient split, TombstoneTimerTick clock-skew auto-rearm, passive Feeder cursor & CONWIP closure",
+    "slice_start_sha": "bb06beb",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
+    "retro_report": ".pipeline/retro/W2b1-01_ring5_attribution.md",
+    "round_feedback_count": 6,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T11:01:23.035845+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 hardening, R-14/R-15, companionDimensions & Option A EARS backfill verified"
+      }
+    ],
+    "worker_sessions": {
+      "harden": "353568a9-6a89-49ab-b6b5-fcc9f4e14074"
+    },
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b1-02",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "LotEntity (S2 conservation, Multi-Hold, Breakpoint dispatch gate, ApplyDisposition & Topology edges)",
+    "status": "done",
+    "depends_on": [
+      "W2b1-01"
+    ],
+    "slice_spec": "Lot*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot",
+    "reqs": [
+      "REQ-3.3",
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-4.1"
+    ],
+    "anti_regression": [
+      "F-03",
+      "F-11",
+      "F-13",
+      "C-08",
+      "C-09",
+      "C-10",
+      "C-11",
+      "R-11",
+      "R-12",
+      "R-13"
+    ],
+    "target_files": [
+      "src/main/protobuf/lot.proto",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotEntity.scala",
+      "src/main/scala/net/imadz/monarch/persistence/lot/LotSerializer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/lot/LotSerializerSpec.scala"
+    ],
+    "ears_focus": "Lot x HoldKind x awaitingToken x decisionPending Cartesian closure, DecisionTimeoutTick auto-rearm, 4-step Contract TCK Drivers",
+    "slice_start_sha": "a7cbc8c",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b1-02_ring5_attribution.md",
+    "round_feedback_count": 6,
+    "last_commit": "2151843",
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T17:08:36.777186+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 out-of-enum hardening, R-17/R-18 Tier0 scans & LotEntityAxiomPropertySpec landed (499f82b)"
+      }
+    ],
+    "worker_sessions": {
+      "code": "22eea3f3-14a6-4323-921c-8bf7b42fc15f",
+      "harden": "3fc38357-6d2e-4150-bdeb-affa652bd661"
+    },
+    "ears_files": [
+      "wave_2b1/lot_apply_breakpoint_disposition.ears",
+      "wave_2b1/lot_apply_disposition.ears",
+      "wave_2b1/lot_apply_hold.ears",
+      "wave_2b1/lot_await_decision_point.ears",
+      "wave_2b1/lot_decision_timeout_tick.ears",
+      "wave_2b1/lot_dispatch_batch.ears",
+      "wave_2b1/lot_initialize.ears",
+      "wave_2b1/lot_mark_awaiting_token.ears",
+      "wave_2b1/lot_on_recovery_completed.ears",
+      "wave_2b1/lot_record_topology_edge.ears",
+      "wave_2b1/lot_release_breakpoint_hold.ears",
+      "wave_2b1/lot_release_hold.ears",
+      "wave_2b1/lot_settle_feedback.ears",
+      "wave_2b1/lot_time_elapsed.ears",
+      "wave_2b1/lot_update_token.ears"
+    ],
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b1-03",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "monarch-control-plane standalone process & 15m/60m BreakpointWait escalation (never auto-release)",
+    "status": "done",
+    "depends_on": [
+      "W2b1-02"
+    ],
+    "slice_spec": "ControlPlane*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-3.9",
+      "REQ-3.10",
+      "REQ-5.1"
+    ],
+    "anti_regression": [
+      "F-13",
+      "C-12",
+      "R-02",
+      "R-10",
+      "R-12",
+      "R-13"
+    ],
+    "ears_files": [
+      "wave_2b1/control_plane_breakpoint_wait_timer_tick.ears",
+      "wave_2b1/control_plane_clear_breakpoint_wait.ears",
+      "wave_2b1/control_plane_escalate_breakpoint_wait.ears",
+      "wave_2b1/control_plane_track_breakpoint_wait.ears"
+    ],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActor.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala",
+      "src/test/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneActorSpec.scala"
+    ],
+    "ears_focus": "ControlPlane BreakpointWaitTimerTick 15m/60m escalation auto-rearm, private-key isolation, 3-tier authz & mandatory audit",
+    "slice_start_sha": "626c5da",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b1-03_ring5_attribution.md",
+    "round_feedback_count": 1,
+    "last_commit": "267ea53",
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-24T20:16:44.414123+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 upgrades landed: R-19 bounded HTTP & exhaustive sealed ADT (7591aa0), sbt-protoc 1.0.7 FIFO deadlock fix, worker rc=124 gate short-circuit & improvements.json retro (8adbbc9), Scala static check suite + hygiene gate (f09a23f / 7c519ec), resume delta usage accounting (1058d7a)."
+      }
+    ],
+    "worker_sessions": {
+      "code": "40c24977-764d-48ab-888f-4bac86279dec",
+      "harden": "37cad0ac-3bea-4581-b7c7-e8f3f01656eb"
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 1
+    },
+    "worker_session_usage": {}
+  }
+]
