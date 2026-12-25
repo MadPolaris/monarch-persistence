@@ -22,6 +22,10 @@ ALLOW_MISSING_KB="false"
 SPEC_LOCK="false"
 TCK_SCOPE=""
 EXTRA_MUTATION_ARGS=()
+STEPS_OUT="${MONARCH_GATE_STEPS_FILE:-}"
+GATE_LOG_DIR="${MONARCH_GATE_LOG_DIR:-}"
+GATE_PHASE="${MONARCH_GATE_PHASE:-gate}"
+STEP_SEQ=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       TCK_SCOPE="$2"
       shift 2
       ;;
+    --steps-out)
+      STEPS_OUT="$2"
+      shift 2
+      ;;
     --cold-jvm|--verbose)
       EXTRA_MUTATION_ARGS+=("$1")
       shift
@@ -87,6 +95,53 @@ if [[ -n "${TCK_SCOPE}" && "${MODE}" == "--tier3" ]]; then
   echo "ERROR: --tck-scope is forbidden on --tier3 (final merge requires 100% full-wave Contract TCK wiring)." >&2
   exit 2
 fi
+
+TIER_NAME="${MODE#--}"
+
+# Fail-closed per-step accounting wrapper:
+# - Never alters the underlying step's pass/fail decision or stdout/stderr.
+# - When STEPS_OUT is configured, captures per-step log, elapsed_sec, rc, failure_kind & findings_count.
+# - If accounting itself fails, exits non-zero immediately (never masks a gate result).
+record_step() {
+  local step_name="$1"
+  shift
+  if [[ -z "${STEPS_OUT}" ]]; then
+    "$@"
+    return $?
+  fi
+  STEP_SEQ=$((STEP_SEQ + 1))
+  local log_dir="${GATE_LOG_DIR}"
+  if [[ -z "${log_dir}" ]]; then
+    log_dir="$(dirname "${STEPS_OUT}")/step_logs"
+  fi
+  mkdir -p "${log_dir}"
+  local log_file="${log_dir}/$(printf '%02d' "${STEP_SEQ}")_${TIER_NAME}_${step_name}.log"
+  local ts_start ts_end t0 t1 elapsed_sec step_rc
+  ts_start="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  t0="$(node -e 'process.stdout.write(String(Date.now()))')"
+  set +e
+  "$@" 2>&1 | tee "${log_file}"
+  step_rc="${PIPESTATUS[0]}"
+  set -e
+  ts_end="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  t1="$(node -e 'process.stdout.write(String(Date.now()))')"
+  elapsed_sec="$(node -e "process.stdout.write((( ${t1} - ${t0} ) / 1000).toFixed(3))")"
+
+  if ! node "${SCRIPT_DIR}/gate-step-recorder.mjs" \
+    --out "${STEPS_OUT}" \
+    --tier "${TIER_NAME}" \
+    --phase "${GATE_PHASE}" \
+    --step "${step_name}" \
+    --rc "${step_rc}" \
+    --ts-start "${ts_start}" \
+    --ts-end "${ts_end}" \
+    --elapsed-sec "${elapsed_sec}" \
+    --log-path "${log_file}"; then
+    echo "ERROR [gate-accounting]: failed to record step '${step_name}' (refusing fail-open PASS)" >&2
+    exit 1
+  fi
+  return "${step_rc}"
+}
 
 fail_if_grep_matches() {
   local label="$1"
@@ -170,6 +225,43 @@ run_z3_invariants() {
   check_z3_signature "${z3_dir}/04-occupancy-and-hold.smt2" "unsat,unsat,unsat"
 }
 
+run_ears_check_spec_all() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  local types_file="${slice_dir}/monarch_types.json"
+  local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --types monarch_types.json --solver z3) ==="
+  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
+}
+
+run_ears_strict_reject_waves() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  local types_file="${slice_dir}/monarch_types.json"
+  local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  local strict_wave_dir
+  for strict_wave_dir in "${slice_dir}"/wave_2b* "${slice_dir}"/wave_2c*; do
+    if [[ -d "${strict_wave_dir}" ]]; then
+      local wave_ears_count
+      wave_ears_count="$(find "${strict_wave_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
+      if [[ "${wave_ears_count}" != "0" ]]; then
+        echo "=== Tier 0: Strict Atomic Reject-Branch Check ($(basename "${strict_wave_dir}")) ==="
+        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --no-liveness --solver z3 --format human
+      fi
+    fi
+  done
+}
+
+run_ears_traceability_check() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
+  local trace_args=()
+  if [[ "${SPEC_LOCK}" == "true" ]]; then
+    trace_args+=(--spec-lock)
+  elif [[ -n "${TCK_SCOPE}" ]]; then
+    trace_args+=(--tck-scope "${TCK_SCOPE}")
+  fi
+  node "${slice_dir}/verify-slice-traceability.mjs" ${trace_args[@]+"${trace_args[@]}"}
+}
+
 run_ears_slice_gate() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
@@ -200,28 +292,9 @@ run_ears_slice_gate() {
     echo "FAIL [ears-slices]: Tier-1 symbol table ${types_file} not found while ${ears_count} .ears slice files exist" >&2
     exit 1
   fi
-  echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --types monarch_types.json --solver z3) ==="
-  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
-  # Enforce 1-reject-cause = 1-Rule-ID (--strict-reject-branches) automatically for Wave 2b1 and all subsequent waves
-  local strict_wave_dir
-  for strict_wave_dir in "${slice_dir}"/wave_2b* "${slice_dir}"/wave_2c*; do
-    if [[ -d "${strict_wave_dir}" ]]; then
-      local wave_ears_count
-      wave_ears_count="$(find "${strict_wave_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
-      if [[ "${wave_ears_count}" != "0" ]]; then
-        echo "=== Tier 0: Strict Atomic Reject-Branch Check ($(basename "${strict_wave_dir}")) ==="
-        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --no-liveness --solver z3 --format human
-      fi
-    fi
-  done
-  echo "=== Tier 0: Spec -> EARS -> BDD -> ScalaTest Traceability Check ==="
-  local trace_args=()
-  if [[ "${SPEC_LOCK}" == "true" ]]; then
-    trace_args+=(--spec-lock)
-  elif [[ -n "${TCK_SCOPE}" ]]; then
-    trace_args+=(--tck-scope "${TCK_SCOPE}")
-  fi
-  node "${slice_dir}/verify-slice-traceability.mjs" ${trace_args[@]+"${trace_args[@]}"}
+  record_step "ears_check_spec" run_ears_check_spec_all
+  record_step "ears_strict_reject" run_ears_strict_reject_waves
+  record_step "ears_traceability" run_ears_traceability_check
 }
 
 run_p0_contract_gate() {
@@ -238,7 +311,25 @@ run_p0_contract_gate() {
   node scripts/verify-p0-contract.mjs
 }
 
-run_tier0() {
+run_wave2b2_binding_gate() {
+  local binding_file="${REPO_ROOT}/../knowledge_base/monarch/slice_specs/wave_2b2/wave_2b2.runtime-binding.json"
+  if [[ ! -f "${binding_file}" ]]; then
+    if [[ "${ALLOW_MISSING_KB}" == "true" ]]; then
+      echo "SKIP [wave2b2-binding]: ${binding_file} not present (--allow-missing-kb)"
+      return 0
+    fi
+    echo "FAIL [wave2b2-binding]: ${binding_file} not found (fail-closed)" >&2
+    exit 1
+  fi
+  echo "=== Tier 0: Wave 2b2 Technical Binding & EARS Boundary Parity (< 0.2s) ==="
+  local bind_args=()
+  if [[ "${SPEC_LOCK}" == "true" || -n "${TCK_SCOPE}" || "${MODE}" != "--tier3" ]]; then
+    bind_args+=(--allow-unimplemented-gaps)
+  fi
+  node scripts/verify-wave2b2-binding.mjs ${bind_args[@]+"${bind_args[@]}"}
+}
+
+run_grep_redlines() {
   echo "=== Tier 0: Runtime Static Red-Line & Purity Scans (< 1s) ==="
 
   fail_if_grep_matches "zero-await-blocking" \
@@ -325,28 +416,42 @@ run_tier0() {
   else
     echo "PASS [v4-weak-assertions]: 0 hits (0 v0.4 test suites yet)"
   fi
-
-  echo "=== Tier 0: Scala Hygiene Gate (Magic Numbers / Hardcoded Strings / Scattered Error Codes) ==="
-  node scripts/scala-hygiene-gate.mjs
-
-  if [[ "${SPEC_LOCK}" != "true" ]]; then
-    echo "=== Tier 0: Scala Static Check Suite (WartRemover + Scapegoat + Scalafix + Scalafmt) ==="
-    sbt -batch "compile; scapegoat; Compile / scalafix --check; scalafmtCheckAll"
-  fi
-
-  run_z3_invariants
-  run_ears_slice_gate
-  run_p0_contract_gate
 }
 
-run_tier1() {
-  run_tier0
+run_scala_hygiene() {
+  echo "=== Tier 0: Scala Hygiene Gate (Magic Numbers / Hardcoded Strings / Scattered Error Codes) ==="
+  node scripts/scala-hygiene-gate.mjs
+}
+
+run_scala_static_suite() {
+  echo "=== Tier 0: Scala Static Check Suite (WartRemover + Scapegoat + Scalafix + Scalafmt) ==="
+  sbt -batch "compile; scapegoat; Compile / scalafix --check; scalafmtCheckAll"
+}
+
+run_tier0() {
+  record_step "grep_redlines" run_grep_redlines
+  record_step "scala_hygiene" run_scala_hygiene
+  if [[ "${SPEC_LOCK}" != "true" ]]; then
+    record_step "scala_static_suite" run_scala_static_suite
+  fi
+  record_step "z3_invariants" run_z3_invariants
+  run_ears_slice_gate
+  record_step "p0_contract" run_p0_contract_gate
+  record_step "wave2b2_binding" run_wave2b2_binding_gate
+}
+
+run_tier1_sbt_test() {
   echo "=== Tier 1: Fast Incremental Compile & Test ==="
   if [[ -n "${TEST_PATTERN}" ]]; then
     sbt -batch "testOnly ${TEST_PATTERN}"
   else
     sbt -batch test
   fi
+}
+
+run_tier1() {
+  run_tier0
+  record_step "sbt_test_only" run_tier1_sbt_test
 }
 
 collect_v4_test_patterns() {
@@ -418,7 +523,7 @@ run_coverage_crap_clean_test_and_mima() {
   fi
 
   echo "=== Coverage Report (Instrumented, scope=${scope}: ${test_cmd}) ==="
-  sbt -batch "clean; coverage; ${test_cmd}; coverageReport"
+  record_step "sbt_coverage_test" sbt -batch "clean; coverage; ${test_cmd}; coverageReport"
 
   local crap_cmd=(node scripts/scala-crap-gate.mjs --max-ccn 10 --max-crap 15 --min-stmt 90 --min-branch 85 --show-uncovered)
   if [[ -n "${crap_targets}" ]]; then
@@ -428,12 +533,12 @@ run_coverage_crap_clean_test_and_mima() {
     crap_cmd+=(--allow-empty)
   fi
   echo "=== CRAP & Scoverage Gate (CCN <= 10, CRAP <= 15, Stmt >= 90%, Branch >= 85%) ==="
-  "${crap_cmd[@]}"
+  record_step "crap_scoverage_gate" "${crap_cmd[@]}"
 
   echo "=== Clean Non-Instrumented Build, Test & MiMa (scope=${scope}: ${test_cmd}) ==="
   local cp_tmp
   cp_tmp="$(mktemp -t monarch-test-cp.XXXXXX)"
-  sbt -batch "clean; ${test_cmd}; mimaReportBinaryIssues"
+  record_step "sbt_clean_test_mima" sbt -batch "clean; ${test_cmd}; mimaReportBinaryIssues"
   sbt -batch --error "export Test / fullClasspath" | tail -n 1 > "${cp_tmp}" || true
   if grep -q "scala-library" "${cp_tmp}" 2>/dev/null; then
     CACHED_TEST_CLASSPATH="$(cat "${cp_tmp}")"
@@ -457,7 +562,7 @@ run_mutation_gate() {
     cmd+=("${EXTRA_MUTATION_ARGS[@]}")
   fi
   echo "=== Mutation Gate: ${cmd[*]} ==="
-  "${cmd[@]}"
+  record_step "mutation_gate" "${cmd[@]}"
 }
 
 case "${MODE}" in

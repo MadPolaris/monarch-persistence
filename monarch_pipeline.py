@@ -82,6 +82,8 @@ IMPROVEMENTS_BLOCK_RE = re.compile(
     r"```json\s+improvements_entries\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
 )
 AUDIT_LOG_FILE = LOGS_DIR / "audit.jsonl"
+GATE_STEPS_LOG_FILE = LOGS_DIR / "gate_steps.jsonl"
+GATE_STEPS_DIR = LOGS_DIR / "gate_steps"
 
 GEMINI_CONFIG_FILE = pathlib.Path.home() / ".gemini" / "config" / "config.json"
 GEMINI_SETTINGS_FILE = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
@@ -99,6 +101,7 @@ PROTECTED_HARNESS_PATHS = (
     "monarch_pipeline.py",
     ".pipeline/pipeline_config.json",
     "scripts/monarch-persistence-gate.sh",
+    "scripts/gate-step-recorder.mjs",
     "scripts/scala-mutation-gate.mjs",
     "scripts/scala-crap-gate.mjs",
     "scripts/verify-p0-contract.mjs",
@@ -621,6 +624,85 @@ def append_audit(record: dict[str, Any], dry_run: bool = False) -> None:
     if dry_run:
         return
     append_jsonl(AUDIT_LOG_FILE, record)
+
+
+def append_gate_step_records(records: list[dict[str, Any]], dry_run: bool = False) -> None:
+    """Fail-closed append of structured per-step gate records to .pipeline/logs/gate_steps.jsonl."""
+    if dry_run or not records:
+        return
+    GATE_STEPS_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with GATE_STEPS_LOG_FILE.open("a", encoding="utf-8") as f:
+        for rec in records:
+            payload = _redact_obj({"ts": rec.get("ts_end") or dt.datetime.now(dt.timezone.utc).isoformat(), **rec})
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+_GATE_TOOL_FAULT_RCS = frozenset({124, 126, 127, 137, 143})
+_GATE_TOOL_FAULT_PATTERNS = (
+    re.compile(r"java\.lang\.OutOfMemoryError", re.IGNORECASE),
+    re.compile(r"NoClassDefFoundError|ClassNotFoundException", re.IGNORECASE),
+    re.compile(r"Broken pipe|EPIPE|\bFIFO\b", re.IGNORECASE),
+    re.compile(r"Traceback \(most recent call last\)"),
+    re.compile(r"SyntaxError:|ReferenceError:|TypeError:"),
+    re.compile(r"command not found|binary not found|No such file or directory", re.IGNORECASE),
+    re.compile(r"grep error \(rc=", re.IGNORECASE),
+    re.compile(r"Warm worker infra error", re.IGNORECASE),
+    re.compile(r"ERROR \[(?:slice-traceability|gate-accounting)\]:"),
+    re.compile(r"FAIL \[HYGIENE_BASELINE_MISSING\]"),
+    re.compile(r"timed out after \d+|\[TIMEOUT after \d+s\]", re.IGNORECASE),
+    re.compile(r"\bEACCES\b|\bENOENT\b"),
+)
+_GATE_REAL_FINDING_PATTERNS = (
+    re.compile(r"^FAIL\s+\[", re.MULTILINE),
+    re.compile(r"^FAIL:", re.MULTILINE),
+    re.compile(r"\b\d+\s+(?:new\s+)?(?:contract alignment |traceability |hygiene |binding )?violation(?: group)?\(s\)", re.IGNORECASE),
+    re.compile(r"\*\*\*\s+.*FAILED\s+\*\*\*"),
+    re.compile(r"Tests:\s+succeeded\s+\d+,\s+failed\s+[1-9]\d*", re.IGNORECASE),
+    re.compile(r"^\[FAIL\]", re.MULTILINE),
+    re.compile(r"^\s*-\s+\[ERROR\]", re.MULTILINE),
+    re.compile(r"CRAP.*FAIL|MUTATION.*FAIL|GATE FAILED", re.IGNORECASE),
+    re.compile(r"found\s+[1-9]\d*\s+binary incompatibilit", re.IGNORECASE),
+    re.compile(r"^\[error\]", re.MULTILINE),
+    re.compile(r"files? (?:are |must be )?not formatted", re.IGNORECASE),
+    re.compile(r"\b\d+\s+failed\b", re.IGNORECASE),
+    re.compile(r"error TS\d+:", re.IGNORECASE),
+)
+
+
+def classify_gate_failure(rc: int, phase: str, output: str) -> Optional[str]:
+    """Deterministic failure_kind classifier (null | real | baseline | tool_fault | unknown). Never guesses."""
+    if rc == 0:
+        return None
+    if rc in _GATE_TOOL_FAULT_RCS:
+        return "tool_fault"
+    for pat in _GATE_TOOL_FAULT_PATTERNS:
+        if pat.search(output or ""):
+            return "tool_fault"
+    if phase == "pre_gate_baseline":
+        return "baseline"
+    for pat in _GATE_REAL_FINDING_PATTERNS:
+        if pat.search(output or ""):
+            return "real"
+    return "unknown"
+
+
+def infer_gate_tier(rendered_gate: str) -> str:
+    m = re.search(r"--(tier[0-3])\b", rendered_gate or "")
+    if m:
+        return m.group(1)
+    return "custom"
+
+
+def infer_custom_gate_step_name(cmd: list[str]) -> str:
+    if not cmd:
+        return "gate_command"
+    if cmd[0] == "npm":
+        for i, tok in enumerate(cmd):
+            if tok == "run" and i + 1 < len(cmd):
+                return f"npm_{re.sub(r'[^A-Za-z0-9_]+', '_', cmd[i + 1])}"
+    return re.sub(r"[^A-Za-z0-9_]+", "_", pathlib.Path(cmd[0]).stem) or "gate_command"
 
 
 def round_feedback_path(slice_id: str) -> pathlib.Path:
@@ -1369,19 +1451,228 @@ def run_gate(
     stage_name: str,
     timeout_sec: int,
     dry_run: bool,
-) -> tuple[bool, str, float, str]:
+    profile_name: str = "",
+    phase: str = "gate",
+    attempt: int = 1,
+) -> tuple[bool, str, float, str, dict[str, Any]]:
+    """Run an authoritative gate command and record fail-closed per-step accounting.
+
+    Never alters the underlying gate pass/fail decision, except fail-closed when
+    accounting itself errors (accounting failure NEVER produces a fake-green gate).
+    """
     start = time.monotonic()
+    ts_start = dt.datetime.now(dt.timezone.utc).isoformat()
     ok_expand, rendered, cmd = expand_gate_template(gate_spec, slice_obj, stage_name)
+    tier = infer_gate_tier(rendered)
     if not ok_expand:
-        return False, rendered, time.monotonic() - start, gate_spec
+        elapsed = time.monotonic() - start
+        return (
+            False,
+            rendered,
+            elapsed,
+            gate_spec,
+            {
+                "rc": 2,
+                "tier": tier,
+                "failure_kind": "tool_fault",
+                "findings_count": None,
+                "failed_step": "gate_expand",
+                "steps_recorded": 0,
+            },
+        )
 
     if dry_run:
         log(f"[DRY-RUN] Gate: {' '.join(shlex.quote(c) for c in cmd)}", "INFO")
-        return True, f"[DRY-RUN] skipped {rendered}", 0.0, rendered
+        return (
+            True,
+            f"[DRY-RUN] skipped {rendered}",
+            0.0,
+            rendered,
+            {
+                "rc": 0,
+                "tier": tier,
+                "failure_kind": None,
+                "findings_count": 0,
+                "failed_step": None,
+                "steps_recorded": 0,
+            },
+        )
 
-    rc, stdout, stderr, elapsed = run_subprocess(cmd, timeout_sec=timeout_sec)
+    is_monarch_gate_script = any(
+        pathlib.Path(tok).name == "monarch-persistence-gate.sh" for tok in cmd[:2]
+    )
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}"
+    safe_slice = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(slice_obj.get("id", "unknown")))
+    step_log_dir = GATE_STEPS_DIR / f"{run_id}_{safe_slice}_{stage_name}_{phase}_a{attempt}"
+    tmp_steps_file: Optional[pathlib.Path] = None
+    extra_env: Optional[dict[str, str]] = None
+
+    try:
+        step_log_dir.mkdir(parents=True, exist_ok=True)
+        if is_monarch_gate_script:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(step_log_dir), prefix=".steps_", suffix=".jsonl"
+            )
+            os.close(fd)
+            tmp_steps_file = pathlib.Path(tmp_path)
+            extra_env = {
+                "MONARCH_GATE_STEPS_FILE": str(tmp_steps_file),
+                "MONARCH_GATE_LOG_DIR": str(step_log_dir),
+                "MONARCH_GATE_PHASE": phase,
+            }
+    except Exception as exc:
+        err_msg = f"ERROR [gate-accounting]: failed to prepare step accounting dir {step_log_dir}: {exc}"
+        log(err_msg, "ERROR")
+        return (
+            False,
+            err_msg,
+            time.monotonic() - start,
+            rendered,
+            {
+                "rc": 1,
+                "tier": tier,
+                "failure_kind": "tool_fault",
+                "findings_count": None,
+                "failed_step": "gate_accounting_init",
+                "steps_recorded": 0,
+            },
+        )
+
+    rc, stdout, stderr, elapsed = run_subprocess(cmd, timeout_sec=timeout_sec, extra_env=extra_env)
+    ts_end = dt.datetime.now(dt.timezone.utc).isoformat()
     combined = (stdout + ("\n--- STDERR ---\n" + stderr if stderr.strip() else "")).strip()
-    return rc == 0, combined, elapsed, rendered
+
+    enriched_steps: list[dict[str, Any]] = []
+    accounting_error: Optional[str] = None
+    base_meta = {
+        "run_id": run_id,
+        "slice_id": slice_obj.get("id"),
+        "profile": profile_name,
+        "stage": stage_name,
+        "phase": phase,
+        "attempt": attempt,
+        "gate": rendered,
+    }
+
+    try:
+        if tmp_steps_file is not None and tmp_steps_file.exists():
+            raw_lines = [
+                ln.strip()
+                for ln in tmp_steps_file.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            for idx, ln in enumerate(raw_lines, 1):
+                obj = json.loads(ln)
+                if not isinstance(obj, dict) or "step" not in obj or "ok" not in obj:
+                    raise ValueError(f"malformed step record at line {idx} in {tmp_steps_file}")
+                # Convert absolute log_path under REPO_ROOT to repo-relative path for portability
+                lp = obj.get("log_path")
+                if isinstance(lp, str):
+                    try:
+                        obj["log_path"] = pathlib.Path(lp).resolve().relative_to(REPO_ROOT).as_posix()
+                    except ValueError:
+                        pass
+                enriched_steps.append({**base_meta, **obj})
+            tmp_steps_file.unlink(missing_ok=True)
+
+        if is_monarch_gate_script:
+            # Whole-gate timeout (rc=124) kills the active sub-step before recorder runs,
+            # or an early pre-step check (e.g. bad args / missing dir) exited before any record_step.
+            if rc != 0 and (not enriched_steps or all(s.get("ok") is True for s in enriched_steps)):
+                full_log = step_log_dir / f"99_{tier}_gate_wrapper.log"
+                atomic_write_text(full_log, combined + "\n")
+                rel_log = full_log.resolve().relative_to(REPO_ROOT).as_posix()
+                step_name = "gate_timeout" if rc == 124 else "gate_preflight"
+                fk = "tool_fault" if rc == 124 else classify_gate_failure(rc, phase, combined)
+                enriched_steps.append(
+                    {
+                        **base_meta,
+                        "ts_start": ts_start,
+                        "ts_end": ts_end,
+                        "elapsed_sec": round(elapsed, 3),
+                        "tier": tier,
+                        "step": step_name,
+                        "ok": False,
+                        "rc": rc,
+                        "failure_kind": fk,
+                        "findings_count": None,
+                        "log_path": rel_log,
+                    }
+                )
+            elif rc == 0 and not enriched_steps:
+                raise RuntimeError(
+                    f"gate '{rendered}' exited 0 but emitted 0 per-step accounting records"
+                )
+        else:
+            # Non-monarch-persistence-gate.sh command (e.g., monitor-frontend npm gate)
+            step_name = infer_custom_gate_step_name(cmd)
+            full_log = step_log_dir / f"01_{tier}_{step_name}.log"
+            atomic_write_text(full_log, combined + "\n")
+            rel_log = full_log.resolve().relative_to(REPO_ROOT).as_posix()
+            fk = classify_gate_failure(rc, phase, combined)
+            enriched_steps.append(
+                {
+                    **base_meta,
+                    "ts_start": ts_start,
+                    "ts_end": ts_end,
+                    "elapsed_sec": round(elapsed, 3),
+                    "tier": tier,
+                    "step": step_name,
+                    "ok": rc == 0,
+                    "rc": rc,
+                    "failure_kind": fk,
+                    "findings_count": 0 if rc == 0 else None,
+                    "log_path": rel_log,
+                }
+            )
+
+        append_gate_step_records(enriched_steps, dry_run=dry_run)
+    except Exception as exc:
+        accounting_error = f"ERROR [gate-accounting]: failed to persist step records for '{rendered}': {exc}"
+        log(accounting_error, "ERROR")
+        if tmp_steps_file is not None:
+            tmp_steps_file.unlink(missing_ok=True)
+
+    failed_steps = [s for s in enriched_steps if not s.get("ok")]
+    last_failed = failed_steps[-1] if failed_steps else None
+    numeric_findings = [
+        int(s["findings_count"])
+        for s in enriched_steps
+        if isinstance(s.get("findings_count"), int) and not isinstance(s.get("findings_count"), bool)
+    ]
+    total_findings: Optional[int]
+    if rc == 0 and accounting_error is None:
+        total_findings = 0
+    elif last_failed is not None and isinstance(last_failed.get("findings_count"), int):
+        total_findings = int(last_failed["findings_count"])
+    elif numeric_findings and any(n > 0 for n in numeric_findings):
+        total_findings = sum(numeric_findings)
+    else:
+        total_findings = None
+
+    gate_ok = (rc == 0) and (accounting_error is None)
+    if accounting_error is not None:
+        combined = (combined + "\n\n" + accounting_error).strip()
+
+    summary: dict[str, Any] = {
+        "run_id": run_id,
+        "rc": rc if accounting_error is None else (rc if rc != 0 else 1),
+        "tier": tier,
+        "failure_kind": (
+            "tool_fault"
+            if accounting_error is not None
+            else (last_failed.get("failure_kind") if last_failed else classify_gate_failure(rc, phase, combined))
+        ),
+        "findings_count": None if accounting_error is not None else total_findings,
+        "failed_step": (
+            "gate_accounting_persist"
+            if accounting_error is not None and last_failed is None
+            else (last_failed.get("step") if last_failed else None)
+        ),
+        "steps_recorded": len(enriched_steps),
+        "gate_steps_log": GATE_STEPS_LOG_FILE.relative_to(REPO_ROOT).as_posix(),
+    }
+    return gate_ok, combined, elapsed, rendered, summary
 
 
 # =============================================================================
@@ -1964,6 +2255,139 @@ def parse_verdict(output: str) -> tuple[bool, str]:
     return (False, "MISSING_VERDICT_FAIL_CLOSED")
 
 
+_FINDINGS_SECTION_RE = re.compile(
+    r"^#{2,4}\s+(?:\d+\.\s*)?(?:Concrete\s+Defects|Blocking\s+Defects|Defects\s+Found|Findings|Review\s+Findings)\b.*$",
+    re.IGNORECASE,
+)
+_NEXT_HEADING_RE = re.compile(r"^#{1,4}\s+\S")
+_NUMBERED_ITEM_RE = re.compile(r"^\s*(\d+)\.\s+\S")
+_BULLET_FINDING_TAG_RE = re.compile(r"^\s*[-*]\s+\*\*`?\[?(?:F|D|B|ISSUE)[-_]?\d+\]?`?\*\*")
+_INLINE_FINDING_ID_RE = re.compile(r"^\s*(?:\d+\.\s+|[-*]\s+)(?:\*\*)?`?\[((?:F|D|B)[-_]?\d+)\]`?(?:\*\*)?")
+_ORIGIN_TAG_RE = re.compile(r"\borigin\s*:\s*`?(spec-gap|code-defect|test-gap)`?", re.IGNORECASE)
+_SEVERITY_TAG_RE = re.compile(
+    r"(?:\bseverity\s*:\s*|[\[(])(critical|blocker|blocking|high|medium|major|minor|low|non-blocking)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_severity(raw: str) -> str:
+    s = raw.lower()
+    if s in ("blocker", "blocking"):
+        return "blocking"
+    if s == "major":
+        return "high"
+    if s == "minor":
+        return "low"
+    return s
+
+
+def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
+    """Deterministically extract findings_count and origin/severity distributions from reviewer output.
+
+    Never guesses:
+      - APPROVE with no defect section / explicit 'no blocking defects' -> findings_count = 0.
+      - REJECT with parseable findings items -> exact item count + origin/severity breakdown (when tagged).
+      - REJECT or non-zero rc where findings cannot be reliably parsed -> findings_count = None.
+    """
+    text = output or ""
+    if verdict.startswith("REVIEWER_RC_") or verdict == "MISSING_VERDICT_FAIL_CLOSED":
+        return {
+            "findings_count": None,
+            "findings_by_origin": None,
+            "findings_by_severity": None,
+        }
+
+    lines = text.splitlines()
+    in_section = False
+    section_lines: list[str] = []
+    section_heading = ""
+    for ln in lines:
+        stripped = ln.strip()
+        if _FINDINGS_SECTION_RE.match(stripped):
+            in_section = True
+            section_heading = stripped
+            section_lines = []
+            continue
+        if in_section:
+            if _NEXT_HEADING_RE.match(stripped) and not _FINDINGS_SECTION_RE.match(stripped):
+                break
+            if VERDICT_RE.match(stripped):
+                break
+            section_lines.append(ln)
+
+    if verdict == "APPROVE":
+        # APPROVE reviews may still have a "Final Release Review Findings" summary section listing verified checks.
+        # Only count findings if explicit finding IDs [F-xx] or origin tags appear; otherwise 0 blocking defects.
+        explicit_ids = {m.group(1).upper() for ln in lines for m in [_INLINE_FINDING_ID_RE.match(ln)] if m}
+        if not explicit_ids:
+            return {
+                "findings_count": 0,
+                "findings_by_origin": {},
+                "findings_by_severity": {},
+            }
+
+    # Group items inside the findings section (or full text if [F-xx] tags exist without standard heading)
+    item_blocks: list[list[str]] = []
+    if section_lines:
+        cur_block: list[str] = []
+        for ln in section_lines:
+            if _NUMBERED_ITEM_RE.match(ln) or _BULLET_FINDING_TAG_RE.match(ln):
+                if cur_block:
+                    item_blocks.append(cur_block)
+                cur_block = [ln]
+            elif cur_block:
+                cur_block.append(ln)
+        if cur_block:
+            item_blocks.append(cur_block)
+
+    if not item_blocks:
+        # Fallback: scan full text for top-level `[F-01]` style tagged findings
+        cur_block = []
+        for ln in lines:
+            if _INLINE_FINDING_ID_RE.match(ln):
+                if cur_block:
+                    item_blocks.append(cur_block)
+                cur_block = [ln]
+            elif cur_block:
+                if _NEXT_HEADING_RE.match(ln.strip()) or VERDICT_RE.match(ln.strip()):
+                    item_blocks.append(cur_block)
+                    cur_block = []
+                else:
+                    cur_block.append(ln)
+        if cur_block:
+            item_blocks.append(cur_block)
+
+    if not item_blocks:
+        return {
+            "findings_count": None,
+            "findings_by_origin": None,
+            "findings_by_severity": None,
+        }
+
+    by_origin: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    heading_is_blocking = bool(re.search(r"\bblocking\b", section_heading, re.IGNORECASE))
+
+    for blk in item_blocks:
+        joined = "\n".join(blk)
+        m_orig = _ORIGIN_TAG_RE.search(joined)
+        if m_orig:
+            key = m_orig.group(1).lower()
+            by_origin[key] = by_origin.get(key, 0) + 1
+        m_sev = _SEVERITY_TAG_RE.search(blk[0]) or _SEVERITY_TAG_RE.search(joined)
+        if m_sev:
+            skey = _normalize_severity(m_sev.group(1))
+            by_severity[skey] = by_severity.get(skey, 0) + 1
+        elif heading_is_blocking:
+            by_severity["blocking"] = by_severity.get("blocking", 0) + 1
+
+    return {
+        "findings_count": len(item_blocks),
+        "findings_by_origin": by_origin if by_origin else None,
+        "findings_by_severity": by_severity if by_severity else None,
+    }
+
+
 # =============================================================================
 # Core Pipeline Execution (3 Stages + Human Gate + Ring 5 Retrospective)
 # =============================================================================
@@ -2069,8 +2493,15 @@ def run_stage(
                 },
                 dry_run=dry_run,
             )
-            ok, g_out, g_elapsed, rendered_gate = run_gate(
-                g, slice_obj, stage_name, gate_timeout, dry_run
+            ok, g_out, g_elapsed, rendered_gate, g_summary = run_gate(
+                g,
+                slice_obj,
+                stage_name,
+                gate_timeout,
+                dry_run,
+                profile_name=profile_name,
+                phase="pre_gate_baseline",
+                attempt=0,
             )
             append_audit(
                 {
@@ -2083,6 +2514,7 @@ def run_stage(
                     "gate": rendered_gate,
                     "ok": ok,
                     "elapsed_sec": round(g_elapsed, 2),
+                    **g_summary,
                 },
                 dry_run=dry_run,
             )
@@ -2281,8 +2713,15 @@ def run_stage(
                     },
                     dry_run=dry_run,
                 )
-                ok, g_out, g_elapsed, rendered_gate = run_gate(
-                    g, slice_obj, stage_name, gate_timeout, dry_run
+                ok, g_out, g_elapsed, rendered_gate, g_summary = run_gate(
+                    g,
+                    slice_obj,
+                    stage_name,
+                    gate_timeout,
+                    dry_run,
+                    profile_name=profile_name,
+                    phase="gate",
+                    attempt=attempt,
                 )
                 append_audit(
                     {
@@ -2295,6 +2734,7 @@ def run_stage(
                         "gate": rendered_gate,
                         "ok": ok,
                         "elapsed_sec": round(g_elapsed, 2),
+                        **g_summary,
                     },
                     dry_run=dry_run,
                 )
@@ -2371,6 +2811,7 @@ def run_stage(
             return "awaiting_quota", None, review_out
 
         approved, verdict_label = parse_verdict(review_out) if r_rc == 0 else (False, f"REVIEWER_RC_{r_rc}")
+        findings_info = parse_reviewer_findings(review_out, verdict_label)
         r_audit: dict[str, Any] = {
             "slice_id": slice_obj["id"],
             "profile": profile_name,
@@ -2382,9 +2823,14 @@ def run_stage(
             "conversation_id": r_meta.get("conversation_id"),
             "rc": r_rc,
             "verdict": verdict_label,
+            "findings_count": findings_info["findings_count"],
             "elapsed_sec": round(r_elapsed, 2),
             "snapshot_hashes": snapshot_hashes,
         }
+        if findings_info["findings_by_origin"] is not None:
+            r_audit["findings_by_origin"] = findings_info["findings_by_origin"]
+        if findings_info["findings_by_severity"] is not None:
+            r_audit["findings_by_severity"] = findings_info["findings_by_severity"]
         if r_meta.get("usage"):
             r_audit["usage"] = r_meta["usage"]
             r_audit["usage_is_delta"] = True
