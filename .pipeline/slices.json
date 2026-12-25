@@ -96,7 +96,8 @@
     "worker_sessions": {
       "specify": "8b634460-39ee-4468-9d00-844d5147f9e1"
     },
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "slice_kind": null
   },
   {
     "id": "W2b1-01",
@@ -165,7 +166,8 @@
     "worker_sessions": {
       "harden": "353568a9-6a89-49ab-b6b5-fcc9f4e14074"
     },
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "slice_kind": null
   },
   {
     "id": "W2b1-02",
@@ -248,7 +250,8 @@
       "wave_2b1/lot_time_elapsed.ears",
       "wave_2b1/lot_update_token.ears"
     ],
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "slice_kind": null
   },
   {
     "id": "W2b1-03",
@@ -317,7 +320,8 @@
       "code": 0,
       "harden": 1
     },
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "slice_kind": null
   },
   {
     "id": "W2b2-00",
@@ -327,7 +331,7 @@
       "specify"
     ],
     "title": "Wave 2b2 Stage 1 Spec Lock (monarch-readside Projection, I-1..I-10, 10+1 Read-Only API/SSE & Monitor UI Mode State Machine)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b1-03"
     ],
@@ -363,24 +367,51 @@
       "R-18",
       "R-19"
     ],
-    "ears_files": [],
+    "ears_files": [
+      "wave_2b2/monitor_ui_apply_projection_patch.ears",
+      "wave_2b2/monitor_ui_control_action.ears",
+      "wave_2b2/monitor_ui_mode_switch.ears",
+      "wave_2b2/monitor_ui_split_merge_drawer.ears",
+      "wave_2b2/readside_api_fdc_progress.ears",
+      "wave_2b2/readside_api_lifecycle.ears",
+      "wave_2b2/readside_api_query_endpoint.ears",
+      "wave_2b2/readside_api_sse_stream.ears",
+      "wave_2b2/readside_projection_fold_read_tables.ears",
+      "wave_2b2/readside_projection_ingest_envelope.ears",
+      "wave_2b2/readside_projection_on_recovery_completed.ears",
+      "wave_2b2/readside_projection_rebuild_blue_green.ears",
+      "wave_2b2/readside_projection_validate_invariants.ears"
+    ],
     "target_files": [
       "../knowledge_base/monarch/slice_specs/monarch_types.json",
       "../knowledge_base/monarch/slice_specs/wave_2b2/*.ears",
       "src/test/scala/net/imadz/monarch/persistence/readside/*EarsContractSpec.scala"
     ],
     "ears_focus": "Wave 2b2 Stage 1 EARS (130-180 rules): declare readside/ui aggregates in monarch_types.json with role='readside'|'ui' and events=[] (strictly read-only, zero journal writes); model ReadSideProjection (ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE/SEQUENCE_GAP fail-closed halt, 4 read tables + 2 cross-cutting + split-merge edge fold, I-1..I-10 invariant halt, SQLite WAL SPI blue-green rebuild), ReadSideApi (10+1 read-only endpoints, router zero-write 405, MonitorReadOnly token isolation, SSE lastSeenSeq/SNAPSHOT_REQUIRED/slow-client fallback, timeline mandatory filter), and MonitorUi (LIVE|REPLAY mutual exclusion, ReadOnly|Control authz, 6 mandatory fixes, 15m/60m escalation never auto-release); commit knowledge_base/monarch before emitting locked 4-step Contract TCKs (R-16); populate ears_files in .pipeline/slices.json across W2b2-00/01/02/04 (W2b2-03 slice_kind='e2e' keeps ears_files=[]).",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "0647e8c",
+    "completed_stages": [
+      "specify"
+    ],
+    "approved_gates": [
+      "specify"
+    ],
     "pending_human_gate": null,
     "retro_report": null,
     "round_feedback_count": 0,
-    "last_commit": null,
+    "last_commit": "2b05535",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-25T06:28:34.073184+00:00",
+        "gate": "specify",
+        "note": "Step 1 spec approved: Cartesian coverage matrix 8/8 PASS, Lot waitingJoinZero/activeBranchLe1 shadows locked (assumptions 29->27), 6/6 probes RED-AS-REQUIRED"
+      }
+    ],
     "worker_sessions": {},
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "worker_resume_counts": {
+      "specify": 0
+    }
   },
   {
     "id": "W2b2-01",
@@ -419,7 +450,13 @@
       "R-17",
       "R-18"
     ],
-    "ears_files": [],
+    "ears_files": [
+      "wave_2b2/readside_projection_fold_read_tables.ears",
+      "wave_2b2/readside_projection_ingest_envelope.ears",
+      "wave_2b2/readside_projection_on_recovery_completed.ears",
+      "wave_2b2/readside_projection_rebuild_blue_green.ears",
+      "wave_2b2/readside_projection_validate_invariants.ears"
+    ],
     "target_files": [
       "src/main/scala/net/imadz/monarch/persistence/readside/ProjectionEnvelope.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
@@ -470,7 +507,12 @@
       "R-17",
       "R-19"
     ],
-    "ears_files": [],
+    "ears_files": [
+      "wave_2b2/readside_api_fdc_progress.ears",
+      "wave_2b2/readside_api_lifecycle.ears",
+      "wave_2b2/readside_api_query_endpoint.ears",
+      "wave_2b2/readside_api_sse_stream.ears"
+    ],
     "target_files": [
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideSseHub.scala",
@@ -574,7 +616,12 @@
       "R-10",
       "R-19"
     ],
-    "ears_files": [],
+    "ears_files": [
+      "wave_2b2/monitor_ui_apply_projection_patch.ears",
+      "wave_2b2/monitor_ui_control_action.ears",
+      "wave_2b2/monitor_ui_mode_switch.ears",
+      "wave_2b2/monitor_ui_split_merge_drawer.ears"
+    ],
     "target_files": [
       "monitor-ui/package.json",
       "monitor-ui/src/App.tsx",
@@ -586,7 +633,7 @@
       "monitor-ui/src/components/SplitMergeDrawer.tsx",
       "monitor-ui/src/components/TimelineDrawer.tsx"
     ],
-    "ears_focus": "Vite+TS+React+Tailwind+Vitest+Playwright 4K single-screen 4-module UI (segments A+B), 6 mandatory fixes (live I-1 d, LIVE|REPLAY mutual exclusion, DEV single-source, BATCH QTY > 0, CONWIP with pendingBreakpoint, HistorySummary same-source timestamps), 5 missing items (search/filter/pagination, projection honesty UI, InvariantViolationView, FDC placeholder, ReadOnly<->Control mode switch with separate authz & audit), L0 sparkline + L1 EVENT-ORDER/ITEMS split-merge drawer, zero business words scan = 0.",
+    "ears_focus": "Standalone Monarch Monitor product frontend (completely independent from internal pipeline dashboard tools/dashboard/), built strictly from design mockup knowledge_base/monarch/monarch-monitor-4k-12areas-2026-12-23.html with responsive/adaptive scaling for 4K/1440p/1080p viewports; Vite+TS+React+Tailwind+Vitest+Playwright single-screen 4-module UI (segments A+B), 6 mandatory fixes (live I-1 d, LIVE|REPLAY mutual exclusion, DEV single-source, BATCH QTY > 0, CONWIP with pendingBreakpoint, HistorySummary same-source timestamps), 5 missing items (search/filter/pagination, projection honesty UI, InvariantViolationView, FDC placeholder, ReadOnly<->Control mode switch with separate authz & audit), L0 sparkline + L1 EVENT-ORDER/ITEMS split-merge drawer, zero business words scan = 0.",
     "slice_start_sha": null,
     "completed_stages": [],
     "approved_gates": [],

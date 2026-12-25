@@ -588,6 +588,37 @@ run_mutation_gate() {
   record_step "mutation_gate" "${cmd[@]}"
 }
 
+run_coverage_matrix_probes_if_needed() {
+  local scope="$1" # "diff" for --tier2, "always" for --tier3
+  local probe_script="${REPO_ROOT}/scripts/verify-coverage-matrix-probes.mjs"
+  if [[ ! -f "${probe_script}" ]]; then
+    echo "FAIL [coverage-matrix-probes]: ${probe_script} not found (fail-closed)" >&2
+    exit 1
+  fi
+  if [[ "${scope}" == "diff" ]]; then
+    local trigger=false
+    if git diff --name-only "${CHANGED_SINCE}" 2>/dev/null | grep -qE '^scripts/verify-coverage-matrix-probes\.mjs$'; then
+      trigger=true
+    fi
+    if [[ "${trigger}" == "false" && -d "${REPO_ROOT}/../knowledge_base/monarch/.git" ]]; then
+      if git -C "${REPO_ROOT}/../knowledge_base/monarch" status --porcelain 2>/dev/null | grep -qE '(monarch_types\.json|\.ears)$'; then
+        trigger=true
+      fi
+    fi
+    if [[ "${trigger}" == "false" && -d "${REPO_ROOT}/../metarch-truthsrc/.git" ]]; then
+      if git -C "${REPO_ROOT}/../metarch-truthsrc" status --porcelain 2>/dev/null | grep -qE 'lib/ears/'; then
+        trigger=true
+      fi
+    fi
+    if [[ "${trigger}" == "false" ]]; then
+      echo "SKIP [coverage-matrix-probes]: no EARS / monarch_types / lib/ears / probe changes detected in --tier2 diff"
+      return 0
+    fi
+  fi
+  echo "=== Coverage Matrix 6-Probe Negative Suite (scope=${scope}) ==="
+  record_step "coverage_matrix_probes" node "${probe_script}"
+}
+
 case "${MODE}" in
   --tier0)
     run_tier0
@@ -601,11 +632,13 @@ case "${MODE}" in
       exit 2
     fi
     run_tier0
+    run_coverage_matrix_probes_if_needed "diff"
     run_coverage_crap_clean_test_and_mima "v4-fast"
     run_mutation_gate --changed-since "${CHANGED_SINCE}"
     ;;
   --tier3)
     run_tier0
+    run_coverage_matrix_probes_if_needed "always"
     run_coverage_crap_clean_test_and_mima "full"
     run_mutation_gate --full-cross-package
     ;;

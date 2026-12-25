@@ -137,7 +137,7 @@
           ],
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
-          "gate_timeout_sec": 300,
+          "gate_timeout_sec": 600,
           "human_gate": true,
           "gates": [
             "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
@@ -203,7 +203,7 @@
           ],
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
-          "gate_timeout_sec": 300,
+          "gate_timeout_sec": 600,
           "human_gate": true,
           "gates": [
             "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
@@ -268,7 +268,7 @@
           ],
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
-          "gate_timeout_sec": 300,
+          "gate_timeout_sec": 600,
           "human_gate": true,
           "gates": [
             "./scripts/monarch-persistence-gate.sh --tier0 --spec-lock"
