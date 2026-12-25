@@ -220,6 +220,10 @@ final case class LotState(
 
   def hasUncertainItems: Boolean = uncertainItems > 0L
 
+  def waitingJoinZero: Boolean = waitingJoinCount == 0L
+
+  def activeBranchLe1: Boolean = activeBranchCount <= 1L
+
   def allItemsSettled: Boolean =
     lotPhase != LotPhase.Uninitialized &&
       inFlightItems == 0L &&

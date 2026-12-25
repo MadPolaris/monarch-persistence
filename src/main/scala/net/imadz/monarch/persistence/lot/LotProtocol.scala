@@ -213,7 +213,10 @@ final case class LotView(
     activeBranchCount: Long,
     waitingJoinCount: Long,
     updatedAtMillis: Long
-)
+) {
+  def waitingJoinZero: Boolean = waitingJoinCount == 0L
+  def activeBranchLe1: Boolean = activeBranchCount <= 1L
+}
 
 /** Reply returned by `LotEntity` mutation commands. */
 final case class LotMutationReply(

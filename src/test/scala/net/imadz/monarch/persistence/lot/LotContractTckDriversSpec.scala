@@ -461,7 +461,7 @@ final class LotInitializeLotContractDriverSpec extends LotInitializeLotEarsContr
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -474,7 +474,7 @@ final class LotInitializeLotContractDriverSpec extends LotInitializeLotEarsContr
     stepToNextOutcomeArmed = v.stepToNextOutcomeArmed, tokenFresh = v.tokenFresh,
     tokenGen = v.tokenGen, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveInitializeLot(w: Witness): ExecutionResult = {
@@ -531,7 +531,7 @@ final class LotDispatchProcessBatchContractDriverSpec extends LotDispatchProcess
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -543,7 +543,7 @@ final class LotDispatchProcessBatchContractDriverSpec extends LotDispatchProcess
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveDispatchProcessBatch(w: Witness): ExecutionResult = {
@@ -587,7 +587,7 @@ final class LotApplyHoldContractDriverSpec extends LotApplyHoldEarsContractSpec 
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -599,7 +599,7 @@ final class LotApplyHoldContractDriverSpec extends LotApplyHoldEarsContractSpec 
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveApplyHold(w: Witness): ExecutionResult = {
@@ -653,7 +653,7 @@ final class LotReleaseHoldContractDriverSpec extends LotReleaseHoldEarsContractS
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -665,7 +665,7 @@ final class LotReleaseHoldContractDriverSpec extends LotReleaseHoldEarsContractS
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveReleaseHold(w: Witness): ExecutionResult = {
@@ -712,7 +712,7 @@ final class LotMarkAwaitingTokenContractDriverSpec extends LotMarkAwaitingTokenE
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -724,7 +724,7 @@ final class LotMarkAwaitingTokenContractDriverSpec extends LotMarkAwaitingTokenE
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveMarkAwaitingToken(w: Witness): ExecutionResult = {
@@ -763,7 +763,7 @@ final class LotUpdateTokenContractDriverSpec extends LotUpdateTokenEarsContractS
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -776,7 +776,7 @@ final class LotUpdateTokenContractDriverSpec extends LotUpdateTokenEarsContractS
     tokenFresh = v.tokenFresh, tokenGen = v.tokenGen,
     totalAmountMinor = v.totalAmountMinor, totalItems = v.totalItems,
     uncertainAmountMinor = v.uncertainAmountMinor, uncertainItems = v.uncertainItems,
-    waitingJoinCount = v.waitingJoinCount
+    waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveUpdateToken(w: Witness): ExecutionResult = {
@@ -821,7 +821,7 @@ final class LotAwaitDecisionPointContractDriverSpec extends LotAwaitDecisionPoin
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -833,7 +833,7 @@ final class LotAwaitDecisionPointContractDriverSpec extends LotAwaitDecisionPoin
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveAwaitDecisionPoint(w: Witness): ExecutionResult = {
@@ -882,7 +882,7 @@ final class LotDecisionTimeoutTickContractDriverSpec extends LotDecisionTimeoutT
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -894,7 +894,7 @@ final class LotDecisionTimeoutTickContractDriverSpec extends LotDecisionTimeoutT
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveDecisionTimeoutTick(w: Witness): ExecutionResult = {
@@ -939,7 +939,7 @@ final class LotTimeElapsedContractDriverSpec extends LotTimeElapsedEarsContractS
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -951,7 +951,7 @@ final class LotTimeElapsedContractDriverSpec extends LotTimeElapsedEarsContractS
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveTimeElapsed(w: Witness): ExecutionResult = {
@@ -997,7 +997,7 @@ final class LotOnRecoveryCompletedContractDriverSpec extends LotOnRecoveryComple
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1009,7 +1009,7 @@ final class LotOnRecoveryCompletedContractDriverSpec extends LotOnRecoveryComple
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveOnRecoveryCompleted(w: Witness): ExecutionResult = {
@@ -1057,7 +1057,7 @@ final class LotReleaseBreakpointHoldContractDriverSpec extends LotReleaseBreakpo
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1069,7 +1069,7 @@ final class LotReleaseBreakpointHoldContractDriverSpec extends LotReleaseBreakpo
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveReleaseBreakpointHold(w: Witness): ExecutionResult = {
@@ -1123,7 +1123,7 @@ final class LotRecordTopologyEdgeContractDriverSpec extends LotRecordTopologyEdg
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1135,7 +1135,7 @@ final class LotRecordTopologyEdgeContractDriverSpec extends LotRecordTopologyEdg
     pendingBreakpointItems = v.pendingBreakpointItems, stepToNextOutcomeArmed = v.stepToNextOutcomeArmed,
     tokenFresh = v.tokenFresh, totalAmountMinor = v.totalAmountMinor,
     totalItems = v.totalItems, uncertainAmountMinor = v.uncertainAmountMinor,
-    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount
+    uncertainItems = v.uncertainItems, waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveRecordTopologyEdge(w: Witness): ExecutionResult = {
@@ -1189,7 +1189,7 @@ final class LotSettleFeedbackContractDriverSpec extends LotSettleFeedbackEarsCon
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1202,7 +1202,7 @@ final class LotSettleFeedbackContractDriverSpec extends LotSettleFeedbackEarsCon
     stepToNextOutcomeArmed = v.stepToNextOutcomeArmed, tokenFresh = v.tokenFresh,
     totalAmountMinor = v.totalAmountMinor, totalItems = v.totalItems,
     uncertainAmountMinor = v.uncertainAmountMinor, uncertainItems = v.uncertainItems,
-    waitingJoinCount = v.waitingJoinCount
+    waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveSettleFeedback(w: Witness): ExecutionResult = {
@@ -1278,7 +1278,7 @@ final class LotApplyBreakpointDispositionContractDriverSpec extends LotApplyBrea
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1291,7 +1291,7 @@ final class LotApplyBreakpointDispositionContractDriverSpec extends LotApplyBrea
     stepToNextOutcomeArmed = v.stepToNextOutcomeArmed, tokenFresh = v.tokenFresh,
     totalAmountMinor = v.totalAmountMinor, totalItems = v.totalItems,
     uncertainAmountMinor = v.uncertainAmountMinor, uncertainItems = v.uncertainItems,
-    waitingJoinCount = v.waitingJoinCount
+    waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveApplyBreakpointDisposition(w: Witness): ExecutionResult = {
@@ -1356,7 +1356,7 @@ final class LotApplyDispositionContractDriverSpec extends LotApplyDispositionEar
   override protected def afterAll(): Unit = testKit.shutdownTestKit()
 
   private def toSnap(v: LotView): StateSnapshot = StateSnapshot(
-    activeBranchCount = v.activeBranchCount, activeHoldsCount = v.activeHoldsCount,
+    activeBranchCount = v.activeBranchCount, activeBranchLe1 = v.activeBranchLe1, activeHoldsCount = v.activeHoldsCount,
     allItemsSettled = v.allItemsSettled, awaitingToken = v.awaitingToken,
     breakpointHoldsCount = v.breakpointHoldsCount, completedAmountMinor = v.completedAmountMinor,
     completedItems = v.completedItems, decisionPending = v.decisionPending,
@@ -1369,7 +1369,7 @@ final class LotApplyDispositionContractDriverSpec extends LotApplyDispositionEar
     stepToNextOutcomeArmed = v.stepToNextOutcomeArmed, tokenFresh = v.tokenFresh,
     totalAmountMinor = v.totalAmountMinor, totalItems = v.totalItems,
     uncertainAmountMinor = v.uncertainAmountMinor, uncertainItems = v.uncertainItems,
-    waitingJoinCount = v.waitingJoinCount
+    waitingJoinCount = v.waitingJoinCount, waitingJoinZero = v.waitingJoinZero
   )
 
   override protected def driveApplyDisposition(w: Witness): ExecutionResult = {

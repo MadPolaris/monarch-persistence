@@ -15,6 +15,8 @@
  *      -> MUST FAIL with CRASH_BYPASS_VIOLATION / BLACK_HOLE_SINK.
  *   4. Wave 2b2 Mid-Rebuild Crash Bypass: revert [PROJ_REC_DISCARD_SHADOW_HALTED] to transition to Running
  *      -> MUST FAIL with CRASH_BYPASS_VIOLATION (halted-survives-mid-rebuild-crash).
+ *   5. Blocker-3 Twin (Lot Join Barrier Not Converged): break join convergence/closure in wave_2b1/lot_record_topology_edge.ears
+ *      -> MUST FAIL with BLACK_HOLE_SINK on (allItemsSettled=true, holdKind=None, waitingJoinZero=false, activeBranchLe1=false).
  */
 
 import fs from "node:fs";
@@ -206,7 +208,35 @@ function main() {
     [/CRASH_BYPASS_VIOLATION\(halted-survives-mid-rebuild-crash/]
   );
 
-  console.log("PASS [coverage-matrix-probes]: ALL 5 NEGATIVE PROBES RED AS REQUIRED!");
+  // Probe 5 (6th probe): Blocker-3 Twin — break join convergence/closure in Lot.RecordTopologyEdge
+  // Zero single-slice gap, but (allItemsSettled=true, holdKind=None, waitingJoinZero=false, activeBranchLe1=false)
+  // is trapped in Active because ReleaseHold/UpdateToken require waitingJoinCount==0 -> MUST fail with BLACK_HOLE_SINK.
+  runScopedProbe(
+    "blocker3_twin_lot_join_not_converged_sink",
+    lotFiles,
+    (dir) => {
+      const f = path.join(dir, "lot_record_topology_edge.ears");
+      let txt = fs.readFileSync(f, "utf8");
+      const removed = txt.replace(
+        /\n\s*\[LOT_TOPO_JOIN_TERM_CLOSE\][\s\S]*?(?=\n\s*\[LOT_TOPO_JOIN\])/,
+        "\n"
+      );
+      if (removed === txt) throw new Error("Failed to remove [LOT_TOPO_JOIN_TERM_CLOSE]");
+      txt = removed
+        .replace(" and not joinClosesToTerminal", "")
+        .replace(
+          "lot.activeBranchCount' = 1\n                                 lot.waitingJoinCount' = 0\n                                 lot.activeBranchLe1' = true\n                                 lot.waitingJoinZero' = true",
+          "lot.activeBranchCount' = lot.activeBranchCount\n                                 lot.waitingJoinCount' = lot.waitingJoinCount\n                                 lot.activeBranchLe1' = false\n                                 lot.waitingJoinZero' = false"
+        );
+      if (!txt.includes("lot.waitingJoinZero' = false\n")) {
+        throw new Error("Failed to mutate [LOT_TOPO_JOIN] postconditions");
+      }
+      fs.writeFileSync(f, txt, "utf8");
+    },
+    [/BLACK_HOLE_SINK.*"allItemsSettled":true.*"waitingJoinZero":false.*"activeBranchLe1":false/]
+  );
+
+  console.log("PASS [coverage-matrix-probes]: ALL 6 NEGATIVE PROBES RED AS REQUIRED!");
 }
 
 main();
