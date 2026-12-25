@@ -207,36 +207,73 @@ function checkBindingToEarsPaginationParity(binding) {
   }
   const earsText = fs.readFileSync(READSIDE_QUERY_EARS_PATH, "utf8");
   const endpointToRouteKind = {
+    health: "Health",
+    snapshot: "Snapshot",
     workOrderById: "WorkOrderById",
+    lotById: "LotById",
     lotBranches: "LotBranches",
     areaById: "AreaById",
+    controlPlane: "ControlPlane",
     timeline: "Timeline",
     violations: "Violations",
   };
   const paginatedRoutes = [];
+  const unpaginatedGlobalRoutes = [];
   for (const ep of binding.api?.endpoints ?? []) {
     const params = Array.isArray(ep.queryParams) ? ep.queryParams : [];
     const routeKind = endpointToRouteKind[ep.id];
-    if (params.includes("limit") && routeKind) {
+    if (!routeKind) continue;
+    if (params.includes("limit")) {
       paginatedRoutes.push(routeKind);
+    } else if (["Health", "ControlPlane"].includes(routeKind)) {
+      unpaginatedGlobalRoutes.push(routeKind);
     }
   }
-  // Verify every paginated entity route (WorkOrderById/AreaById/LotBranches) is in isPaginatedEntity (guarded by pageValid)
-  const pagedPredMatch = earsText.match(/^\s*isPaginatedEntity\s*=\s*(.+?)\s+as\s+"/m);
-  const pagedExpr = pagedPredMatch ? pagedPredMatch[1] : "";
+  const pagedEntityMatch = earsText.match(/^\s*isPaginatedEntity\s*=\s*(.+?)\s+as\s+"/m);
+  const pagedEntityExpr = pagedEntityMatch ? pagedEntityMatch[1] : "";
   const entityPaginated = paginatedRoutes.filter((r) => ["WorkOrderById", "AreaById", "LotBranches"].includes(r));
   for (const rk of entityPaginated) {
-    if (!pagedExpr.includes(`"${rk}"`)) {
+    if (!pagedEntityExpr.includes(`"${rk}"`)) {
       fail(
         "BINDING_EARS_PAGINATION_DRIFT",
-        `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedEntity omits "${rk}" (missing pageLimit > 0 guard)`
+        `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedEntity omits "${rk}"`
       );
     }
   }
-  if (!/not\s+pageValid/.test(earsText)) {
-    fail("BINDING_EARS_PAGE_GUARD_MISSING", "readside_api_query_endpoint.ears missing 'not pageValid' reject rule");
+  const pagedGlobalMatch = earsText.match(/^\s*isPaginatedGlobal\s*=\s*(.+?)\s+as\s+"/m);
+  const pagedGlobalExpr = pagedGlobalMatch ? pagedGlobalMatch[1] : "";
+  const globalPaginated = paginatedRoutes.filter((r) => ["Snapshot", "Violations"].includes(r));
+  for (const rk of globalPaginated) {
+    if (!pagedGlobalExpr.includes(`"${rk}"`)) {
+      fail(
+        "BINDING_EARS_PAGINATION_DRIFT",
+        `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedGlobal omits "${rk}"`
+      );
+    }
   }
-  ok(`earsPaginationParity(${entityPaginated.join("/")})`);
+  const unpagedGlobalMatch = earsText.match(/^\s*isUnpaginatedGlobal\s*=\s*(.+?)\s+as\s+"/m);
+  const unpagedGlobalExpr = unpagedGlobalMatch ? unpagedGlobalMatch[1] : "";
+  for (const rk of unpaginatedGlobalRoutes) {
+    if (!unpagedGlobalExpr.includes(`"${rk}"`)) {
+      fail(
+        "BINDING_EARS_UNPAGINATED_DRIFT",
+        `Binding endpoint routeKind '${rk}' has no 'limit' queryParam, but readside_api_query_endpoint.ears isUnpaginatedGlobal omits "${rk}"`
+      );
+    }
+    if (pagedGlobalExpr.includes(`"${rk}"`)) {
+      fail(
+        "BINDING_EARS_UNPAGINATED_MISCLASSIFIED",
+        `Unpaginated binding routeKind '${rk}' must NOT appear in isPaginatedGlobal`
+      );
+    }
+  }
+  if (!/pageLimit\s*<=\s*0/.test(earsText)) {
+    fail("BINDING_EARS_PAGE_LOWER_GUARD_MISSING", "readside_api_query_endpoint.ears missing lower-bound pagination guard (pageLimit <= 0)");
+  }
+  if (typeof binding.api?.limits?.maxPageLimit === "number" && !/pageLimit\s*>\s*api\.maxPageLimit/.test(earsText)) {
+    fail("BINDING_EARS_PAGE_UPPER_GUARD_MISSING", "binding declares api.limits.maxPageLimit, but readside_api_query_endpoint.ears missing upper-bound guard (pageLimit > api.maxPageLimit)");
+  }
+  ok(`earsPaginationParity(entity=${entityPaginated.join("/")}, global=${globalPaginated.join("/")}, unpaged=${unpaginatedGlobalRoutes.join("/")}, maxPageLimit)`);
 }
 
 function checkBuildSbtAlignment(binding) {
