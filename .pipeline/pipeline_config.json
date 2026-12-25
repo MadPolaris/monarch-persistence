@@ -46,6 +46,7 @@
       "$comment": "Zero-restart, zero-exposure Personal-first -> Tenant 5-Key automatic quota failover. Secrets are NEVER stored here or in logs/state; keys are loaded in-memory from keys_file / zshrc_fallback and injected only into child subprocess env.",
       "enabled": true,
       "primary_mode": "personal",
+      "tenant_fallback_enabled": false,
       "use_no_server": true,
       "personal_settings": {
         "modelProvider": ""

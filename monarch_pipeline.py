@@ -1854,26 +1854,27 @@ def load_auth_pool(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
             }
         )
 
-    tenant_settings = af_cfg.get("tenant_settings", {"modelProvider": "gemini"})
-    for idx, key_val in enumerate(active_first, 1):
-        is_active, src = dedup[key_val]
-        slot_env = dict(extra_env)
-        slot_env[target_var] = key_val
-        slots.append(
-            {
-                "slot_id": f"tenant#{idx}",
-                "kind": "tenant",
-                "fingerprint": secret_fingerprint(key_val),
-                "active_in_source": is_active,
-                "eligible": True,
-                "ineligible_reason": None,
-                "secret": key_val,
-                "source": src,
-                "settings": tenant_settings,
-                "unset_env": [],
-                "extra_env": slot_env,
-            }
-        )
+    if af_cfg.get("tenant_fallback_enabled", True):
+        tenant_settings = af_cfg.get("tenant_settings", {"modelProvider": "gemini"})
+        for idx, key_val in enumerate(active_first, 1):
+            is_active, src = dedup[key_val]
+            slot_env = dict(extra_env)
+            slot_env[target_var] = key_val
+            slots.append(
+                {
+                    "slot_id": f"tenant#{idx}",
+                    "kind": "tenant",
+                    "fingerprint": secret_fingerprint(key_val),
+                    "active_in_source": is_active,
+                    "eligible": True,
+                    "ineligible_reason": None,
+                    "secret": key_val,
+                    "source": src,
+                    "settings": tenant_settings,
+                    "unset_env": [],
+                    "extra_env": slot_env,
+                }
+            )
 
     return slots, extra_env, disk_mode
 
