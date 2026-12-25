@@ -229,8 +229,16 @@ run_ears_check_spec_all() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
   local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
-  echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --types monarch_types.json --solver z3) ==="
-  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
+  echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --no-liveness --types monarch_types.json --solver z3) ==="
+  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --no-liveness --solver z3 --format human
+}
+
+run_ears_coverage_matrix() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  local types_file="${slice_dir}/monarch_types.json"
+  local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  echo "=== Tier 0: Machine-Generated Cartesian Coverage Matrix, Liveness & Crash-No-Bypass Gate ==="
+  node "${truthsrc_bin}" coverage-matrix --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
 }
 
 run_ears_strict_reject_waves() {
@@ -293,6 +301,7 @@ run_ears_slice_gate() {
     exit 1
   fi
   record_step "ears_check_spec" run_ears_check_spec_all
+  record_step "ears_coverage_matrix" run_ears_coverage_matrix
   record_step "ears_strict_reject" run_ears_strict_reject_waves
   record_step "ears_traceability" run_ears_traceability_check
 }

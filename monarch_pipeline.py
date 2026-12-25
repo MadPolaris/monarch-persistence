@@ -102,6 +102,8 @@ PROTECTED_HARNESS_PATHS = (
     ".pipeline/pipeline_config.json",
     "scripts/monarch-persistence-gate.sh",
     "scripts/gate-step-recorder.mjs",
+    "scripts/verify-wave2b2-binding.mjs",
+    "scripts/verify-coverage-matrix-probes.mjs",
     "scripts/scala-mutation-gate.mjs",
     "scripts/scala-crap-gate.mjs",
     "scripts/verify-p0-contract.mjs",
@@ -1689,6 +1691,10 @@ QUOTA_ERROR_PATTERNS = (
     re.compile(r"\b(?:HTTP|Error|Status|code)\s*[:=]?\s*429\b", re.IGNORECASE),
     re.compile(r"Too Many Requests", re.IGNORECASE),
 )
+SLOT_MODEL_UNAVAILABLE_PATTERNS = (
+    re.compile(r"invalid model selection.*is not recognized as a known model", re.IGNORECASE),
+    re.compile(r"NOT_FOUND\s*\(code\s*404\)", re.IGNORECASE),
+)
 RESET_DURATION_RE = re.compile(
     r"Resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
     re.IGNORECASE,
@@ -1912,6 +1918,20 @@ def is_quota_error(rc: int, text: str, stderr: str, meta: dict[str, Any]) -> boo
     if "print_timeout" in combined or "DEADLINE_EXCEEDED" in combined:
         return False
     return any(pat.search(combined) for pat in QUOTA_ERROR_PATTERNS)
+
+
+def is_slot_model_unavailable_error(rc: int, text: str, stderr: str, meta: dict[str, Any]) -> bool:
+    if rc == 0:
+        return False
+    combined = "\n".join(
+        [
+            text or "",
+            stderr or "",
+            str(meta.get("error") or ""),
+            str(meta.get("finished_reason") or ""),
+        ]
+    )
+    return any(pat.search(combined) for pat in SLOT_MODEL_UNAVAILABLE_PATTERNS)
 
 
 def parse_cooldown_seconds(text: str, af_cfg: dict[str, Any]) -> int:
@@ -2203,8 +2223,19 @@ def run_agent(
         )
         last_result = (rc, final_text, total_elapsed, meta)
 
-        if slot is not None and is_quota_error(rc, final_text, stderr_safe, meta):
-            cooldown_sec = parse_cooldown_seconds(final_text + "\n" + stderr_safe, af_cfg)
+        is_quota = slot is not None and is_quota_error(rc, final_text, stderr_safe, meta)
+        is_model_unavail = (
+            slot is not None
+            and not is_quota
+            and is_slot_model_unavailable_error(rc, final_text, stderr_safe, meta)
+        )
+        if is_quota or is_model_unavail:
+            cooldown_sec = (
+                parse_cooldown_seconds(final_text + "\n" + stderr_safe, af_cfg)
+                if is_quota
+                else int(af_cfg.get("model_unavailable_cooldown_sec", 1800))
+            )
+            reason_label = "quota exhaustion" if is_quota else "model unavailable / 404"
             state_key = slot["fingerprint"] if slot["kind"] == "tenant" else "personal"
             pool_state[state_key] = {
                 "slot_id": slot["slot_id"],
@@ -2218,7 +2249,7 @@ def run_agent(
             has_next = slot_idx + 1 < len(eligible_slots)
             next_label = eligible_slots[slot_idx + 1]["slot_id"] if has_next else "NONE"
             log(
-                f"[AUTH-FAILOVER] Slot {slot['slot_id']} (fp={slot['fingerprint']}) hit quota exhaustion (rc={rc}); "
+                f"[AUTH-FAILOVER] Slot {slot['slot_id']} (fp={slot['fingerprint']}) hit {reason_label} (rc={rc}); "
                 f"cooling {cooldown_sec}s -> rotating to {next_label} without consuming stage retries.",
                 "WARN",
             )
