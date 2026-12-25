@@ -233,6 +233,19 @@ run_ears_check_spec_all() {
   node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --no-liveness --solver z3 --format human
 }
 
+run_ears_statechart_verify() {
+  local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
+  local types_file="${slice_dir}/monarch_types.json"
+  local statecharts_file="${slice_dir}/monarch_statecharts.json"
+  local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  if [[ ! -f "${statecharts_file}" ]]; then
+    echo "SKIP [ears-statechart]: ${statecharts_file} not present"
+    return 0
+  fi
+  echo "=== Tier 0: Formal Z3 P0-P5 Statechart Proof Gate (verify-statechart --solver z3) ==="
+  node "${truthsrc_bin}" verify-statechart --in "${slice_dir}" --types "${types_file}" --statecharts "${statecharts_file}" --solver z3 --format human
+}
+
 run_ears_coverage_matrix() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
@@ -301,6 +314,7 @@ run_ears_slice_gate() {
     exit 1
   fi
   record_step "ears_check_spec" run_ears_check_spec_all
+  record_step "ears_statechart_verify" run_ears_statechart_verify
   record_step "ears_coverage_matrix" run_ears_coverage_matrix
   record_step "ears_strict_reject" run_ears_strict_reject_waves
   record_step "ears_traceability" run_ears_traceability_check
