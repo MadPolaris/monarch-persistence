@@ -317,7 +317,11 @@ function checkCodeAssemblyParity(binding) {
     for (const seam of binding.spiSeamBindings ?? []) {
       const abs = path.resolve(PERSISTENCE_ROOT, seam.sourceFile);
       if (!fs.existsSync(abs)) {
-        fail("BINDING_SPI_SOURCE_MISSING", `SPI seam '${seam.id}' declares sourceFile '${seam.sourceFile}' which does not exist`);
+        if (ALLOW_GAPS && seam.sourceFile.endsWith("ReadSideHttpRoutes.scala")) {
+          recordGap("SPI_SOURCE_UNIMPLEMENTED", `SPI seam '${seam.id}' target '${seam.sourceFile}' not yet implemented (scheduled for W2b2-02)`);
+        } else {
+          fail("BINDING_SPI_SOURCE_MISSING", `SPI seam '${seam.id}' declares sourceFile '${seam.sourceFile}' which does not exist`);
+        }
       }
     }
     // 3. Static route paths present in readside code when HTTP routes exist
