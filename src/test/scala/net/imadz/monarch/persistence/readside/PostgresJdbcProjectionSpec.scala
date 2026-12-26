@@ -22,8 +22,9 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.sql.DriverManager
 import java.time.Instant
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.Using
 
@@ -558,7 +559,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         ControlActorContext("op-pg-tok-2", ControlPlaneRole.ControlOperator, "pg-event-16-while-halted"),
         tokProbe2.ref
       )
-      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issuedPg16 = tokProbe2.receiveMessage(10.seconds).fold(e => fail(s"PG IssueToken #16 failed: $e"), identity)
+      assert(issuedPg16.token.scope == LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)))
+      assert(issuedPg16.token.generations.system == 2L)
       assert(queryPgTaggedCount(jdbcUrl) == 16)
 
       val haltedActor = testKit.spawn(ProjectionBehavior(cleanProjection), "pg-proj-halted-check")
@@ -686,7 +689,20 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         )
         assert(projStore.verifyShadowSlot() == Right(true))
 
-        // 5. 1-row atomic CAS Blue -> Green cutover; second stale CAS from Blue MUST fail closed!
+        // 5. Swap before markShadowReady MUST fail closed; then markShadowReady + 1-row atomic CAS Blue -> Green cutover; second stale CAS from Blue MUST fail closed!
+        assert(
+          projStore.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+        )
+        val readyPgC1 = projStore.markShadowReady(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+        assert(
+          readyPgC1.lifecycle == ProjectionLifecycle.Rebuilding(
+            None,
+            ShadowBuildStatus.Ready,
+            "op-pg-sre",
+            "pg-native-akka-bg-probe"
+          )
+        )
         assert(projStore.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
         assert(
           projStore.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
@@ -738,7 +754,10 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         ControlActorContext("op-pg-c2", ControlPlaneRole.ControlOperator, "pg-event-16-on-green"),
         tokProbe2.ref
       )
-      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issuedPgC2 =
+        tokProbe2.receiveMessage(10.seconds).fold(e => fail(s"PG Cycle 2 IssueToken #16 failed: $e"), identity)
+      assert(issuedPgC2.token.scope == LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)))
+      assert(issuedPgC2.token.generations.system == 2L)
       assert(
         pollUntil(System.nanoTime() + 15.seconds.toNanos) {
           queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 16L)
@@ -764,6 +783,15 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         s"PG Cycle 2 Blue rebuild did not reach 16, state=${projStore.loadStateForSlot(BlueGreenSlot.Blue)}"
       )
       assert(projStore.verifyShadowSlot() == Right(true))
+      val readyPgC2 = projStore.markShadowReady(BlueGreenSlot.Green).fold(e => fail(s"$e"), identity)
+      assert(
+        readyPgC2.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Ready,
+          "op-pg-sre",
+          "pg-cycle2-green-to-blue"
+        )
+      )
       assert(projStore.commitBlueGreenSwap(BlueGreenSlot.Green) == Right(BlueGreenSlot.Blue))
       assert(queryStore.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(queryStore.loadState().map(_.lastGlobalSeq) == Right(16L))
@@ -831,7 +859,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         ControlActorContext("op-pg-p1", ControlPlaneRole.ControlOperator, "pg-p1-ok"),
         tokProbe.ref
       )
-      assert(tokProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issuedPgP1 = tokProbe.receiveMessage(10.seconds).fold(e => fail(s"PG pool1 IssueToken failed: $e"), identity)
+      assert(issuedPgP1.token.scope == LotTokenScope(woId, lotId, Some(areaId)))
+      assert(issuedPgP1.token.generations == TokenGenerations(1L, 1L, 1L, 1L))
 
       val areaCap = Capacity.create(100L, 16384L, 50L, 4).fold(e => fail(s"$e"), identity)
       val mgrSettings = EquipmentManagerSettings
@@ -852,7 +882,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         WholeBatchInput("pg-p1", manifest)
       )
       mgrRef ! RegisterBatchCommand(AreaBatchRegistration(batch, 256L, GroupKey("g1")), eqId, regProbe.ref)
-      assert(regProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val regViewPg =
+        regProbe.receiveMessage(10.seconds).fold(e => fail(s"PG pool1 RegisterBatch failed: $e"), identity)
+      assert(regViewPg.queuedCount == 1 && regViewPg.usedItems == 10L)
 
       val proj1 = MonarchJdbcProjection.exactlyOnce(
         system = testKit.system,
@@ -878,6 +910,29 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       assert(halted.violations.head.globalSeq == 2L)
       assert(halted.timeline.size == 1)
       testKit.stop(actor1)
+
+      // Defect 2 on PG 16 (R-20 sticky Halted): shadow stopping at seq=1 (< offending violation seq=2) MUST NOT swap!
+      val (pgHCur, pgHShadow, _) =
+        projStore1.startShadowRebuild("op-pg-halt", "verify-offending-2").fold(e => fail(s"$e"), identity)
+      assert(pgHCur == BlueGreenSlot.Blue && pgHShadow == BlueGreenSlot.Green)
+      val pgShadowAt1 = halted.copy(
+        activeSlot = BlueGreenSlot.Green,
+        lifecycle = ProjectionLifecycle.Running,
+        lastGlobalSeq = 1L,
+        violations = Vector.empty
+      )
+      assert(projStore1.writeShadowState(pgShadowAt1) == Right(()))
+      assert(projStore1.verifyShadowSlot() == Right(false))
+      assert(
+        projStore1.markShadowReady(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+      )
+      assert(
+        projStore1.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      val abortedPgHalt = projStore1.abortShadowRebuild(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(abortedPgHalt.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
 
       // Concurrent pruneTimelineOlderThan race on PostgreSQL 16 (Defect 6)
       val oldTs = BaseTs - (40L * ReadSideConstants.MillisPerDay)
@@ -930,6 +985,123 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       projStore1.close()
       queryDs.close()
       projectionDs1.close()
+    }
+  }
+
+  test(
+    "Negative Probe (Defect 1 on PG 16 READ COMMITTED): loadFoldStateForSlotInConnection serializes against startShadowRebuild without clobbering Rebuilding"
+  ) {
+    val jdbcUrl = createIsolatedDatabase("monarch_pg_rc_race_5")
+    runPreProvisionMigrations(jdbcUrl)
+
+    val pgSettings = ReadSideProjectionSettings
+      .create(30, 50, 5000, 50, jdbcPoolMaxSize = 4, jdbcDialect = JdbcSqlDialect.Postgres)
+      .fold(e => fail(s"$e"), identity)
+    val projectionDs = openPgPool(jdbcUrl, 4, "pg-proj-pool-5")
+    val opsDs = openPgPool(jdbcUrl, 4, "pg-ops-pool-5")
+    val projStore =
+      JdbcReadSideStore.open(projectionDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), identity)
+    val opsStore =
+      JdbcReadSideStore.open(opsDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), identity)
+    val testKit = ActorTestKit("monarch-pg-rc-race-5", buildPgAkkaConfig(jdbcUrl))
+    try {
+      val fx = emitCanonical15Events(testKit, "e5")
+      val blueProjection = MonarchJdbcProjection.exactlyOnce(
+        system = testKit.system,
+        dataSource = projectionDs,
+        store = projStore,
+        targetSlot = BlueGreenSlot.Blue,
+        configuredAreaCapacities = Map(fx.areaId -> fx.areaCap)
+      )
+      val blueActor = testKit.spawn(ProjectionBehavior(blueProjection), "pg-proj-5-blue-live")
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          opsStore.loadState().fold(_ => false, _.lastGlobalSeq == 15L)
+        }
+      )
+
+      // 1. Direct PostgreSQL READ COMMITTED serialization check:
+      // TX1 holds loadFoldStateForSlotInConnection (FOR UPDATE on monarch_rs_active_slot), TX2 calls startShadowRebuild concurrently.
+      // TX2 MUST block until TX1 commits seq=16, then observe seq=16 and persist Rebuilding (zero lost update!).
+      val tx2Started = new CountDownLatch(1)
+      val tx2Finished = new CountDownLatch(1)
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val rebuildFuture = Using.resource(projectionDs.getConnection()) { tx1Conn =>
+        tx1Conn.setAutoCommit(false)
+        val loaded = projStore
+          .loadFoldStateForSlotInConnection(tx1Conn, BlueGreenSlot.Blue)
+          .fold(e => fail(s"TX1 load failed: $e"), identity)
+        assert(loaded.lifecycle == ProjectionLifecycle.Running && loaded.lastGlobalSeq == 15L)
+
+        val fut = Future {
+          tx2Started.countDown()
+          val res = opsStore.startShadowRebuild("op-rc-race", "pg-rc-serialization")
+          tx2Finished.countDown()
+          res
+        }
+        assert(tx2Started.await(5L, TimeUnit.SECONDS))
+        // TX2 MUST stay blocked waiting on TX1's row lock (cannot commit while TX1 holds lock!)
+        assert(!tx2Finished.await(250L, TimeUnit.MILLISECONDS))
+
+        assert(
+          projStore.saveFoldedEventForSlotInConnection(
+            tx1Conn,
+            BlueGreenSlot.Blue,
+            loaded.copy(lastGlobalSeq = 16L),
+            Vector.empty
+          ) == Right(())
+        )
+        tx1Conn.commit()
+        fut
+      }
+
+      val (curSlot, shadowSlot, statusAfterRace) =
+        Await.result(rebuildFuture, 10.seconds).fold(e => fail(s"TX2 startShadowRebuild failed: $e"), identity)
+      assert(curSlot == BlueGreenSlot.Blue && shadowSlot == BlueGreenSlot.Green)
+      assert(statusAfterRace.lastGlobalSeq == 16L)
+      assert(statusAfterRace.rebuildTargetSlot == Some(BlueGreenSlot.Green))
+      assert(
+        statusAfterRace.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Building,
+          "op-rc-race",
+          "pg-rc-serialization"
+        )
+      )
+
+      // 2. While blueActor is STILL LIVE and Blue is Rebuilding, emit real event #16 into PG journal:
+      // blueActor MUST observe Rebuilding fail-closed, NEVER overwrite Rebuilding -> Running, and NEVER advance Blue's offset past 15!
+      val tokProbe = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      fx.cpRef ! IssueTokenCommand(
+        LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)),
+        Instant.ofEpochMilli(BaseTs).plusSeconds(600),
+        ControlActorContext("op-rc-tok", ControlPlaneRole.ControlOperator, "event-while-blue-rebuilding"),
+        tokProbe.ref
+      )
+      val issuedWhileRebuilding =
+        tokProbe.receiveMessage(10.seconds).fold(e => fail(s"IssueToken during rebuild failed: $e"), identity)
+      assert(issuedWhileRebuilding.token.scope == LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)))
+      assert(issuedWhileRebuilding.token.generations.system == 2L)
+
+      Thread.sleep(500L)
+      val statusStillRebuilding = opsStore.servingStatus().fold(e => fail(s"$e"), identity)
+      assert(
+        statusStillRebuilding.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Building,
+          "op-rc-race",
+          "pg-rc-serialization"
+        )
+      )
+      assert(statusStillRebuilding.rebuildTargetSlot == Some(BlueGreenSlot.Green))
+      assert(queryPgOffset(opsDs, BlueGreenSlot.Blue) == Some(15L))
+      testKit.stop(blueActor)
+    } finally {
+      testKit.shutdownTestKit()
+      opsStore.close()
+      projStore.close()
+      opsDs.close()
+      projectionDs.close()
     }
   }
 }

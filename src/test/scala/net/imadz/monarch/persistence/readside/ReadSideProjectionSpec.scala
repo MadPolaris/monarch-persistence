@@ -436,9 +436,18 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ControlPlaneEvent.RotationStuckMarked(RotationScope.SystemScope, 2L, Set(AreaIdVal), BaseTs + 72L),
       ControlPlaneEvent.RotationEscalated(RotationScope.SystemScope, 2L, Set(AreaIdVal), BaseTs + 73L),
       ControlPlaneEvent.RotationCommitted(RotationScope.SystemScope, 2L, Set(AreaIdVal), BaseTs + 74L),
+      ControlPlaneEvent.RotationInitiated(
+        RotationScope.SystemScope,
+        3L,
+        Set(AreaIdVal),
+        BaseTs + 95000L,
+        "op-cp",
+        "scheduled-before-supersede",
+        BaseTs + 74L
+      ),
       ControlPlaneEvent.RotationSuperseded(
         RotationScope.SystemScope,
-        2L,
+        3L,
         RotationScope.WorkOrderScope(WoId),
         3L,
         Set(AreaIdVal),
@@ -10703,5 +10712,569 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     // 4. R-23: ReadSideProjectionSettings.create defaults to production PostgreSQL dialect
     val defaultSettings = ReadSideProjectionSettings.create(30, 100, 5000, 50).fold(e => fail(s"$e"), identity)
     assert(defaultSettings.jdbcDialect == JdbcSqlDialect.Postgres)
+  }
+
+  test(
+    "Adversarial Regression 20 (Defect 3 & 4): uneven partial settlement across split branches folds cleanly into LotJoined (I-10); out-of-enum RotationSuperseded & ExcludedAreaRejoined halt I-5"
+  ) {
+    // --- Defect 3: LotSplit([br-a, br-b]) -> partial cross-branch FeedbackSettled(7, 700) -> LotJoined (total 10 & live 3) ---
+    val lotId = LotId("lot-d3")
+    val origId = OriginalLotId("orig-lot-d3")
+    val brA = BranchId("br-d3-a")
+    val brB = BranchId("br-d3-b")
+    val brJoined = BranchId("br-d3-joined")
+    val pb1 = ProcessBatchId("pb-d3-1")
+    val lotInit = JournalEnvelopeAdapter.fromLotEvent(
+      1L,
+      "lot-d3",
+      1L,
+      WoId,
+      origId,
+      LotEvent.LotInitialized(origId, lotId, WoId, 10L, 1000L, NodeA, ExecTok, SampleToken, 65536L, 64, BaseTs + 1L)
+    )
+    val lotSplit = JournalEnvelopeAdapter.fromLotEvent(
+      2L,
+      "lot-d3",
+      2L,
+      WoId,
+      origId,
+      LotEvent.LotSplit(
+        BranchId("br-main-d3"),
+        Vector(brA, brB),
+        ForkId("fk-d3"),
+        10L,
+        1000L,
+        countsTowardConservation = true,
+        1L,
+        BaseTs + 2L
+      )
+    )
+    val pbDispatch = JournalEnvelopeAdapter.fromLotEvent(
+      3L,
+      "lot-d3",
+      3L,
+      WoId,
+      origId,
+      LotEvent.ProcessBatchDispatched(
+        pb1,
+        NodeA,
+        ExecTok,
+        7L,
+        700L,
+        isDecisionPoint = false,
+        countsTowardConservation = true,
+        BaseTs + 3L
+      )
+    )
+    val pbSettle = JournalEnvelopeAdapter.fromLotEvent(
+      4L,
+      "lot-d3",
+      4L,
+      WoId,
+      origId,
+      LotEvent.FeedbackSettled(
+        FeedbackId("fb-d3-1"),
+        Some(pb1),
+        NodeA,
+        SettlementClass.Succeeded,
+        7L,
+        700L,
+        fromManualDisposition = false,
+        clearsDecisionTracking = false,
+        closesLotTerminal = false,
+        BaseTs + 4L,
+        isTerminalSettlement = true
+      )
+    )
+    val joinWait = JournalEnvelopeAdapter.fromLotEvent(
+      5L,
+      "lot-d3",
+      5L,
+      WoId,
+      origId,
+      LotEvent.LotJoinWaitRecorded(ForkId("fk-d3"), Vector(brA, brB), BaseTs + 5L)
+    )
+    val afterPartialSettle =
+      Vector(lotInit, lotSplit, pbDispatch, pbSettle, joinWait).foldLeft(ReadSideProjectionState())(
+        foldMustSucceed(_, _)
+      )
+    assert(InvariantValidator.findFirstBreach(afterPartialSettle).isEmpty)
+    assert(afterPartialSettle.branches.values.count(b => b.originalLotId == origId && b.isTerminalStatus) == 2)
+
+    // 3a. LotJoined passing total conserved items (10, 1000) -> synthetic br-b-term-* pruned & folded cleanly, I-10 PASS!
+    val joinTotal = JournalEnvelopeAdapter.fromLotEvent(
+      6L,
+      "lot-d3",
+      6L,
+      WoId,
+      origId,
+      LotEvent.LotJoined(Vector(brA, brB), brJoined, 10L, 1000L, closesLotTerminal = false, BaseTs + 6L)
+    )
+    val joinedTotalState = foldMustSucceed(afterPartialSettle, joinTotal)
+    assert(InvariantValidator.findFirstBreach(joinedTotalState).isEmpty)
+    val totalBranches = joinedTotalState.branches.values.filter(_.originalLotId == origId).toVector
+    assert(totalBranches.size == 2)
+    assert(totalBranches.filter(_.isLiveStatus).map(_.itemCount).sum == 3L)
+    assert(totalBranches.filter(_.isTerminalStatus).map(_.itemCount).sum == 7L)
+    assert(totalBranches.map(_.itemCount).sum == 10L)
+
+    // 3b. LotJoined passing remaining live items (3, 300) -> terminal 7 preserved alongside live 3, I-10 PASS!
+    val joinLiveOnly = JournalEnvelopeAdapter.fromLotEvent(
+      6L,
+      "lot-d3",
+      6L,
+      WoId,
+      origId,
+      LotEvent.LotJoined(Vector(brA, brB), brJoined, 3L, 300L, closesLotTerminal = false, BaseTs + 6L)
+    )
+    val joinedLiveState = foldMustSucceed(afterPartialSettle, joinLiveOnly)
+    assert(InvariantValidator.findFirstBreach(joinedLiveState).isEmpty)
+    val liveBranches = joinedLiveState.branches.values.filter(_.originalLotId == origId).toVector
+    assert(liveBranches.size == 2)
+    assert(liveBranches.filter(_.isLiveStatus).map(_.itemCount).sum == 3L)
+    assert(liveBranches.filter(_.isTerminalStatus).map(_.itemCount).sum == 7L)
+    assert(liveBranches.map(_.itemCount).sum == 10L)
+
+    // 3c. Negative: corrupt conservedItems = 9 MUST STILL trip I-10!
+    val joinCorrupt = JournalEnvelopeAdapter.fromLotEvent(
+      6L,
+      "lot-d3",
+      6L,
+      WoId,
+      origId,
+      LotEvent.LotJoined(Vector(brA, brB), brJoined, 9L, 900L, closesLotTerminal = false, BaseTs + 6L)
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(afterPartialSettle, joinCorrupt)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI10)
+    )
+
+    // --- Defect 4: RotationSuperseded & ExcludedAreaRejoined out-of-enum guards (I-5) ---
+    val area1 = AreaId("area-d4-1")
+    val area2 = AreaId("area-d4-2")
+    val fence = BarrierFenceConfirmation.OldTokensExpired("d4-ttl")
+
+    // 4a. RotationSuperseded with NO active barrier -> I-5
+    val supNoBarrier = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      1L,
+      "cp-d4-nobarrier",
+      1L,
+      CpId,
+      ControlPlaneEvent.RotationSuperseded(
+        RotationScope.SystemScope,
+        2L,
+        RotationScope.WorkOrderScope(WoId),
+        3L,
+        Set(area1),
+        "op-1",
+        "no-active-barrier",
+        BaseTs + 1L
+      )
+    )
+    assert(
+      InvariantValidator
+        .findFirstBreach(foldMustSucceed(ReadSideProjectionState(), supNoBarrier))
+        .map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    val initActive = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      1L,
+      "cp-d4-active",
+      1L,
+      CpId,
+      ControlPlaneEvent.RotationInitiated(
+        RotationScope.SystemScope,
+        2L,
+        Set(area1),
+        BaseTs + 60000L,
+        "op-1",
+        "open-barrier",
+        BaseTs + 1L
+      )
+    )
+    val sWithBarrier = foldMustSucceed(ReadSideProjectionState(), initActive)
+    assert(InvariantValidator.findFirstBreach(sWithBarrier).isEmpty)
+
+    // 4b. RotationSuperseded with wrong previousScope -> I-5
+    val supWrongScope = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      2L,
+      "cp-d4-active",
+      2L,
+      CpId,
+      ControlPlaneEvent.RotationSuperseded(
+        RotationScope.AreaScope(area1),
+        2L,
+        RotationScope.WorkOrderScope(WoId),
+        3L,
+        Set(area1),
+        "op-1",
+        "wrong-prev-scope",
+        BaseTs + 2L
+      )
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(sWithBarrier, supWrongScope)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 4c. RotationSuperseded with wrong previousTargetGeneration -> I-5
+    val supWrongGen = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      2L,
+      "cp-d4-active",
+      2L,
+      CpId,
+      ControlPlaneEvent.RotationSuperseded(
+        RotationScope.SystemScope,
+        99L,
+        RotationScope.WorkOrderScope(WoId),
+        3L,
+        Set(area1),
+        "op-1",
+        "wrong-prev-gen",
+        BaseTs + 2L
+      )
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(sWithBarrier, supWrongGen)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 4d. RotationSuperseded with empty expectedAreas -> I-5
+    val supEmptyAreas = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      2L,
+      "cp-d4-active",
+      2L,
+      CpId,
+      ControlPlaneEvent.RotationSuperseded(
+        RotationScope.SystemScope,
+        2L,
+        RotationScope.WorkOrderScope(WoId),
+        3L,
+        Set.empty,
+        "op-1",
+        "empty-areas",
+        BaseTs + 2L
+      )
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(sWithBarrier, supEmptyAreas)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 4e. ExcludedAreaRejoined for non-excluded area -> I-5
+    val rejoinNotExcluded = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      1L,
+      "cp-d4-rejoin-bad",
+      1L,
+      CpId,
+      ControlPlaneEvent.ExcludedAreaRejoined(area2, syncedSystemGen = 2L, syncedAreaGen = 2L, BaseTs + 1L)
+    )
+    assert(
+      InvariantValidator
+        .findFirstBreach(foldMustSucceed(ReadSideProjectionState(), rejoinNotExcluded))
+        .map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 4f. ExcludedAreaRejoined while an active barrier exists -> I-5
+    val unlockExclude = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      2L,
+      "cp-d4-active",
+      2L,
+      CpId,
+      ControlPlaneEvent.RotationBarrierUnlockedManually(
+        RotationScope.SystemScope,
+        2L,
+        Set(area1),
+        fence,
+        "op-1",
+        "exclude-area1",
+        BaseTs + 2L
+      )
+    )
+    val openSecondBarrier = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      3L,
+      "cp-d4-active",
+      3L,
+      CpId,
+      ControlPlaneEvent.RotationInitiated(
+        RotationScope.SystemScope,
+        3L,
+        Set(area2),
+        BaseTs + 90000L,
+        "op-1",
+        "second-barrier",
+        BaseTs + 3L
+      )
+    )
+    val rejoinDuringBarrier = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      4L,
+      "cp-d4-active",
+      4L,
+      CpId,
+      ControlPlaneEvent.ExcludedAreaRejoined(area1, syncedSystemGen = 2L, syncedAreaGen = 2L, BaseTs + 4L)
+    )
+    val sRejoinDuringBarrier =
+      Vector(unlockExclude, openSecondBarrier, rejoinDuringBarrier).foldLeft(sWithBarrier)(foldMustSucceed(_, _))
+    assert(
+      InvariantValidator.findFirstBreach(sRejoinDuringBarrier).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+  }
+
+  test(
+    "Adversarial Regression 21 (Defects 1 & 3): EquipmentHost cross-entity identity drift rejected fail-closed; rebindSyntheticRootIfNeeded reparents synthetic terminal branches for I-10 LotJoined"
+  ) {
+    // --- Defect 1: Cross-entity identity drift on EquipmentHostEvent via MonarchJdbcProjection.adaptEventEnvelope -> ReadSideFold.ingestEnvelope ---
+    val area1 = AreaId("area-id-1")
+    val area2 = AreaId("area-id-2")
+    val eq1 = EquipmentId("eq-id-1")
+    val eq2 = EquipmentId("eq-id-2")
+    val authPid = s"${MonarchProjectionTags.EquipmentHostPrefix}${area1.value}|${eq1.value}"
+    val areaCap = Capacity.create(100L, 16384L, 50L, 10).fold(e => fail(s"$e"), identity)
+    val seededHostState = ReadSideFold.seedAreaCapacity(ReadSideProjectionState(), area1, areaCap, BaseTs)
+
+    val spoofedCases: Vector[(String, EquipmentHostEvent)] = Vector(
+      (
+        "PrepareRequested areaId mismatch",
+        EquipmentHostEvent.PrepareRequested(
+          eq1,
+          area2,
+          EabId,
+          WoId,
+          LotIdVal,
+          PbId,
+          NodeA,
+          1L,
+          1L,
+          TokenGenerations(1L, 1L, 1L, 1L),
+          SamplePayload,
+          BaseTs + 1L
+        )
+      ),
+      (
+        "PrepareRequested equipmentId mismatch",
+        EquipmentHostEvent.PrepareRequested(
+          eq2,
+          area1,
+          EabId,
+          WoId,
+          LotIdVal,
+          PbId,
+          NodeA,
+          1L,
+          1L,
+          TokenGenerations(1L, 1L, 1L, 1L),
+          SamplePayload,
+          BaseTs + 1L
+        )
+      ),
+      (
+        "VerificationResolved cross-entity mismatch",
+        EquipmentHostEvent.VerificationResolved(
+          eq2,
+          area2,
+          EabId,
+          1L,
+          2L,
+          VerificationResolution.ConfirmedNotStarted,
+          "op-1",
+          "spoof",
+          BaseTs + 2L,
+          None
+        )
+      ),
+      (
+        "MaterialDepartedRecorded cross-entity mismatch",
+        EquipmentHostEvent.MaterialDepartedRecorded(eq2, area2, EabId, 1L, needsPostConditioning = false, BaseTs + 3L)
+      ),
+      (
+        "PassivationRecorded cross-entity mismatch",
+        EquipmentHostEvent.PassivationRecorded(
+          eq2,
+          area2,
+          RejectDisposition.Harmless,
+          "PASSIVATE_OK",
+          keptAlive = false,
+          BaseTs + 4L
+        )
+      )
+    )
+
+    spoofedCases.foreach { case (label, spoofedEv) =>
+      val adapted = MonarchJdbcProjection
+        .adaptEventEnvelope(
+          seededHostState,
+          akka.projection.eventsourced.EventEnvelope(
+            offset = akka.persistence.query.Sequence(1L),
+            persistenceId = authPid,
+            sequenceNr = 1L,
+            event = spoofedEv,
+            timestamp = BaseTs + 1L
+          )
+        )
+        .fold(e => fail(s"Expected adaptEventEnvelope to succeed for $label, got $e"), identity)
+      assert(adapted.aggregateId == eq1.value, s"aggregateId must stay persistenceId-derived for $label")
+      assert(
+        ReadSideFold.ingestEnvelope(seededHostState, adapted) ==
+          ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidEnvelopeIdentity)),
+        s"Expected PROJECTION_INVALID_ENVELOPE_IDENTITY for $label"
+      )
+    }
+
+    // --- Defect 3: LotInitialized -> partial terminal FeedbackSettled -> side-branch LotSplit rebinding synthetic root -> LotJoined ---
+    val origD3 = OriginalLotId("orig-lot-rebind-1")
+    val lotD3 = LotId("lot-rebind-1")
+    val pbD3 = ProcessBatchId("pb-rebind-1")
+    val bMain = BranchId("b-main-rebind")
+    val bSide = BranchId("b-side-rebind")
+    val bJoined = BranchId("b-joined-rebind")
+    val syntheticRootId = LotBranchReadSideHelper.syntheticRootBranchId(origD3)
+
+    val initEv = JournalEnvelopeAdapter.fromLotEvent(
+      1L,
+      s"lot-${origD3.value}",
+      1L,
+      WoId,
+      origD3,
+      LotEvent.LotInitialized(
+        origD3,
+        lotD3,
+        WoId,
+        100L,
+        10000L,
+        NodeA,
+        ExecTok,
+        SampleToken,
+        65536L,
+        64,
+        BaseTs + 1L
+      )
+    )
+    val dispatchEv = JournalEnvelopeAdapter.fromLotEvent(
+      2L,
+      s"lot-${origD3.value}",
+      2L,
+      WoId,
+      origD3,
+      LotEvent.ProcessBatchDispatched(
+        pbD3,
+        NodeA,
+        ExecTok,
+        20L,
+        2000L,
+        isDecisionPoint = false,
+        countsTowardConservation = true,
+        BaseTs + 2L
+      )
+    )
+    val settlePartialEv = JournalEnvelopeAdapter.fromLotEvent(
+      3L,
+      s"lot-${origD3.value}",
+      3L,
+      WoId,
+      origD3,
+      LotEvent.FeedbackSettled(
+        FeedbackId("fb-rebind-1"),
+        Some(pbD3),
+        NodeA,
+        SettlementClass.Succeeded,
+        20L,
+        2000L,
+        fromManualDisposition = false,
+        clearsDecisionTracking = false,
+        closesLotTerminal = false,
+        BaseTs + 3L,
+        isTerminalSettlement = true
+      )
+    )
+    val sideSplitEv = JournalEnvelopeAdapter.fromLotEvent(
+      4L,
+      s"lot-${origD3.value}",
+      4L,
+      WoId,
+      origD3,
+      LotEvent.LotSplit(
+        parentBranchId = bMain,
+        childBranchIds = Vector(bSide),
+        forkId = ForkId("fk-rebind-1"),
+        itemCount = 10L,
+        amountMinor = 1000L,
+        countsTowardConservation = false,
+        addedBranches = 1L,
+        occurredAtMillis = BaseTs + 4L
+      )
+    )
+
+    val afterRebind =
+      Vector(initEv, dispatchEv, settlePartialEv, sideSplitEv).foldLeft(ReadSideProjectionState())(
+        foldMustSucceed(_, _)
+      )
+    assert(InvariantValidator.findFirstBreach(afterRebind) == None)
+    assert(!afterRebind.branches.contains(syntheticRootId))
+    assert(afterRebind.branches.contains(bMain))
+    val rebindBranches = afterRebind.branches.values.filter(_.originalLotId == origD3).toVector
+    assert(!rebindBranches.exists(_.parentBranchId == Some(syntheticRootId)))
+    val synthTermAfterRebind = rebindBranches.filter(b => b.countsTowardConservation && b.isTerminalStatus)
+    assert(synthTermAfterRebind.size == 1)
+    assert(synthTermAfterRebind.head.parentBranchId == Some(bMain))
+    assert(synthTermAfterRebind.head.itemCount == 20L && synthTermAfterRebind.head.amountMinor == 2000L)
+
+    // LotJoined carrying conserved total (100, 10000): synthetic terminal branch MUST be pruned and reattached cleanly (I-10 PASS)
+    val joinTotalEv = JournalEnvelopeAdapter.fromLotEvent(
+      5L,
+      s"lot-${origD3.value}",
+      5L,
+      WoId,
+      origD3,
+      LotEvent.LotJoined(
+        sourceBranchIds = Vector(bMain),
+        targetBranchId = bJoined,
+        conservedItems = 100L,
+        conservedAmountMinor = 10000L,
+        closesLotTerminal = false,
+        joinedAtMillis = BaseTs + 5L
+      )
+    )
+    val joinedTotal = foldMustSucceed(afterRebind, joinTotalEv)
+    assert(InvariantValidator.findFirstBreach(joinedTotal) == None)
+    val joinedTotalBranches = joinedTotal.branches.values.filter(_.originalLotId == origD3).toVector
+    assert(!joinedTotalBranches.exists(_.parentBranchId == Some(syntheticRootId)))
+    assert(joinedTotalBranches.filter(b => b.countsTowardConservation && b.isLiveStatus).map(_.itemCount).sum == 80L)
+    assert(
+      joinedTotalBranches.filter(b => b.countsTowardConservation && b.isLiveStatus).map(_.amountMinor).sum == 8000L
+    )
+    assert(
+      joinedTotalBranches.filter(b => b.countsTowardConservation && b.isTerminalStatus).map(_.itemCount).sum == 20L
+    )
+    assert(
+      joinedTotalBranches.filter(b => b.countsTowardConservation && b.isTerminalStatus).map(_.amountMinor).sum == 2000L
+    )
+
+    // LotJoined carrying remaining live items (80, 8000): terminal 20 preserved alongside live 80 (I-10 PASS)
+    val joinLiveEv = JournalEnvelopeAdapter.fromLotEvent(
+      5L,
+      s"lot-${origD3.value}",
+      5L,
+      WoId,
+      origD3,
+      LotEvent.LotJoined(
+        sourceBranchIds = Vector(bMain),
+        targetBranchId = bJoined,
+        conservedItems = 80L,
+        conservedAmountMinor = 8000L,
+        closesLotTerminal = false,
+        joinedAtMillis = BaseTs + 5L
+      )
+    )
+    val joinedLive = foldMustSucceed(afterRebind, joinLiveEv)
+    assert(InvariantValidator.findFirstBreach(joinedLive) == None)
+    val joinedLiveBranches = joinedLive.branches.values.filter(_.originalLotId == origD3).toVector
+    assert(!joinedLiveBranches.exists(_.parentBranchId == Some(syntheticRootId)))
+    assert(joinedLiveBranches.filter(b => b.countsTowardConservation && b.isLiveStatus).map(_.itemCount).sum == 80L)
+    assert(
+      joinedLiveBranches.filter(b => b.countsTowardConservation && b.isTerminalStatus).map(_.itemCount).sum == 20L
+    )
   }
 }

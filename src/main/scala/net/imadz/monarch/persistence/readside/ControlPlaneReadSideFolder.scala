@@ -228,12 +228,21 @@ private[readside] object ControlPlaneReadSideFolder {
     val currentGen = currentGenerationForScope(state.controlPlane, ev.newScope)
     val prevSameScopeRegressed =
       ev.previousScope == ev.newScope && ev.newTargetGeneration <= ev.previousTargetGeneration
-    val activeBarrierRegressed = state.controlPlane.activeBarrier match {
-      case Some(b) if b.scope == barrier.scope => ev.newTargetGeneration <= b.targetGeneration
-      case _ => false
+    val barrierInvalid = state.controlPlane.activeBarrier match {
+      case None => true
+      case Some(b) =>
+        val prevMatches =
+          b.scope == AreaReadSideFolder.formatScope(ev.previousScope) &&
+            b.targetGeneration == ev.previousTargetGeneration
+        val sameScopeRegressed = b.scope == barrier.scope && ev.newTargetGeneration <= b.targetGeneration
+        !prevMatches || sameScopeRegressed
     }
     val targetInvalid =
-      ev.newTargetGeneration < 0L || ev.newTargetGeneration <= currentGen || prevSameScopeRegressed || activeBarrierRegressed
+      ev.newTargetGeneration < 0L ||
+        ev.newTargetGeneration <= currentGen ||
+        prevSameScopeRegressed ||
+        barrierInvalid ||
+        ev.expectedAreas.isEmpty
     state.copy(
       controlPlane = state.controlPlane
         .copy(activeBarrier = Some(barrier), updatedAtMillis = env.occurredAtMillis, lastGlobalSeq = env.globalSeq),
@@ -328,6 +337,8 @@ private[readside] object ControlPlaneReadSideFolder {
     val prevSysGen = state.controlPlane.systemGeneration
     val areaRegressed = ev.syncedAreaGen < prevAreaGen
     val sysRegressed = ev.syncedSystemGen < prevSysGen
+    val notExcluded = !state.controlPlane.excludedAreas.contains(ev.areaId)
+    val barrierActive = state.controlPlane.activeBarrier.isDefined
     val nextCp = state.controlPlane.copy(
       systemGeneration = math.max(prevSysGen, ev.syncedSystemGen),
       excludedAreas = state.controlPlane.excludedAreas - ev.areaId,
@@ -338,7 +349,8 @@ private[readside] object ControlPlaneReadSideFolder {
     state.copy(
       controlPlane = nextCp,
       invariantWitness = state.invariantWitness.copy(
-        authGenIsolationBroken = state.invariantWitness.authGenIsolationBroken || areaRegressed || sysRegressed
+        authGenIsolationBroken =
+          state.invariantWitness.authGenIsolationBroken || areaRegressed || sysRegressed || notExcluded || barrierActive
       )
     )
   }

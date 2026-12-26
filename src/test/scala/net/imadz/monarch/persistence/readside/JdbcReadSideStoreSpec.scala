@@ -519,32 +519,68 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
       assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
 
-      // Start audited shadow rebuild (marks Blue Rebuilding and clears Green)
-      assert(store.startShadowRebuild("op-test", "swap-drill").fold(_ => false, _ => true))
+      // Start audited shadow rebuild (marks Blue Rebuilding/Building and clears Green)
+      val (startCur, startShadow, startStatus) =
+        store.startShadowRebuild("op-test", "swap-drill").fold(e => fail(s"$e"), identity)
+      assert(startCur == BlueGreenSlot.Blue)
+      assert(startShadow == BlueGreenSlot.Green)
+      assert(
+        startStatus == ReadSideServingStatus(
+          BlueGreenSlot.Blue,
+          ProjectionLifecycle.Rebuilding(None, ShadowBuildStatus.Building, "op-test", "swap-drill"),
+          42L,
+          Some(BlueGreenSlot.Green)
+        )
+      )
 
-      // Broken / Halted / Stale shadow MUST fail verifyShadowSlot & commitBlueGreenSwap fail-closed!
+      // Broken / Halted / Stale shadow MUST fail verifyShadowSlot, markShadowReady & commitBlueGreenSwap fail-closed!
       val brokenShadow = buildRichSentinelState(witnessBreachFlags = true).copy(activeSlot = BlueGreenSlot.Green)
       assert(store.writeShadowState(brokenShadow) == Right(()))
       assert(store.verifyShadowSlot() == Right(false))
+      assert(
+        store.markShadowReady() == Left(
+          CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed)
+        )
+      )
       assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
 
       val haltedShadow = greenState.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
       assert(store.writeShadowState(haltedShadow) == Right(()))
       assert(store.verifyShadowSlot() == Right(false))
+      assert(
+        store.markShadowReady() == Left(
+          CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed)
+        )
+      )
       assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
 
       val staleShadow = greenState.copy(lastGlobalSeq = blueState.lastGlobalSeq - 1L)
       assert(store.writeShadowState(staleShadow) == Right(()))
       assert(store.verifyShadowSlot() == Right(false))
+      assert(
+        store.markShadowReady() == Left(
+          CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed)
+        )
+      )
       assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
 
       assert(store.discardShadowSlot() == Right(()))
       assert(store.verifyShadowSlot() == Right(false))
       assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
 
-      // Clean Green shadow with watermark >= current -> verify true -> ACID slot pointer flip Blue -> Green
+      // Clean Green shadow with watermark >= current: MUST fail commitBlueGreenSwap while Building, then succeed after markShadowReady!
       assert(store.writeShadowState(greenState) == Right(()))
       assert(store.verifyShadowSlot() == Right(true))
+      assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+      val markedGreen = store.markShadowReady(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(
+        markedGreen.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Ready,
+          "op-test",
+          "swap-drill"
+        )
+      )
       assert(store.commitBlueGreenSwap() == Right(BlueGreenSlot.Green))
       assert(store.activeSlot() == Right(BlueGreenSlot.Green))
       assert(store.loadState().map(_.lastGlobalSeq) == Right(99L))
@@ -560,11 +596,19 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       assert(reopened.loadState().map(_.lastGlobalSeq) == Right(99L))
 
       // Swap back Green -> Blue
-      assert(reopened.startShadowRebuild("op-test", "swap-back").fold(_ => false, _ => true))
+      val (backCur, backShadow, backStatus) =
+        reopened.startShadowRebuild("op-test", "swap-back").fold(e => fail(s"$e"), identity)
+      assert(backCur == BlueGreenSlot.Green)
+      assert(backShadow == BlueGreenSlot.Blue)
+      assert(backStatus.servingSlot == BlueGreenSlot.Green && backStatus.rebuildTargetSlot == Some(BlueGreenSlot.Blue))
       val backToBlue = buildRichSentinelState(witnessBreachFlags = false)
         .copy(activeSlot = BlueGreenSlot.Blue, lastGlobalSeq = 120L)
       assert(reopened.writeShadowState(backToBlue) == Right(()))
       assert(reopened.verifyShadowSlot() == Right(true))
+      val markedBack = reopened.markShadowReady(BlueGreenSlot.Green).fold(e => fail(s"$e"), identity)
+      assert(
+        markedBack.lifecycle == ProjectionLifecycle.Rebuilding(None, ShadowBuildStatus.Ready, "op-test", "swap-back")
+      )
       assert(reopened.commitBlueGreenSwap() == Right(BlueGreenSlot.Blue))
       assert(reopened.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(reopened.loadState().map(_.lastGlobalSeq) == Right(120L))
@@ -700,8 +744,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       }
       val futures = pool.invokeAll((writerTask +: readerTasks).asJava, 15L, TimeUnit.SECONDS).asScala.toVector
       futures.foreach { f =>
-        val res = f.get()
-        assert(res.fold(_ => false, seq => seq >= 42L))
+        val seq = f.get().fold(e => fail(s"Unexpected concurrent store failure: $e"), identity)
+        assert(seq >= 42L && seq <= 46L)
       }
     } finally {
       pool.shutdownNow()
@@ -724,9 +768,16 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       assert(storeA.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(storeB.activeSlot() == Right(BlueGreenSlot.Blue))
 
-      // Store B starts shadow rebuild, writes healthy Green state, and swaps DB active_slot Blue -> Green
-      assert(storeB.startShadowRebuild("op-b", "multistore-swap").fold(_ => false, _ => true))
+      // Store B starts shadow rebuild, writes healthy Green state, marks ready, and swaps DB active_slot Blue -> Green
+      val (curB, shadowB, statusB) =
+        storeB.startShadowRebuild("op-b", "multistore-swap").fold(e => fail(s"$e"), identity)
+      assert(curB == BlueGreenSlot.Blue && shadowB == BlueGreenSlot.Green)
+      assert(statusB.servingSlot == BlueGreenSlot.Blue && statusB.rebuildTargetSlot == Some(BlueGreenSlot.Green))
       assert(storeB.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 77L)) == Right(()))
+      val markedB = storeB.markShadowReady(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(
+        markedB.lifecycle == ProjectionLifecycle.Rebuilding(None, ShadowBuildStatus.Ready, "op-b", "multistore-swap")
+      )
       assert(storeB.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
 
       // Store A (opened when DB was Blue) MUST resolve authoritative DB active_slot=Green:
@@ -781,7 +832,17 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
 
       // 3. Simulated crash mid-rebuild from Running: MonarchJdbcProjection.recoverOnStartup discards shadow & restores Running
       assert(store.saveState(base.copy(lifecycle = ProjectionLifecycle.Running)) == Right(()))
-      assert(store.startShadowRebuild("op-sre", "crash-mid-rebuild").fold(_ => false, _ => true))
+      val (curCrash, shadowCrash, statusCrash) =
+        store.startShadowRebuild("op-sre", "crash-mid-rebuild").fold(e => fail(s"$e"), identity)
+      assert(curCrash == BlueGreenSlot.Blue && shadowCrash == BlueGreenSlot.Green)
+      assert(
+        statusCrash.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Building,
+          "op-sre",
+          "crash-mid-rebuild"
+        )
+      )
       assert(store.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 88L)) == Right(()))
 
       val recovered =
@@ -789,6 +850,74 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       assert(recovered.lifecycle == ProjectionLifecycle.Running)
       assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Running))
       assert(store.loadStateForSlot(BlueGreenSlot.Green).map(_.lastGlobalSeq) == Right(0L))
+
+      // 4. Defect 2 (R-20 sticky Halted): shadow MUST replay past offending violation globalSeq before verify/markReady/swap succeeds!
+      val offendingViolation = InvariantViolationView(
+        violationId = "viol-offending-43",
+        invariantCode = ReadSideConstants.InvariantI3,
+        severity = ReadSideConstants.FatalHaltSeverity,
+        globalSeq = 43L,
+        aggregateType = AggregateKind.EquipmentManagerName,
+        aggregateId = "area-unseeded",
+        expectedFormula = "used <= max",
+        actualValuesJson = """{"used":10,"max":0}""",
+        detectedAtMillis = BaseTs + 43L,
+        projectionHalted = true
+      )
+      val haltedAt42WithOffending43 = base.copy(
+        activeSlot = BlueGreenSlot.Blue,
+        lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation),
+        lastGlobalSeq = 42L,
+        violations = Vector(offendingViolation)
+      )
+      assert(store.saveState(haltedAt42WithOffending43) == Right(()))
+      val (curHalt, shadowHalt, statusHalt) =
+        store.startShadowRebuild("op-sre", "fix-offending-43").fold(e => fail(s"$e"), identity)
+      assert(curHalt == BlueGreenSlot.Blue && shadowHalt == BlueGreenSlot.Green)
+      assert(
+        statusHalt.lifecycle == ProjectionLifecycle.Rebuilding(
+          Some(HaltCause.InvariantViolation),
+          ShadowBuildStatus.Building,
+          "op-sre",
+          "fix-offending-43"
+        )
+      )
+
+      // Shadow stops at seq 42 (BEFORE replaying offending event #43): MUST fail verifyShadowSlot, markShadowReady, and commitBlueGreenSwap!
+      val shadowStoppedAt42 =
+        base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 42L, violations = Vector.empty)
+      assert(store.writeShadowState(shadowStoppedAt42) == Right(()))
+      assert(store.verifyShadowSlot() == Right(false))
+      assert(
+        store.markShadowReady(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+      )
+      assert(
+        store.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
+
+      // Once shadow cleanly replays event #43 -> verifyShadowSlot == true, markShadowReady -> Ready, commitBlueGreenSwap -> Green!
+      val shadowPassed43 = shadowStoppedAt42.copy(lastGlobalSeq = 43L)
+      assert(store.writeShadowState(shadowPassed43) == Right(()))
+      assert(store.verifyShadowSlot() == Right(true))
+      assert(
+        store.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      val readyFromHalt = store.markShadowReady(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(
+        readyFromHalt.lifecycle == ProjectionLifecycle.Rebuilding(
+          Some(HaltCause.InvariantViolation),
+          ShadowBuildStatus.Ready,
+          "op-sre",
+          "fix-offending-43"
+        )
+      )
+      assert(store.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
+      assert(store.activeSlot() == Right(BlueGreenSlot.Green))
+      assert(store.loadState().map(_.lastGlobalSeq) == Right(43L))
     } finally {
       store.close()
     }
@@ -884,5 +1013,84 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       JdbcReadSideStore.openJdbc(h2FileUrl(emptyDir), "sa", "", defaultSettings()) ==
         Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
     )
+  }
+
+  test(
+    "Defects 2 & 4: servingStatus uses O(1) active-slot + meta lookup without scanning view/timeline tables; inactive slot fold load rejects with PROJECTION_NOT_REBUILDING unless active slot is Rebuilding"
+  ) {
+    val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-serving-status-")
+    val url = h2FileUrl(tmpDir)
+    val settings = defaultSettings()
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
+    try {
+      // Fresh DB (no meta row yet) -> Running at seq 0, serving Blue, no rebuild target
+      assert(
+        store.servingStatus() == Right(
+          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Running, 0L, None)
+        )
+      )
+
+      val base = buildRichSentinelState(witnessBreachFlags = false)
+      assert(store.saveState(base) == Right(()))
+      assert(
+        store.servingStatus() == Right(
+          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Running, 42L, None)
+        )
+      )
+
+      // Inactive slot Green rejected with PROJECTION_NOT_REBUILDING while Blue is Running
+      scala.util.Using.resource(store.dataSource.getConnection()) { conn =>
+        conn.setAutoCommit(false)
+        assert(
+          store.loadFoldStateForSlotInConnection(conn, BlueGreenSlot.Green) ==
+            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+        )
+        conn.rollback()
+      }
+
+      // Corrupt monarch_rs_timeline_view payload_json: loadState() MUST fail closed, while O(1) servingStatus() MUST NOT scan timeline!
+      scala.util.Using.resource(store.dataSource.getConnection()) { conn =>
+        scala.util.Using.resource(conn.createStatement()) { st =>
+          val _ = st.executeUpdate("UPDATE monarch_rs_timeline_view SET payload_json = 'corrupt-not-json'")
+        }
+      }
+      assert(store.loadState() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+      assert(
+        store.servingStatus() == Right(
+          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Running, 42L, None)
+        )
+      )
+
+      // Restore clean state, enter Halted -> verify servingStatus & inactive slot rejection
+      assert(store.saveState(base.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.SequenceGap))) == Right(()))
+      assert(
+        store.servingStatus() == Right(
+          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Halted(HaltCause.SequenceGap), 42L, None)
+        )
+      )
+      scala.util.Using.resource(store.dataSource.getConnection()) { conn =>
+        conn.setAutoCommit(false)
+        assert(
+          store.loadFoldStateForSlotInConnection(conn, BlueGreenSlot.Green) ==
+            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+        )
+        conn.rollback()
+      }
+
+      // Start rebuild -> servingStatus exposes rebuildTargetSlot = Some(Green), and inactive slot Green fold load succeeds
+      val (_, _, rebuildStatus) = store.startShadowRebuild("op-ss", "status-check").fold(e => fail(s"$e"), identity)
+      assert(store.servingStatus() == Right(rebuildStatus))
+      scala.util.Using.resource(store.dataSource.getConnection()) { conn =>
+        conn.setAutoCommit(false)
+        val loadedShadow =
+          store.loadFoldStateForSlotInConnection(conn, BlueGreenSlot.Green).fold(e => fail(s"$e"), identity)
+        assert(loadedShadow.activeSlot == BlueGreenSlot.Green && loadedShadow.lifecycle == ProjectionLifecycle.Running)
+        conn.rollback()
+      }
+    } finally {
+      store.close()
+    }
+    assert(store.servingStatus() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
   }
 }

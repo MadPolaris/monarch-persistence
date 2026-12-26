@@ -113,7 +113,10 @@ object JournalEnvelopeAdapter {
       payload = JournalEventPayload.Area(areaId, event)
     )
 
-  /** Wraps any of the 25 persisted `EquipmentHostEvent` variants (P0 §2 rows 27..51). */
+  /** Wraps any of the 25 persisted `EquipmentHostEvent` variants (P0 §2 rows 27..51). Preserves caller-supplied
+    * `persistenceId`-derived `(areaId, equipmentId)` so `HostReadSideFolder.validate` catches payload identity drift
+    * fail-closed (`R-14`).
+    */
   def fromEquipmentHostEvent(
       globalSeq: Long,
       persistenceId: String,
@@ -123,26 +126,14 @@ object JournalEnvelopeAdapter {
       correlationId: String,
       event: EquipmentHostEvent
   ): ProjectionEnvelope = {
-    val (effCorr, effArea, effEq, opOpt, reasonOpt) = event match {
+    val (effCorr, opOpt, reasonOpt) = event match {
       case ev: EquipmentHostEvent.PrepareRequested =>
         val corr = if (ev.workOrderId.value.trim.nonEmpty) ev.workOrderId.value else correlationId
-        (corr, ev.areaId, ev.equipmentId, None, None)
+        (corr, None, None)
       case ev: EquipmentHostEvent.VerificationResolved =>
-        (correlationId, ev.areaId, ev.equipmentId, Some(ev.operatorId), Some(ev.reason))
-      case ev: EquipmentHostEvent.TransitionTimedOutRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
-      case ev: EquipmentHostEvent.ProcessingCompletedRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
-      case ev: EquipmentHostEvent.HeartbeatLostRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
-      case ev: EquipmentHostEvent.MaterialDepartedRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
-      case ev: EquipmentHostEvent.PostConditioningCompletedRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
-      case ev: EquipmentHostEvent.PassivationRecorded =>
-        (correlationId, ev.areaId, ev.equipmentId, None, None)
+        (correlationId, Some(ev.operatorId), Some(ev.reason))
       case _ =>
-        (correlationId, areaId, equipmentId, None, None)
+        (correlationId, None, None)
     }
     ProjectionEnvelope(
       globalSeq = globalSeq,
@@ -150,12 +141,12 @@ object JournalEnvelopeAdapter {
       sequenceNr = sequenceNr,
       correlationId = effCorr,
       aggregateKind = AggregateKind.EquipmentHost,
-      aggregateId = effEq.value,
+      aggregateId = equipmentId.value,
       schemaVersion = SchemaV1,
       occurredAtMillis = hostTimestamp(event),
       operatorId = opOpt,
       reason = reasonOpt,
-      payload = JournalEventPayload.Host(effArea, effEq, event)
+      payload = JournalEventPayload.Host(areaId, equipmentId, event)
     )
   }
 

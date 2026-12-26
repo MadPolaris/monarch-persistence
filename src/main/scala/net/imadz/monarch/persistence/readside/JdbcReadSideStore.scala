@@ -32,18 +32,7 @@ final class JdbcReadSideStore private (
   override def dialect: JdbcSqlDialect = settings.jdbcDialect
 
   override def servingStatus(): Either[RejectCode, ReadSideServingStatus] =
-    loadState().map { st =>
-      val target = st.lifecycle match {
-        case ProjectionLifecycle.Rebuilding(_, _, _, _) => Some(st.activeSlot.opposite)
-        case _ => None
-      }
-      ReadSideServingStatus(
-        servingSlot = st.activeSlot,
-        lifecycle = st.lifecycle,
-        lastGlobalSeq = st.lastGlobalSeq,
-        rebuildTargetSlot = target
-      )
-    }
+    withReadConnection(JdbcReadSideSlotLoader.loadServingStatus)
 
   override def loadState(): Either[RejectCode, ReadSideProjectionState] =
     withReadConnection(conn => loadActiveSlotReadOnly(conn).flatMap(loadStateForSlot(conn, _, includeTimeline = true)))
@@ -57,7 +46,7 @@ final class JdbcReadSideStore private (
       conn: Connection,
       slot: BlueGreenSlot
   ): Either[RejectCode, ReadSideProjectionState] =
-    loadStateForSlot(conn, slot, includeTimeline = false)
+    JdbcReadSideSlotLoader.loadFoldStateForSlot(conn, slot)
 
   private[readside] def saveFoldedEventForSlotInConnection(
       conn: Connection,
@@ -74,9 +63,22 @@ final class JdbcReadSideStore private (
       slot: BlueGreenSlot,
       haltedState: ReadSideProjectionState
   ): Either[RejectCode, Unit] =
-    withWriteTransaction(conn =>
-      persistFoldedEventForSlot(conn, slot, haltedState, Vector.empty, settings.maxTokenAuditRetained)
-    )
+    withWriteTransaction { conn =>
+      for {
+        writable <- JdbcReadSideSlotLoader.isSlotWritableForHaltAudit(conn, slot)
+        _ <-
+          if (!writable) Right(())
+          else
+            loadMetaRow(conn, slot).flatMap { metaOpt =>
+              metaOpt.map(_.lifecycle) match {
+                case None | Some(ProjectionLifecycle.Running) =>
+                  persistFoldedEventForSlot(conn, slot, haltedState, Vector.empty, settings.maxTokenAuditRetained)
+                case Some(_) =>
+                  Right(())
+              }
+            }
+      } yield ()
+    }
 
   override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =
     withActiveSlotRead { (conn, slot) =>
@@ -340,25 +342,40 @@ final class JdbcReadSideStore private (
       for {
         current <- loadActiveSlotReadOnly(conn)
         currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        ok <- verifyShadowInConnection(conn, currentState, current.opposite)
+        ok <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, current.opposite)
       } yield ok
     }
 
-  private def verifyShadowInConnection(
-      conn: Connection,
-      currentState: ReadSideProjectionState,
-      shadow: BlueGreenSlot
-  ): Either[RejectCode, Boolean] =
-    loadMetaRow(conn, shadow).flatMap {
-      case None => Right(false)
-      case Some(_) =>
-        loadStateForSlot(conn, shadow, includeTimeline = false).map { loaded =>
-          val invariantsOk = InvariantValidator.findFirstBreach(loaded).isEmpty
-          val phaseOk = loaded.lifecycle == ProjectionLifecycle.Running
-          val watermarkOk = loaded.lastGlobalSeq >= currentState.lastGlobalSeq
-          invariantsOk && phaseOk && watermarkOk
-        }
+  /** Atomically verifies the shadow slot against `I-1..I-10` and `requiredShadowWatermark` (including any offending
+    * `violations.globalSeq` when rebuilding from `Halted`, `R-20`), then transitions the active slot's `Rebuilding`
+    * metadata from `ShadowBuildStatus.Building` to `ShadowBuildStatus.Ready`.
+    */
+  def markShadowReady(): Either[RejectCode, ReadSideProjectionState] =
+    withWriteTransaction { conn =>
+      loadActiveSlotForUpdate(conn).flatMap(current => markShadowReadyInConnection(conn, current))
     }
+
+  def markShadowReady(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
+    withWriteTransaction { conn =>
+      markShadowReadyInConnection(conn, expectedActiveSlot)
+    }
+
+  private def markShadowReadyInConnection(
+      conn: Connection,
+      expectedCurrent: BlueGreenSlot
+  ): Either[RejectCode, ReadSideProjectionState] =
+    for {
+      current <- loadActiveSlotForUpdate(conn)
+      _ <- if (current == expectedCurrent) Right(()) else Left(StoreErr)
+      currentState <- loadStateForSlot(conn, current, includeTimeline = false)
+      verified <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, current.opposite)
+      marked <- ReadSideFold.rebuildBlueGreen(currentState, RebuildBlueGreenAction.MarkShadowReady(verified)) match {
+        case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
+        case ProjectionOutcome.SucceededEmpty(next) => Right(next)
+        case ProjectionOutcome.Rejected(code) => Left(code)
+      }
+      _ <- persistFoldedEventForSlot(conn, current, marked, Vector.empty, settings.maxTokenAuditRetained)
+    } yield marked
 
   override def commitBlueGreenSwap(): Either[RejectCode, BlueGreenSlot] =
     withWriteTransaction { conn =>
@@ -366,8 +383,8 @@ final class JdbcReadSideStore private (
     }
 
   /** Compare-and-swap atomic Blue-Green pointer cutover (`WHERE pointer_id = 'active-slot' AND active_slot = ?`).
-    * Enforces inside the same ACID transaction that the current slot is `Rebuilding` and the shadow slot is `Running`
-    * with clean `I-1..I-10` invariants and `shadow.lastGlobalSeq >= current.lastGlobalSeq`.
+    * Enforces inside the same ACID transaction that the current slot is `Rebuilding(_, ShadowBuildStatus.Ready, _, _)`
+    * and the shadow slot is `Running` with clean `I-1..I-10` invariants and watermark `>= requiredShadowWatermark`.
     */
   def commitBlueGreenSwap(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, BlueGreenSlot] =
     withWriteTransaction { conn =>
@@ -384,10 +401,10 @@ final class JdbcReadSideStore private (
       _ <- if (current == expectedCurrent) Right(()) else Left(StoreErr)
       currentState <- loadStateForSlot(conn, current, includeTimeline = false)
       _ <- currentState.lifecycle match {
-        case ProjectionLifecycle.Rebuilding(_, _, _, _) => Right(())
+        case ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Ready, _, _) => Right(())
         case _ => Left(StoreErr)
       }
-      shadowOk <- verifyShadowInConnection(conn, currentState, nextSlot)
+      shadowOk <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, nextSlot)
       _ <- if (shadowOk) Right(()) else Left(StoreErr)
       _ <- compareAndSwapActiveSlotInConnection(conn, expectedCurrent, nextSlot)
     } yield nextSlot

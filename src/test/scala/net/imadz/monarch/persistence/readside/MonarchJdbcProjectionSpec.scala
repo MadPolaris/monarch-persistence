@@ -410,6 +410,20 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         }
       )
       assert(store.verifyShadowSlot() == Right(true))
+      // Swap before markShadowReady MUST fail closed while ShadowBuildStatus.Building
+      assert(
+        store.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      val readyC1 = store.markShadowReady(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(
+        readyC1.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Ready,
+          "op-sre",
+          "native-akka-projection-rebuild-c1"
+        )
+      )
       assert(store.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
 
       // Emit new event #16 while Green is live -> Green advances to 16 while Blue still holds stale Akka offset 15!
@@ -420,7 +434,9 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         ControlActorContext("op-tok-2", ControlPlaneRole.ControlOperator, "event-16-on-green"),
         tokProbe2.ref
       )
-      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issued2 = tokProbe2.receiveMessage(10.seconds).fold(e => fail(s"IssueToken #16 failed: $e"), identity)
+      assert(issued2.token.scope == LotTokenScope(woId, lotId, Some(areaId)))
+      assert(issued2.token.generations.system == 2L)
       assert(queryTaggedJournalCount(ds) == 16)
       assert(
         pollUntil(System.nanoTime() + 15.seconds.toNanos) {
@@ -450,6 +466,15 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         s"Cycle 2 Blue rebuild did not replay 1..16 cleanly, state=${store.loadStateForSlot(BlueGreenSlot.Blue)}"
       )
       assert(store.verifyShadowSlot() == Right(true))
+      val readyC2 = store.markShadowReady(BlueGreenSlot.Green).fold(e => fail(s"$e"), identity)
+      assert(
+        readyC2.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Ready,
+          "op-sre",
+          "native-akka-projection-rebuild-c2"
+        )
+      )
       assert(store.commitBlueGreenSwap(BlueGreenSlot.Green) == Right(BlueGreenSlot.Blue))
       val afterCycle2 = store.loadState().fold(e => fail(s"$e"), identity)
       assert(afterCycle2.activeSlot == BlueGreenSlot.Blue)
@@ -470,7 +495,9 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         ControlActorContext("op-tok-3", ControlPlaneRole.ControlOperator, "event-17-while-halted"),
         tokProbe2.ref
       )
-      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issued3 = tokProbe2.receiveMessage(10.seconds).fold(e => fail(s"IssueToken #17 failed: $e"), identity)
+      assert(issued3.token.scope == LotTokenScope(woId, lotId, Some(areaId)))
+      assert(issued3.token.generations.system == 2L)
       assert(queryTaggedJournalCount(ds) == 17)
 
       val haltedActor = testKit.spawn(ProjectionBehavior(blueProjection), "monarch-jdbc-blue-halted")
@@ -569,7 +596,9 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         ControlActorContext("op-p1", ControlPlaneRole.ControlOperator, "pool1-ok"),
         tokProbe.ref
       )
-      assert(tokProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val issuedPool1 = tokProbe.receiveMessage(10.seconds).fold(e => fail(s"IssueToken pool1 failed: $e"), identity)
+      assert(issuedPool1.token.scope == LotTokenScope(woId, lotId, Some(areaId)))
+      assert(issuedPool1.token.generations == TokenGenerations(1L, 1L, 1L, 1L))
 
       val areaCap = Capacity.create(100L, 16384L, 50L, 4).fold(e => fail(s"$e"), identity)
       val mgrSettings = EquipmentManagerSettings
@@ -590,7 +619,8 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         WholeBatchInput("p1", manifest)
       )
       mgrRef ! RegisterBatchCommand(AreaBatchRegistration(batch, 256L, GroupKey("g1")), eqId, regProbe.ref)
-      assert(regProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      val regView = regProbe.receiveMessage(10.seconds).fold(e => fail(s"RegisterBatch pool1 failed: $e"), identity)
+      assert(regView.queuedCount == 1 && regView.usedItems == 10L)
 
       // Run REAL MonarchJdbcProjection.exactlyOnce on the 1-connection pool with configuredAreaCapacities = Map.empty!
       val projPool1 = MonarchJdbcProjection.exactlyOnce(
@@ -619,6 +649,28 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       assert(halted.violations.head.globalSeq == 2L)
       assert(halted.timeline.size == 1)
       testKit.stop(actor1)
+
+      // 1b. Defect 2 (R-20 sticky Halted): shadow stopping at lastGlobalSeq=1 (< violation.globalSeq=2) MUST NOT swap!
+      val (hCur, hShadow, _) = store1.startShadowRebuild("op-h2", "verify-offending-2").fold(e => fail(s"$e"), identity)
+      assert(hCur == BlueGreenSlot.Blue && hShadow == BlueGreenSlot.Green)
+      val shadowOnlySeq1 = halted.copy(
+        activeSlot = BlueGreenSlot.Green,
+        lifecycle = ProjectionLifecycle.Running,
+        lastGlobalSeq = 1L,
+        violations = Vector.empty
+      )
+      assert(store1.writeShadowState(shadowOnlySeq1) == Right(()))
+      assert(store1.verifyShadowSlot() == Right(false))
+      assert(
+        store1.markShadowReady(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+      )
+      assert(
+        store1.commitBlueGreenSwap(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      val abortedHalt = store1.abortShadowRebuild(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(abortedHalt.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
 
       // 2. Concurrent pruneTimelineOlderThan race probe (Defect 6): prune committed between loadFoldState and saveFoldedEvent NEVER resurrects pruned rows!
       val ds2 = openDataSource(jdbcUrl)
@@ -687,6 +739,111 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       testKit.shutdownTestKit()
       store1.close()
       ds1.close()
+    }
+  }
+
+  test(
+    "Negative Probe (Defect 2): inactive/zombie slot projection fails closed without mutating inactive slot or advancing akka_projection_offset_store when active slot is Running or Halted"
+  ) {
+    val tmpDir = Files.createTempDirectory("monarch-h2-zombie-slot-")
+    val jdbcUrl =
+      s"jdbc:h2:file:${tmpDir.resolve("monarch_zombie").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+    val ds = openDataSource(jdbcUrl)
+    initAllTables(ds)
+
+    val settings = ReadSideProjectionSettings
+      .create(30, 50, 5000, 50, jdbcPoolMaxSize = 4, jdbcDialect = JdbcSqlDialect.H2)
+      .fold(e => fail(s"$e"), identity)
+    val store = JdbcReadSideStore.open(ds, settings).fold(e => fail(s"$e"), identity)
+    val testKit = ActorTestKit("monarch-h2-zombie", buildJdbcConfig(jdbcUrl))
+    try {
+      val woId = WorkOrderId("wo-zombie-1")
+      val lotId = LotId("lot-zombie-1")
+      val areaId = AreaId("area-zombie-1")
+      val baseInstant = Instant.ofEpochMilli(BaseTs)
+      val (signer, _) = JcaAsymmetricProof.generateEcdsaP256("cp-zombie", "k1").fold(e => fail(s"$e"), identity)
+      val cpSettings = ControlPlaneSettings
+        .create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 4, 50, 100, 2)
+        .fold(e => fail(s"$e"), identity)
+      val cpRef = testKit.spawn(
+        ControlPlaneActor(
+          ReadSideConstants.ControlPlaneSingletonId,
+          signer,
+          cpSettings,
+          ControlPlaneCallbacks(),
+          () => baseInstant
+        ),
+        "cp-zombie"
+      )
+      val tokProbe = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      cpRef ! IssueTokenCommand(
+        LotTokenScope(woId, lotId, Some(areaId)),
+        baseInstant.plusSeconds(300),
+        ControlActorContext("op-z", ControlPlaneRole.ControlOperator, "zombie-seed"),
+        tokProbe.ref
+      )
+      val issued = tokProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), identity)
+      assert(issued.token.generations == TokenGenerations(1L, 1L, 1L, 1L))
+      assert(queryTaggedJournalCount(ds) == 1)
+
+      // 1. Active slot Blue is Running (not Rebuilding): a zombie Green projection MUST fail closed!
+      val zombieGreenProj = MonarchJdbcProjection.exactlyOnce(
+        system = testKit.system,
+        dataSource = ds,
+        store = store,
+        targetSlot = BlueGreenSlot.Green
+      )
+      val zombieRunningActor = testKit.spawn(ProjectionBehavior(zombieGreenProj), "zombie-green-when-blue-running")
+      Thread.sleep(400L)
+      assert(queryStoredOffset(ds, BlueGreenSlot.Green) == None)
+      assert(store.loadStateForSlot(BlueGreenSlot.Green).map(_.lastGlobalSeq) == Right(0L))
+      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
+      testKit.stop(zombieRunningActor)
+
+      // Direct connection-level check returns exact PROJECTION_NOT_REBUILDING
+      Using.resource(ds.getConnection()) { conn =>
+        conn.setAutoCommit(false)
+        assert(
+          store.loadFoldStateForSlotInConnection(conn, BlueGreenSlot.Green) ==
+            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+        )
+        conn.rollback()
+      }
+
+      // 2. Active slot Blue is Halted(InvariantViolation) (not Rebuilding): zombie Green projection MUST still fail closed!
+      assert(
+        store.saveState(
+          ReadSideProjectionState(
+            activeSlot = BlueGreenSlot.Blue,
+            lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation),
+            lastGlobalSeq = 0L
+          )
+        ) == Right(())
+      )
+      val zombieHaltedActor = testKit.spawn(ProjectionBehavior(zombieGreenProj), "zombie-green-when-blue-halted")
+      Thread.sleep(400L)
+      assert(queryStoredOffset(ds, BlueGreenSlot.Green) == None)
+      assert(store.loadStateForSlot(BlueGreenSlot.Green).map(_.lastGlobalSeq) == Right(0L))
+      assert(store.servingStatus().map(_.lifecycle) == Right(ProjectionLifecycle.Halted(HaltCause.InvariantViolation)))
+      testKit.stop(zombieHaltedActor)
+
+      // 3. Once startShadowRebuild transitions Blue -> Rebuilding, Green projection IS permitted and catches up to seq=1!
+      val (curSlot, shadowSlot, _) =
+        store.startShadowRebuild("op-z", "authorized-rebuild").fold(e => fail(s"$e"), identity)
+      assert(curSlot == BlueGreenSlot.Blue && shadowSlot == BlueGreenSlot.Green)
+      val authorizedGreenActor = testKit.spawn(ProjectionBehavior(zombieGreenProj), "authorized-green-rebuild")
+      assert(
+        pollUntil(System.nanoTime() + 10.seconds.toNanos) {
+          store.loadStateForSlot(BlueGreenSlot.Green).fold(_ => false, _.lastGlobalSeq == 1L)
+        },
+        s"Authorized Green rebuild did not advance to seq=1, state=${store.loadStateForSlot(BlueGreenSlot.Green)}"
+      )
+      assert(queryStoredOffset(ds, BlueGreenSlot.Green) == Some(1L))
+      testKit.stop(authorizedGreenActor)
+    } finally {
+      testKit.shutdownTestKit()
+      store.close()
+      ds.close()
     }
   }
 }

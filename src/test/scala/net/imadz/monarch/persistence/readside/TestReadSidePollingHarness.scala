@@ -63,6 +63,7 @@ private[readside] final class ReadSideProjectionRunner(
       marked <- extractState(
         ReadSideFold.rebuildBlueGreen(started, RebuildBlueGreenAction.MarkShadowReady(shadowHealthy))
       )
+      _ <- store.saveState(marked)
       _ <- store.commitBlueGreenSwap()
       swapped <- extractState(ReadSideFold.rebuildBlueGreen(marked, RebuildBlueGreenAction.CommitSwap))
       finalState = replayed.copy(

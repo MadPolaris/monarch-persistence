@@ -121,6 +121,7 @@ private[readside] object LotBranchReadSideHelper {
       )
       val terminal = live.copy(
         branchId = termId,
+        parentBranchId = Some(live.branchId),
         status = status,
         itemCount = items,
         amountMinor = amount,
@@ -225,7 +226,15 @@ private[readside] object LotBranchReadSideHelper {
   ): Map[BranchId, BranchView] =
     resolvedParentOpt match {
       case Some(parent) if parent.branchId != parentId =>
-        branches.removed(parent.branchId).updated(parentId, parent.copy(branchId = parentId))
+        val oldParentId = parent.branchId
+        val reparented = branches.removed(oldParentId).map { case (bid, branch) =>
+          val updatedBranch = branch.parentBranchId match {
+            case Some(p) if p == oldParentId => branch.copy(parentBranchId = Some(parentId))
+            case _ => branch
+          }
+          bid -> updatedBranch
+        }
+        reparented.updated(parentId, parent.copy(branchId = parentId))
       case _ =>
         branches
     }
@@ -242,41 +251,114 @@ private[readside] object LotBranchReadSideHelper {
       atMillis: Long,
       globalSeq: Long
   ): Map[BranchId, BranchView] = {
-    val termSources = sources.flatMap(branches.get).filter(b => b.countsTowardConservation && b.isTerminalStatus)
-    val termItems = termSources.map(_.itemCount).sum
-    val termAmt = termSources.map(_.amountMinor).sum
-    val pruned = sources.foldLeft(branches)((acc, bid) => acc.removed(bid))
+    val directConserved = sources.flatMap(branches.get).filter(_.countsTowardConservation)
+    val directTermSources = directConserved.filter(_.isTerminalStatus)
+    val directLiveSources = directConserved.filter(_.isLiveStatus)
+    val syntheticTermSources = derivedSyntheticTerminals(branches, origId, sources)
+    val allTermSources = directTermSources ++ syntheticTermSources
+    val termItems = allTermSources.map(_.itemCount).sum
+    val termAmt = allTermSources.map(_.amountMinor).sum
+    val liveItems = directLiveSources.map(_.itemCount).sum
+    val liveAmt = directLiveSources.map(_.amountMinor).sum
+    val pruned = (sources ++ syntheticTermSources.map(_.branchId)).foldLeft(branches)((acc, bid) => acc.removed(bid))
     val terminalStatus =
-      if (termSources.nonEmpty && termSources.forall(_.status == ReadSideConstants.BranchStatusFailed))
+      if (allTermSources.nonEmpty && allTermSources.forall(_.status == ReadSideConstants.BranchStatusFailed))
         ReadSideConstants.BranchStatusFailed
       else ReadSideConstants.BranchStatusCompleted
-    if (closesTerminal || (termSources.nonEmpty && termItems == items && termAmt == amount)) {
-      pruned.updated(target, makeJoinedBranch(woId, origId, target, terminalStatus, items, amount, atMillis))
-    } else if ((termItems > 0L || termAmt > 0L) && termItems <= items && termAmt <= amount) {
-      val termId = uniqueTerminalBranchId(pruned, target, atMillis, globalSeq)
-      val liveTarget = makeJoinedBranch(
+    if (
+      closesTerminal || (allTermSources.nonEmpty && liveItems == 0L && liveAmt == 0L && termItems == items && termAmt == amount)
+    ) {
+      pruned.updated(target, makeJoinedBranch(woId, origId, target, None, terminalStatus, items, amount, atMillis))
+    } else if ((termItems > 0L || termAmt > 0L) && items == liveItems && amount == liveAmt) {
+      attachJoinedTerminalSplit(
+        pruned,
         woId,
         origId,
         target,
-        ReadSideConstants.BranchStatusActive,
+        items,
+        amount,
+        terminalStatus,
+        termItems,
+        termAmt,
+        atMillis,
+        globalSeq
+      )
+    } else if ((termItems > 0L || termAmt > 0L) && termItems <= items && termAmt <= amount) {
+      attachJoinedTerminalSplit(
+        pruned,
+        woId,
+        origId,
+        target,
         items - termItems,
         amount - termAmt,
-        atMillis
+        terminalStatus,
+        termItems,
+        termAmt,
+        atMillis,
+        globalSeq
       )
-      val termBranch = makeJoinedBranch(woId, origId, termId, terminalStatus, termItems, termAmt, atMillis)
-      pruned.updated(target, liveTarget).updated(termId, termBranch)
     } else {
       pruned.updated(
         target,
-        makeJoinedBranch(woId, origId, target, ReadSideConstants.BranchStatusActive, items, amount, atMillis)
+        makeJoinedBranch(woId, origId, target, None, ReadSideConstants.BranchStatusActive, items, amount, atMillis)
       )
     }
+  }
+
+  private def derivedSyntheticTerminals(
+      branches: Map[BranchId, BranchView],
+      origId: OriginalLotId,
+      sources: Vector[BranchId]
+  ): Vector[BranchView] = {
+    val sourceSet = sources.toSet
+    val prefixes = sources.map(s => s"${s.value}${ReadSideMessages.TermBranchInfix}")
+    branches.values.collect {
+      case b
+          if b.originalLotId == origId &&
+            b.countsTowardConservation &&
+            b.isTerminalStatus &&
+            !sourceSet.contains(b.branchId) &&
+            b.branchId.value.contains(ReadSideMessages.TermBranchInfix) &&
+            (b.parentBranchId.exists(sourceSet.contains) || prefixes.exists(b.branchId.value.startsWith)) =>
+        b
+    }.toVector
+  }
+
+  private def attachJoinedTerminalSplit(
+      pruned: Map[BranchId, BranchView],
+      woId: WorkOrderId,
+      origId: OriginalLotId,
+      target: BranchId,
+      liveTargetItems: Long,
+      liveTargetAmt: Long,
+      terminalStatus: String,
+      termItems: Long,
+      termAmt: Long,
+      atMillis: Long,
+      globalSeq: Long
+  ): Map[BranchId, BranchView] = {
+    val termId = uniqueTerminalBranchId(pruned, target, atMillis, globalSeq)
+    val liveTarget =
+      makeJoinedBranch(
+        woId,
+        origId,
+        target,
+        None,
+        ReadSideConstants.BranchStatusActive,
+        liveTargetItems,
+        liveTargetAmt,
+        atMillis
+      )
+    val termBranch =
+      makeJoinedBranch(woId, origId, termId, Some(target), terminalStatus, termItems, termAmt, atMillis)
+    pruned.updated(target, liveTarget).updated(termId, termBranch)
   }
 
   private def makeJoinedBranch(
       woId: WorkOrderId,
       origId: OriginalLotId,
       branchId: BranchId,
+      parentBranchId: Option[BranchId],
       status: String,
       items: Long,
       amount: Long,
@@ -287,7 +369,7 @@ private[readside] object LotBranchReadSideHelper {
       origId,
       branchId,
       ExecutionTokenId(branchId.value),
-      None,
+      parentBranchId,
       None,
       NodeId(ReadSideMessages.JoinTargetNodeName),
       status,
