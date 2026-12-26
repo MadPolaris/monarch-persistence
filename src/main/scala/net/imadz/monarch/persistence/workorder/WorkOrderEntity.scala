@@ -58,7 +58,7 @@ object WorkOrderEntity {
             runtime.onRecoveryCompleted(state)
         }.withRetention(
           RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
-        )
+        ).withTagger(_ => Set(net.imadz.monarch.persistence.readside.MonarchProjectionTags.ReadSide))
       }
     }
 

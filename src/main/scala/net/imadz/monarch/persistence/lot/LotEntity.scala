@@ -81,7 +81,7 @@ object LotEntity {
             val _ = runtime.onRecoveryCompleted(state)
         }.withRetention(
           RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
-        )
+        ).withTagger(_ => Set(net.imadz.monarch.persistence.readside.MonarchProjectionTags.ReadSide))
       }
     }
 
@@ -1105,7 +1105,9 @@ object LotEntity {
         closesLotTerminal = closesToTerminal,
         settledAtMillis = nowMs
       )
-      val baseEvents    = Vector(fbEv) ++ holdRelEvOpt.toVector
+      // Emit hold release BEFORE FeedbackSettled so no downstream consumer (including monarch-readside I-1/I-9
+      // validation) ever observes activeHolds on a Terminal Lot or a post-Terminal event.
+      val baseEvents    = holdRelEvOpt.toVector ++ Vector(fbEv)
       val drainsPending = shouldDrainPendingAfterDisposition(state, closesToTerminal, holdRelEvOpt, clearsLastBiz, runnableAfter, hasPendingDrain)
       val (events, primary) =
         if (drainsPending) {

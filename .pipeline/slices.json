@@ -421,12 +421,12 @@
       "code",
       "harden"
     ],
-    "title": "monarch-readside Projection Engine, I-1..I-10 Invariant Validator & SQLite WAL Store SPI (W2b2-T2 Core)",
+    "title": "monarch-readside Akka Projection JDBC Engine, I-1..I-10 Invariant Validator & H2/PostgreSQL Store SPI (W2b2-T2 Core)",
     "status": "pending",
     "depends_on": [
       "W2b2-00"
     ],
-    "slice_spec": "ReadSideProjection*Spec",
+    "slice_spec": "*ReadSideProjection*Spec *JdbcReadSideStoreSpec *MonarchJdbcProjectionSpec",
     "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSideProjection",
     "reqs": [
       "REQ-1.2",
@@ -448,7 +448,10 @@
       "R-14",
       "R-15",
       "R-17",
-      "R-18"
+      "R-18",
+      "R-21",
+      "R-22",
+      "R-23"
     ],
     "ears_files": [
       "wave_2b2/readside_projection_fold_read_tables.ears",
@@ -458,18 +461,23 @@
       "wave_2b2/readside_projection_validate_invariants.ears"
     ],
     "target_files": [
+      "src/main/resources/jdbc-persistence-reference.conf",
+      "src/main/scala/net/imadz/monarch/persistence/readside/MonarchProjectionTags.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ProjectionEnvelope.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/InvariantValidator.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideStoreSpi.scala",
-      "src/main/scala/net/imadz/monarch/persistence/readside/SqliteReadSideStore.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/JdbcReadSideSchema.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/JdbcReadSideStore.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/MonarchJdbcProjection.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/JournalEnvelopeAdapter.scala",
       "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideProjectionSpec.scala",
-      "src/test/scala/net/imadz/monarch/persistence/readside/SqliteReadSideStoreSpec.scala"
+      "src/test/scala/net/imadz/monarch/persistence/readside/JdbcReadSideStoreSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/MonarchJdbcProjectionSpec.scala"
     ],
-    "ears_focus": "ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE & SEQUENCE_GAP fail-closed halt, 63-event pure fold into 4 read tables + TimelineView(30d configurable) + InvariantViolationView + SplitMergeEdge/BranchView, independent I-1..I-10 validator, SQLite WAL SPI with atomic blue-green file switch rebuild.",
-    "slice_start_sha": null,
+    "ears_focus": "Akka Persistence JDBC 5.1.0 + Akka Projection JDBC 1.2.5 (exactlyOnce) over H2 (PostgreSQL mode) & PostgreSQL via HikariCP; ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE & SEQUENCE_GAP fail-closed halt, 63-event pure fold into 4 read tables + TimelineView(30d configurable) + InvariantViolationView + SplitMergeEdge/BranchView, independent I-1..I-10 validator, ACID Blue-Green slot rebuild, and real write-side -> JdbcReadJournal -> JdbcProjection.exactlyOnce -> H2 E2E verification.",
+    "slice_start_sha": "5e0ab24",
     "completed_stages": [],
     "approved_gates": [],
     "pending_human_gate": null,
@@ -478,8 +486,28 @@
     "last_commit": null,
     "blocked_reason": null,
     "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "worker_sessions": {
+      "code": "21f08056-1ace-46d4-82ad-c52f490cc8de"
+    },
+    "worker_session_usage": {
+      "f01e52d2-112a-461d-bfbd-574cfcbe1005": {
+        "input_tokens": 881725,
+        "output_tokens": 96940,
+        "thinking_tokens": 36414,
+        "cache_read_tokens": 12471577,
+        "total_tokens": 978665
+      },
+      "21f08056-1ace-46d4-82ad-c52f490cc8de": {
+        "input_tokens": 194225,
+        "output_tokens": 15902,
+        "thinking_tokens": 9937,
+        "cache_read_tokens": 2449977,
+        "total_tokens": 210127
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0
+    }
   },
   {
     "id": "W2b2-02",

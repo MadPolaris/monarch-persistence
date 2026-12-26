@@ -49,6 +49,8 @@ ThisBuild / sonatypeCredentialHost := "central.sonatype.com"
 // push a tag like v0.2 to release that version. Lockstep with the family.
 
 val akkaVersion = "2.6.20"
+val akkaPersistenceJdbcVersion = "5.1.0"
+val akkaProjectionVersion = "1.2.5"
 
 mimaPreviousArtifacts := Set("net.imadz" %% "monarch-persistence" % "0.2")
 
@@ -81,12 +83,21 @@ libraryDependencies ++= Seq(
   "net.imadz" %% "monarch-core" % sys.props.getOrElse("monarch.core.version", "0.3.0+10-f045917d-SNAPSHOT"),
   "com.typesafe.akka" %% "akka-actor-typed" % akkaVersion,
   "com.typesafe.akka" %% "akka-persistence-typed" % akkaVersion,
+  "com.typesafe.akka" %% "akka-persistence-query" % akkaVersion,
+  "com.typesafe.akka" %% "akka-stream" % akkaVersion,
   "com.typesafe.akka" %% "akka-serialization-jackson" % akkaVersion,
   "com.typesafe.akka" %% "akka-cluster-sharding-typed" % akkaVersion,
-  "org.xerial" % "sqlite-jdbc" % "3.46.1.3",
+  "com.lightbend.akka" %% "akka-persistence-jdbc" % akkaPersistenceJdbcVersion,
+  "com.lightbend.akka" %% "akka-projection-eventsourced" % akkaProjectionVersion,
+  "com.lightbend.akka" %% "akka-projection-jdbc" % akkaProjectionVersion,
+  "com.h2database" % "h2" % "2.2.224",
+  "org.postgresql" % "postgresql" % "42.7.3",
+  "com.zaxxer" % "HikariCP" % "5.1.0",
   "com.typesafe.play" %% "play-json" % "2.9.4",
   "com.typesafe.akka" %% "akka-actor-testkit-typed" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-persistence-testkit" % akkaVersion % Test,
+  "com.typesafe.akka" %% "akka-stream-testkit" % akkaVersion % Test,
+  "com.lightbend.akka" %% "akka-projection-testkit" % akkaProjectionVersion % Test,
   "org.scalatest" %% "scalatest" % "3.2.18" % Test,
   "ch.qos.logback" % "logback-classic" % "1.2.13" % Test
 )

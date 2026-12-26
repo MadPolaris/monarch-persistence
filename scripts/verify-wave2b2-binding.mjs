@@ -295,7 +295,22 @@ function checkBuildSbtAlignment(binding) {
   if (!pbMatch || pbMatch[1] !== stack.scalaPB) {
     fail("BINDING_SCALAPB_VERSION_MISMATCH", `binding.runtimeStack.scalaPB='${stack.scalaPB}' != build.sbt '${pbMatch?.[1]}'`);
   }
-  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, scalaPB=${stack.scalaPB})`);
+  if (stack.akkaPersistenceJdbc) {
+    const jdbcMatch = sbt.match(/val\s+akkaPersistenceJdbcVersion\s*=\s*"([^"]+)"/);
+    if (!jdbcMatch || jdbcMatch[1] !== stack.akkaPersistenceJdbc || !sbt.includes('"akka-persistence-jdbc"')) {
+      fail("BINDING_AKKA_PERSISTENCE_JDBC_MISMATCH", `binding requires akka-persistence-jdbc ${stack.akkaPersistenceJdbc} in build.sbt`);
+    }
+  }
+  if (stack.akkaProjectionJdbc) {
+    const projMatch = sbt.match(/val\s+akkaProjectionVersion\s*=\s*"([^"]+)"/);
+    if (!projMatch || projMatch[1] !== stack.akkaProjectionJdbc || !sbt.includes('"akka-projection-jdbc"')) {
+      fail("BINDING_AKKA_PROJECTION_JDBC_MISMATCH", `binding requires akka-projection-jdbc ${stack.akkaProjectionJdbc} in build.sbt`);
+    }
+  }
+  if (/sqlite-jdbc/i.test(sbt)) {
+    fail("BINDING_RETIRED_SQLITE_DEPENDENCY", "sqlite-jdbc MUST be removed from build.sbt (replaced by Akka Persistence/Projection JDBC over H2/PostgreSQL)");
+  }
+  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, akkaPersistenceJdbc=${stack.akkaPersistenceJdbc}, akkaProjectionJdbc=${stack.akkaProjectionJdbc}, scalaPB=${stack.scalaPB})`);
 }
 
 function checkCodeAssemblyParity(binding) {
@@ -309,12 +324,18 @@ function checkCodeAssemblyParity(binding) {
     }
   } else {
     const combined = scalaFiles.map((f) => f.text).join("\n");
-    // 1. SQLite WAL mode check (Rule 21: typed SQLiteConfig.JournalMode.WAL via setJournalMode, zero hardcoded PRAGMA string)
-    const hasTypedWal = /setJournalMode\s*\(/.test(combined) && /JournalMode\.WAL\b/.test(combined);
-    if (binding.readside?.store?.dialect === "sqlite-wal" && !hasTypedWal) {
+    // 1. Akka Projection JDBC + H2/PostgreSQL wiring check (zero retired SQLite code)
+    if (/\bsqlite\b/i.test(combined)) {
       fail(
-        "BINDING_SQLITE_WAL_MISSING",
-        "binding declares sqlite-wal, but no typed SQLiteConfig setJournalMode(...JournalMode.WAL) found in readside Scala code"
+        "BINDING_RETIRED_SQLITE_CODE",
+        "Retired SQLite reference detected in readside Scala sources; use Akka Projection JDBC + JdbcReadSideStore (H2/PostgreSQL)"
+      );
+    }
+    const hasAkkaProjectionJdbc = /JdbcProjection\.exactlyOnce/.test(combined) && /EventSourcedProvider\.eventsByTag/.test(combined);
+    if ((binding.readside?.store?.dialect === "h2-jdbc" || binding.readside?.store?.dialect === "postgresql") && !hasAkkaProjectionJdbc) {
+      fail(
+        "BINDING_AKKA_PROJECTION_JDBC_MISSING",
+        "binding declares h2-jdbc/postgresql, but no JdbcProjection.exactlyOnce + EventSourcedProvider.eventsByTag found in readside Scala code"
       );
     }
     // 2. SPI source files declared in spiSeamBindings exist
