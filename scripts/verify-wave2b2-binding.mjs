@@ -295,15 +295,20 @@ function checkJournalAndReferenceCheck(binding) {
   if (!rc.frameworkOwnershipBoundary || typeof rc.frameworkOwnershipBoundary.handlerResponsibility !== "string" || typeof rc.frameworkOwnershipBoundary.frameworkResponsibility !== "string") {
     fail("BINDING_REFCHECK_FRAMEWORK_OWNERSHIP", "referenceCheck.frameworkOwnershipBoundary must explicitly lock R-24 handlerResponsibility vs frameworkResponsibility");
   }
+  const exemplarIds = new Set();
   if (!Array.isArray(rc.goldenExemplars) || rc.goldenExemplars.length === 0) {
     fail("BINDING_REFCHECK_EXEMPLARS_MISSING", "referenceCheck.goldenExemplars must point to existing single-source golden references");
   } else {
     for (const ex of rc.goldenExemplars) {
+      if (ex.id) exemplarIds.add(ex.id);
       const target = path.resolve(PERSISTENCE_ROOT, ex.path);
       if (!fs.existsSync(target)) {
         fail("BINDING_EXEMPLAR_PATH_MISSING", `referenceCheck.goldenExemplars '${ex.id}' path does not exist: ${ex.path}`);
       }
     }
+  }
+  if (!Array.isArray(rc.registeredCompileLibraries) || rc.registeredCompileLibraries.length === 0) {
+    fail("BINDING_REGISTERED_LIBS_MISSING", "referenceCheck.registeredCompileLibraries[] is required to fail-closed on unregistered build.sbt dependencies (R-25)");
   }
   if (!Array.isArray(rc.enforcedDecisions) || rc.enforcedDecisions.length < 3) {
     fail("BINDING_REFCHECK_DECISIONS_MISSING", "referenceCheck.enforcedDecisions[] with checkerId pointers is required (fail-closed)");
@@ -311,6 +316,12 @@ function checkJournalAndReferenceCheck(binding) {
     for (const dec of rc.enforcedDecisions) {
       if (!dec.id || !dec.decision || !Array.isArray(dec.rulesOut) || !dec.checkerId) {
         fail("BINDING_DECISION_MALFORMED", `enforcedDecisions entry missing id/decision/rulesOut/checkerId: ${JSON.stringify(dec)}`);
+      }
+      if (!Array.isArray(dec.candidatesInspected) || dec.candidatesInspected.length === 0 || !dec.handwrittenScopeCap || !dec.exemplarRef || !exemplarIds.has(dec.exemplarRef)) {
+        fail(
+          "BINDING_DECISION_MISSING_SELECTION_FIELDS",
+          `enforcedDecision '${dec.id}' must declare candidatesInspected[], handwrittenScopeCap, and a valid exemplarRef in goldenExemplars[] (R-25)`
+        );
       }
     }
   }
@@ -562,7 +573,24 @@ function checkBuildSbtAlignment(binding) {
   if (/sqlite-jdbc/i.test(sbt)) {
     fail("BINDING_RETIRED_SQLITE_DEPENDENCY", "sqlite-jdbc MUST be removed from build.sbt (replaced by Akka Persistence/Projection JDBC over PostgreSQL/H2)");
   }
-  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, pg=${stack.postgresqlDriver}, hikari=${stack.hikariCp}, testcontainers=${stack.testcontainersPostgres})`);
+  // R-25: fail-closed if ANY Compile-scope library in root build.sbt libraryDependencies is unregistered in referenceCheck.registeredCompileLibraries
+  const registeredLibs = new Set(binding.referenceCheck?.registeredCompileLibraries ?? []);
+  const rootDepsIdx = sbt.lastIndexOf("libraryDependencies ++=");
+  if (rootDepsIdx >= 0 && registeredLibs.size > 0) {
+    const rootDepsBlock = sbt.slice(rootDepsIdx);
+    const depLines = rootDepsBlock.split(/\r?\n/);
+    for (const line of depLines) {
+      if (/%\s*Test\b/.test(line)) continue;
+      const m = line.match(/"[^"]+"\s*%{1,2}\s*"([^"]+)"\s*%/);
+      if (m && !registeredLibs.has(m[1])) {
+        fail(
+          "BINDING_UNREGISTERED_COMPILE_DEPENDENCY",
+          `Unregistered Compile dependency '${m[1]}' found in build.sbt! Per R-25, communicate with Barry first and register it in wave_2b2.runtime-binding.json#referenceCheck.registeredCompileLibraries.`
+        );
+      }
+    }
+  }
+  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, pg=${stack.postgresqlDriver}, hikari=${stack.hikariCp}, testcontainers=${stack.testcontainersPostgres}, ${registeredLibs.size} registered Compile libs)`);
 }
 
 function isGapExplicitlyRegistered(binding, artifactRelPath) {
