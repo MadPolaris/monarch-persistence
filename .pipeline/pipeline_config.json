@@ -188,7 +188,7 @@
       }
     },
     "readside-backend": {
-      "description": "Wave 2b2 monarch-readside projection fold, invariants I-1..I-10, SQLite WAL & read-only REST/SSE API",
+      "description": "Wave 2b2 monarch-readside projection fold, invariants I-1..I-10, Akka Persistence/Projection JDBC (PostgreSQL prod / H2 fast local) & read-only REST/SSE API",
       "stages": {
         "specify": {
           "worker_prompt": ".pipeline/prompts/specifier.md",

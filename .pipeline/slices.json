@@ -426,7 +426,7 @@
     "depends_on": [
       "W2b2-00"
     ],
-    "slice_spec": "*ReadSideProjection*Spec *JdbcReadSideStoreSpec *MonarchJdbcProjectionSpec",
+    "slice_spec": "ReadSideProjection*Spec *JdbcReadSideStoreSpec *MonarchJdbcProjectionSpec *PostgresJdbcProjectionSpec",
     "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSideProjection",
     "reqs": [
       "REQ-1.2",
@@ -461,6 +461,10 @@
       "wave_2b2/readside_projection_validate_invariants.ears"
     ],
     "target_files": [
+      "db/migrations/001_create_schemas.sql",
+      "db/migrations/002_akka_persistence_jdbc_5_1_0_pg.sql",
+      "db/migrations/003_akka_projection_jdbc_1_2_5_pg.sql",
+      "db/migrations/004_monarch_readside_tables_pg.sql",
       "src/main/resources/jdbc-persistence-reference.conf",
       "src/main/scala/net/imadz/monarch/persistence/readside/MonarchProjectionTags.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ProjectionEnvelope.scala",
@@ -474,9 +478,10 @@
       "src/main/scala/net/imadz/monarch/persistence/readside/JournalEnvelopeAdapter.scala",
       "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideProjectionSpec.scala",
       "src/test/scala/net/imadz/monarch/persistence/readside/JdbcReadSideStoreSpec.scala",
-      "src/test/scala/net/imadz/monarch/persistence/readside/MonarchJdbcProjectionSpec.scala"
+      "src/test/scala/net/imadz/monarch/persistence/readside/MonarchJdbcProjectionSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/PostgresJdbcProjectionSpec.scala"
     ],
-    "ears_focus": "Akka Persistence JDBC 5.1.0 + Akka Projection JDBC 1.2.5 (exactlyOnce) over H2 (PostgreSQL mode) & PostgreSQL via HikariCP; ProjectionEnvelope continuity/idempotency, UNKNOWN_EVENT_TYPE & SEQUENCE_GAP fail-closed halt, 63-event pure fold into 4 read tables + TimelineView(30d configurable) + InvariantViolationView + SplitMergeEdge/BranchView, independent I-1..I-10 validator, ACID Blue-Green slot rebuild, and real write-side -> JdbcReadJournal -> JdbcProjection.exactlyOnce -> H2 E2E verification.",
+    "ears_focus": "Akka Persistence JDBC 5.1.0 + Akka Projection JDBC 1.2.5 (exactlyOnce) over PostgreSQL 16 (production default, dual schema monarch_journal/monarch_readside, pre-provisioned migrations 001..004, HikariCP pool isolation) & H2 (MODE=PostgreSQL local/fast test profile); single Akka Sequence(ordering) watermark, sole production MonarchJdbcProjection.exactlyOnce path, 63-event pure fold, independent I-1..I-10 validator, ACID Blue-Green slot rebuild with honest servingStatus, real PostgreSQL 16 Testcontainers E2E + atomic rollback & Blue-Green negative probes.",
     "slice_start_sha": "5e0ab24",
     "completed_stages": [],
     "approved_gates": [],
