@@ -140,14 +140,14 @@ final class MonarchJdbcProjectionHandler(
       conn: Connection,
       current: ReadSideProjectionState,
       envelope: EventEnvelope[AnyRef]
-  ): Either[HandlerFailure, Unit] = {
-    val seeded = seedAreaCapacities(current, envelope.timestamp)
+  ): Either[HandlerFailure, Unit] =
     MonarchJdbcProjection
-      .adaptEventEnvelope(seeded, envelope)
+      .adaptEventEnvelope(current, envelope)
       .left
       .map(HandlerFailure.RollbackOnly.apply)
       .flatMap { adapted =>
-        foldAndValidate(seeded, adapted, envelope.timestamp).flatMap { nextState =>
+        val seeded = seedAreaCapacities(current, adapted.occurredAtMillis)
+        foldAndValidate(seeded, adapted, adapted.occurredAtMillis).flatMap { nextState =>
           val appendedTimeline = nextState.timeline.drop(seeded.timeline.size)
           store
             .saveFoldedEventForSlotInConnection(conn, targetSlot, nextState, appendedTimeline)
@@ -161,7 +161,6 @@ final class MonarchJdbcProjectionHandler(
             .map(HandlerFailure.RollbackOnly.apply)
         }
       }
-  }
 
   private def foldAndValidate(
       seeded: ReadSideProjectionState,
@@ -252,6 +251,16 @@ final class MonarchJdbcProjectionHandler(
   */
 object MonarchJdbcProjection {
   val DefaultProjectionName: String = "monarch-readside-projection"
+
+  /** Production startup `WatermarkRecovery` step wired directly to `ReadSideFold.onRecoveryCompleted` (`R-20` /
+    * `R-24`): discards any incomplete shadow slot left behind by a mid-rebuild crash and preserves `Halted`
+    * fail-closed.
+    */
+  def recoverOnStartup(
+      store: JdbcReadSideStore,
+      journalHasLag: Boolean = true
+  ): Either[RejectCode, ReadSideProjectionState] =
+    store.recoverOnStartup(journalHasLag)
 
   /** Slot-isolated `ProjectionId` so Blue and Green slots never share or race on `akka_projection_offset_store`. */
   def projectionId(

@@ -100,7 +100,7 @@ private[readside] object InvariantCheckRules {
     }
 
   private def hasTerminalUnsettledWork(lot: LotView): Boolean =
-    lot.activeProcessBatches.nonEmpty ||
+    lot.activeProcessBatches.exists(_.countsTowardConservation) ||
       lot.pendingBreakpoints.nonEmpty ||
       lot.activeHolds.nonEmpty ||
       lot.awaitingToken ||

@@ -455,6 +455,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       assert(pgUnit.externalTicketRef == Some("tkt-pg-1"))
       assert(st.groupingLoadCount == 1L)
       assert(st.splitMergeEdges.head.fromIds == Vector(fx.pb1.value, fx.pb2.value))
+      assert(st.splitMergeEdges.head.originalLotId == fx.origLotId)
+      val (lotEdges, _) = queryStore.listBranchesByLot(fx.origLotId, 50, 0).fold(e => fail(s"$e"), identity)
+      assert(lotEdges.exists(e => e.edgeKind == SplitMergeEdgeKind.GroupingLoad && e.originalLotId == fx.origLotId))
       assert(InvariantValidator.findFirstBreach(st).isEmpty)
 
       // Restart idempotency on real PostgreSQL

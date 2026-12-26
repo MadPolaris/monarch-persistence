@@ -742,6 +742,52 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
   }
 
   test(
+    "JdbcReadSideStore abortShadowRebuild & MonarchJdbcProjection.recoverOnStartup preserve sticky Halted (R-20) and discard incomplete shadow"
+  ) {
+    val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-recovery-")
+    val url = h2FileUrl(tmpDir)
+    val settings = defaultSettings()
+    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    try {
+      val base = buildRichSentinelState(witnessBreachFlags = false)
+      assert(store.saveState(base) == Right(()))
+
+      // 1. abortShadowRebuild when NOT Rebuilding MUST reject fail-closed
+      assert(
+        store.abortShadowRebuild(BlueGreenSlot.Blue) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+      )
+
+      // 2. Rebuild started from Halted(InvariantViolation): abortShadowRebuild MUST restore sticky Halted (never Running!)
+      assert(
+        store.saveState(base.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))) == Right(())
+      )
+      val (oldSlot1, shadow1, _) =
+        store.startShadowRebuild("op-sre", "recover-from-halt").fold(e => fail(s"$e"), identity)
+      assert(oldSlot1 == BlueGreenSlot.Blue && shadow1 == BlueGreenSlot.Green)
+      assert(store.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 99L)) == Right(()))
+
+      val aborted = store.abortShadowRebuild(BlueGreenSlot.Blue).fold(e => fail(s"$e"), identity)
+      assert(aborted.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+      assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Halted(HaltCause.InvariantViolation)))
+      assert(store.loadStateForSlot(BlueGreenSlot.Green).map(_.lastGlobalSeq) == Right(0L))
+
+      // 3. Simulated crash mid-rebuild from Running: MonarchJdbcProjection.recoverOnStartup discards shadow & restores Running
+      assert(store.saveState(base.copy(lifecycle = ProjectionLifecycle.Running)) == Right(()))
+      assert(store.startShadowRebuild("op-sre", "crash-mid-rebuild").fold(_ => false, _ => true))
+      assert(store.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 88L)) == Right(()))
+
+      val recovered =
+        MonarchJdbcProjection.recoverOnStartup(store, journalHasLag = true).fold(e => fail(s"$e"), identity)
+      assert(recovered.lifecycle == ProjectionLifecycle.Running)
+      assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Running))
+      assert(store.loadStateForSlot(BlueGreenSlot.Green).map(_.lastGlobalSeq) == Right(0L))
+    } finally {
+      store.close()
+    }
+  }
+
+  test(
     "JdbcReadSideStore round-trips Halted & Rebuilding(Some(cause), Ready, op, reason) metadata across reopen and runner.recover() preserves Halted (R-11 / R-20)"
   ) {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-lifecycle-rt-")

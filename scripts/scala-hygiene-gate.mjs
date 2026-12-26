@@ -10,6 +10,8 @@
  *     4. HYGIENE_PRAGMA_HARDCODE                   - Hardcoded PRAGMA journal_mode/synchronous/busy_timeout literals in Scala code (Rule 21)
  *     5. HYGIENE_FABRICATED_MAX_DEFAULT            - Fabricated Long.MaxValue/Int.MaxValue fallbacks or silent identityHandler unknown-event pass-through (Rules 7, 10)
  *     6. HYGIENE_PROJECTION_FRAMEWORK_FIGHT        - Fighting Akka Projection JDBC ownership (R-24): manual DML on akka_projection_offset_store/management, manual session.commit/rollback/close inside JdbcHandler, hand-rolled currentEventsByTag replay in readside/, or JVM ReentrantLock / AtomicReference[BlueGreenSlot] crutches in readside/
+ *     7. HYGIENE_DISCARDED_SIDE_EFFECT_RESULT      - Silently discarding Either/store write results via `val _ = store.(save|discard|persist|abort|clear)...` in readside/ (Rule 8)
+ *     8. HYGIENE_SILENT_SLOT_FALLBACK              - Silently masking DB/closed/corrupt active_slot errors via `.getOrElse(BlueGreenSlot.` in readside/ (Rule 8 / R-21)
  *
  *   Brownfield-ratcheted rules (0 new violations above baseline; 0 tolerance in readside/ & new files):
  *     6. HYGIENE_MAGIC_NUMBER                      - Bare numeric literals (excluding 0, 1, -1) outside val constant declarations (Rule 21)
@@ -35,6 +37,8 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_PRAGMA_HARDCODE",
   "HYGIENE_FABRICATED_MAX_DEFAULT",
   "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
+  "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT",
+  "HYGIENE_SILENT_SLOT_FALLBACK",
 ]);
 
 const RULES = [
@@ -47,6 +51,8 @@ const RULES = [
   "HYGIENE_PRAGMA_HARDCODE",
   "HYGIENE_FABRICATED_MAX_DEFAULT",
   "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
+  "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT",
+  "HYGIENE_SILENT_SLOT_FALLBACK",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_SWALLOWED_ERROR",
   "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
@@ -155,6 +161,8 @@ const OFFSET_STORE_DML_RE = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:[a-zA
 const HANDLER_SESSION_TX_RE = /\bsession\.(?:commit|rollback|close)\s*\(\s*\)/;
 const HAND_ROLLED_REPLAY_RE = /\.currentEventsByTag\s*\(/;
 const READSIDE_JVM_CONCURRENCY_CRUTCH_RE = /\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/;
+const DISCARDED_SIDE_EFFECT_RE = /\bval\s+_\s*=\s*[A-Za-z0-9_.]+\.(?:save|discard|persist|abort|clear|commit|write)[A-Za-z0-9_]*\s*\(/;
+const SILENT_SLOT_FALLBACK_RE = /\.getOrElse\s*\(\s*BlueGreenSlot\./;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -289,6 +297,24 @@ function scanFile(filePath, repoRoot) {
         file: rel,
         line: lineNo,
         rule: "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // Rule 8 (ZERO TOLERANCE in readside/): never discard Either/store persistence results or mask active_slot errors
+    if (isReadSideFile && DISCARDED_SIDE_EFFECT_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+    if (isReadSideFile && SILENT_SLOT_FALLBACK_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_SILENT_SLOT_FALLBACK",
         excerpt: raw.trim().slice(0, 120),
       });
     }

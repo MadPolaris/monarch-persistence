@@ -276,27 +276,56 @@ final class JdbcReadSideStore private (
       }
     }
 
-  /** Aborts an in-progress shadow rebuild cleanly (only if `expectedActiveSlot` is still active in DB), clearing the
-    * shadow slot and restoring the live slot's previous lifecycle without touching timeline rows.
+  /** Aborts an in-progress shadow rebuild fail-closed (only when `expectedActiveSlot` is still active and in
+    * `Rebuilding`), deriving the restored lifecycle strictly from `ReadSideFold.onRecoveryCompleted` (so `Halted`
+    * causes remain sticky per `R-20`) and clearing the shadow slot in ONE ACID transaction.
     */
-  def abortShadowRebuild(
-      expectedActiveSlot: BlueGreenSlot,
-      previousLifecycle: ProjectionLifecycle
-  ): Either[RejectCode, Unit] =
+  def abortShadowRebuild(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
     withWriteTransaction { conn =>
       for {
         current <- loadActiveSlotForUpdate(conn)
         _ <- if (current == expectedActiveSlot) Right(()) else Left(StoreErr)
         currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        _ <- persistFoldedEventForSlot(
-          conn,
-          current,
-          currentState.copy(lifecycle = previousLifecycle),
-          Vector.empty,
-          settings.maxTokenAuditRetained
-        )
+        _ <- currentState.lifecycle match {
+          case ProjectionLifecycle.Rebuilding(_, _, _, _) => Right(())
+          case _ => Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+        }
+        recovered <- applyRecoveryTransition(currentState, journalHasLag = true)
+        _ <- persistFoldedEventForSlot(conn, current, recovered, Vector.empty, settings.maxTokenAuditRetained)
         _ <- clearSlotTables(conn, current.opposite)
-      } yield ()
+      } yield recovered
+    }
+
+  /** Production startup `WatermarkRecovery` (`wave_2b2.runtime-binding.json#process.startupOrder` step 2): runs
+    * `ReadSideFold.onRecoveryCompleted` inside ONE ACID transaction, discarding any incomplete shadow slot on
+    * crash-mid-rebuild and restoring `Running` or sticky `Halted(cause)` fail-closed.
+    */
+  def recoverOnStartup(journalHasLag: Boolean): Either[RejectCode, ReadSideProjectionState] =
+    withWriteTransaction { conn =>
+      for {
+        current <- loadActiveSlotForUpdate(conn)
+        currentState <- loadStateForSlot(conn, current, includeTimeline = false)
+        wasRebuilding = currentState.lifecycle match {
+          case ProjectionLifecycle.Rebuilding(_, _, _, _) => true
+          case _ => false
+        }
+        recovered <- applyRecoveryTransition(currentState, journalHasLag)
+        _ <-
+          if (wasRebuilding || recovered != currentState)
+            persistFoldedEventForSlot(conn, current, recovered, Vector.empty, settings.maxTokenAuditRetained)
+          else Right(())
+        _ <- if (wasRebuilding) clearSlotTables(conn, current.opposite) else Right(())
+      } yield recovered
+    }
+
+  private def applyRecoveryTransition(
+      currentState: ReadSideProjectionState,
+      journalHasLag: Boolean
+  ): Either[RejectCode, ReadSideProjectionState] =
+    ReadSideFold.onRecoveryCompleted(currentState, journalHasLag) match {
+      case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
+      case ProjectionOutcome.SucceededEmpty(next) => Right(next)
+      case ProjectionOutcome.Rejected(code) => Left(code)
     }
 
   override def writeShadowState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
@@ -435,18 +464,18 @@ final class JdbcReadSideStore private (
       slot: BlueGreenSlot,
       includeTimeline: Boolean
   ): Either[RejectCode, ReadSideProjectionState] = {
-    val slotParam = Vector(SqlParam.Str(slot.name))
+    val sp = Vector(SqlParam.Str(slot.name))
     for {
       metaOpt <- loadMetaRow(conn, slot)
       wos <- queryJsonList[WorkOrderView](
         conn,
         "SELECT payload_json FROM monarch_rs_work_order_view WHERE slot_name = ? ORDER BY work_order_id ASC",
-        slotParam
+        sp
       )
       lots <- queryJsonList[LotView](
         conn,
         "SELECT payload_json FROM monarch_rs_lot_view WHERE slot_name = ? ORDER BY original_lot_id ASC",
-        slotParam
+        sp
       )
       cpOpt <- queryOptionalJson[ControlPlaneView](
         conn,
@@ -456,45 +485,43 @@ final class JdbcReadSideStore private (
       areas <- queryJsonList[EquipmentAreaView](
         conn,
         "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE slot_name = ? ORDER BY area_id ASC",
-        slotParam
+        sp
       )
       timeline <-
         if (includeTimeline)
           queryJsonList[TimelineView](
             conn,
             "SELECT payload_json FROM monarch_rs_timeline_view WHERE slot_name = ? ORDER BY global_seq ASC, entry_idx ASC",
-            slotParam
+            sp
           )
         else Right(Vector.empty)
       violations <- queryJsonList[InvariantViolationView](
         conn,
         "SELECT payload_json FROM monarch_rs_invariant_violation_view WHERE slot_name = ? ORDER BY global_seq ASC, violation_id ASC",
-        slotParam
+        sp
       )
       edges <- queryJsonList[SplitMergeEdge](
         conn,
         "SELECT payload_json FROM monarch_rs_split_merge_edge WHERE slot_name = ? ORDER BY global_seq ASC, edge_id ASC",
-        slotParam
+        sp
       )
       branches <- queryJsonList[BranchView](
         conn,
         "SELECT payload_json FROM monarch_rs_branch_view WHERE slot_name = ? ORDER BY branch_id ASC",
-        slotParam
+        sp
       )
-    } yield {
-      val base = metaOpt.getOrElse(ReadSideProjectionState(activeSlot = slot))
-      val cp = cpOpt.getOrElse(ControlPlaneView.Empty)
-      base.copy(
+    } yield metaOpt
+      .getOrElse(ReadSideProjectionState(activeSlot = slot))
+      .copy(
         workOrders = wos.map(w => w.workOrderId -> w).toMap,
         lots = lots.map(l => l.originalLotId -> l).toMap,
-        controlPlane = cp,
+        controlPlane = cpOpt.getOrElse(ControlPlaneView.Empty),
         areas = areas.map(a => a.areaId -> a).toMap,
         timeline = timeline,
         violations = violations,
         splitMergeEdges = edges,
         branches = branches.map(b => b.branchId -> b).toMap
       )
-    }
   }
 }
 

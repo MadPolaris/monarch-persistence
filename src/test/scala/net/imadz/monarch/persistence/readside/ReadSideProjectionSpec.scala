@@ -3564,21 +3564,22 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         .map(_.invariantCode) == Some(ReadSideConstants.InvariantI1)
     )
 
-    // 3. Orphaned non-conservation side branch in activeProcessBatches -> I-1 breach (R-18)
-    val sidePb = ProcessBatchRow(
-      ProcessBatchId("pb-side-orphan"),
+    // 3. Orphaned conserved batch in activeProcessBatches -> I-1 breach (matches LotState.inFlightBatches 1:1;
+    //    non-conservation Fork side-branch drains are not tracked in LotState.inFlightBatches, verified in Regression 18)
+    val conservedPb = ProcessBatchRow(
+      ProcessBatchId("pb-conserved-orphan"),
       NodeA,
       None,
       4L,
       400L,
       ExecTok,
       isDecisionPoint = false,
-      countsTowardConservation = false
+      countsTowardConservation = true
     )
-    val orphanSidePbLot = termLotBase.copy(activeProcessBatches = Vector(sidePb))
+    val orphanConservedPbLot = termLotBase.copy(activeProcessBatches = Vector(conservedPb))
     assert(
       InvariantValidator
-        .findFirstBreach(cleanBase.copy(lots = cleanBase.lots.updated(origId, orphanSidePbLot)))
+        .findFirstBreach(cleanBase.copy(lots = cleanBase.lots.updated(origId, orphanConservedPbLot)))
         .map(_.invariantCode) == Some(ReadSideConstants.InvariantI1)
     )
 
@@ -10323,9 +10324,46 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       case ProjectionOutcome.Transitioned(_, _, next) => next
       case ProjectionOutcome.Rejected(c) => fail(s"Unexpected reject on prematureClose: $c")
     }
-    // Unsettled side-branch pbSide MUST NOT be silently dropped on terminal close -> I-1 MUST halt!
+    // 1a. Real LotEntity Fork side-branch drain (countsTowardConservation = false) is never tracked in LotState.inFlightBatches,
+    //     so primary terminal close while pbSide exists MUST pass I-1 cleanly; an unsettled CONSERVED batch MUST halt I-1!
     assert(st4.lots(OrigLotId).activeProcessBatches.map(_.processBatchId) == Vector(pbSide))
-    assert(InvariantValidator.findFirstBreach(st4).map(_.invariantCode) == Some(ReadSideConstants.InvariantI1))
+    assert(InvariantValidator.findFirstBreach(st4) == None)
+
+    val pbMain2 = ProcessBatchId("pb-reg18-main-unsettled")
+    val dispConservedUnsettled = JournalEnvelopeAdapter.fromLotEvent(
+      4L,
+      "lot-reg18",
+      4L,
+      WoId,
+      OrigLotId,
+      LotEvent.ProcessBatchDispatched(
+        pbMain2,
+        NodeA,
+        ExecTok,
+        1L,
+        100L,
+        isDecisionPoint = false,
+        countsTowardConservation = true,
+        BaseTs + 4L
+      )
+    )
+    val stConservedBreach = Vector(dispConservedUnsettled, prematureClose.copy(globalSeq = 5L, sequenceNr = 5L))
+      .foldLeft(st3) { (acc, env) =>
+        ReadSideFold.ingestEnvelope(acc, env) match {
+          case ProjectionOutcome.SucceededEmpty(next) => next
+          case ProjectionOutcome.Transitioned(_, _, next) => next
+          case ProjectionOutcome.Rejected(c) => fail(s"Unexpected reject: $c")
+        }
+      }
+    assert(
+      InvariantValidator.findFirstBreach(stConservedBreach).map(_.invariantCode) == Some(ReadSideConstants.InvariantI1)
+    )
+
+    // 1b. seedAreaCapacity MUST NOT churn EquipmentAreaView.updatedAtMillis when capacity is unchanged
+    val cap = Capacity.create(100L, 16384L, 50L, 4).fold(e => fail(s"$e"), identity)
+    val seeded1 = ReadSideFold.seedAreaCapacity(ReadSideProjectionState(), AreaId("area-churn"), cap, BaseTs + 10L)
+    val seeded2 = ReadSideFold.seedAreaCapacity(seeded1, AreaId("area-churn"), cap, BaseTs + 9999L)
+    assert(seeded2.areas(AreaId("area-churn")).updatedAtMillis == BaseTs + 10L)
 
     // Defect #5: BreakpointDispatchReleased releasing non-conservation hold h-side MUST NOT accept releasedItems=10
     val hSide = HoldId("h-reg18-side")

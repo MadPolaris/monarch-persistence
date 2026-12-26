@@ -92,18 +92,25 @@ object ReadSideFold {
       areaId: AreaId,
       capacity: Capacity,
       atMillis: Long
-  ): ReadSideProjectionState = {
-    val updated = state.areas.get(areaId) match {
+  ): ReadSideProjectionState =
+    state.areas.get(areaId) match {
+      case Some(existing)
+          if existing.maxItems == capacity.maxItems &&
+            existing.maxBytes == capacity.maxBytes &&
+            existing.maxBatchItems == capacity.maxBatchItems &&
+            existing.maxConcurrentBatches == capacity.maxConcurrentBatches =>
+        state
       case Some(existing) =>
-        existing.copy(
+        val updated = existing.copy(
           maxItems = capacity.maxItems,
           maxBytes = capacity.maxBytes,
           maxBatchItems = capacity.maxBatchItems,
           maxConcurrentBatches = capacity.maxConcurrentBatches,
           updatedAtMillis = atMillis
         )
+        state.copy(areas = state.areas.updated(areaId, updated))
       case None =>
-        EquipmentAreaView(
+        val created = EquipmentAreaView(
           areaId = areaId,
           maxItems = capacity.maxItems,
           maxBytes = capacity.maxBytes,
@@ -118,9 +125,8 @@ object ReadSideFold {
           updatedAtMillis = atMillis,
           lastGlobalSeq = state.lastGlobalSeq
         )
+        state.copy(areas = state.areas.updated(areaId, created))
     }
-    state.copy(areas = state.areas.updated(areaId, updated))
-  }
 
   /** Ingests one typed `ProjectionEnvelope` with strict contiguous `globalSeq == lastGlobalSeq + 1` semantics (locked
     * EARS contract).

@@ -295,6 +295,25 @@ function checkJournalAndReferenceCheck(binding) {
   if (!rc.frameworkOwnershipBoundary || typeof rc.frameworkOwnershipBoundary.handlerResponsibility !== "string" || typeof rc.frameworkOwnershipBoundary.frameworkResponsibility !== "string") {
     fail("BINDING_REFCHECK_FRAMEWORK_OWNERSHIP", "referenceCheck.frameworkOwnershipBoundary must explicitly lock R-24 handlerResponsibility vs frameworkResponsibility");
   }
+  if (!Array.isArray(rc.goldenExemplars) || rc.goldenExemplars.length === 0) {
+    fail("BINDING_REFCHECK_EXEMPLARS_MISSING", "referenceCheck.goldenExemplars must point to existing single-source golden references");
+  } else {
+    for (const ex of rc.goldenExemplars) {
+      const target = path.resolve(PERSISTENCE_ROOT, ex.path);
+      if (!fs.existsSync(target)) {
+        fail("BINDING_EXEMPLAR_PATH_MISSING", `referenceCheck.goldenExemplars '${ex.id}' path does not exist: ${ex.path}`);
+      }
+    }
+  }
+  if (!Array.isArray(rc.enforcedDecisions) || rc.enforcedDecisions.length < 3) {
+    fail("BINDING_REFCHECK_DECISIONS_MISSING", "referenceCheck.enforcedDecisions[] with checkerId pointers is required (fail-closed)");
+  } else {
+    for (const dec of rc.enforcedDecisions) {
+      if (!dec.id || !dec.decision || !Array.isArray(dec.rulesOut) || !dec.checkerId) {
+        fail("BINDING_DECISION_MALFORMED", `enforcedDecisions entry missing id/decision/rulesOut/checkerId: ${JSON.stringify(dec)}`);
+      }
+    }
+  }
   if (!Array.isArray(rc.handwrittenScope) || rc.handwrittenScope.length < 3) {
     fail("BINDING_REFCHECK_HANDWRITTEN_SCOPE", "referenceCheck.handwrittenScope must bound handwritten code to fold/validator/blue-green");
   }
@@ -586,6 +605,34 @@ function checkCodeAssemblyParity(binding) {
   if (/\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/.test(combinedCode)) {
     fail("BINDING_READSIDE_JVM_CONCURRENCY_CRUTCH", "readside/ Scala code MUST NOT use JVM ReentrantLock or AtomicReference[BlueGreenSlot] crutches (R-24)");
   }
+
+  // Positive-presence & negative-absence enforcement for binding.referenceCheck.enforcedDecisions[]
+  let enforcedCount = 0;
+  let advisoryCount = 0;
+  for (const dec of binding.referenceCheck?.enforcedDecisions ?? []) {
+    if (dec.checkerId === "advisory") {
+      advisoryCount++;
+      continue;
+    }
+    enforcedCount++;
+    for (const reqSym of dec.requiredSymbols ?? []) {
+      if (!combinedCode.includes(reqSym)) {
+        fail(
+          "BINDING_REQUIRED_SYMBOL_MISSING",
+          `enforcedDecision '${dec.id}' requires symbol '${reqSym}' in non-comment readside/ src/main/scala code (checker=${dec.checkerId})`
+        );
+      }
+    }
+    for (const banSym of dec.bannedSymbols ?? []) {
+      if (combinedCode.includes(banSym)) {
+        fail(
+          "BINDING_BANNED_SYMBOL_PRESENT",
+          `enforcedDecision '${dec.id}' forbids symbol '${banSym}' in readside/ src/main/scala code (checker=${dec.checkerId})`
+        );
+      }
+    }
+  }
+  ok(`enforcedDecisions(${enforcedCount} machine-enforced, ${advisoryCount} advisory, ${(binding.referenceCheck?.goldenExemplars ?? []).length} golden exemplars verified)`);
   const hasAkkaProjectionJdbc = /JdbcProjection\.exactlyOnce/.test(combined) && /EventSourcedProvider\.eventsByTag/.test(combined);
   if (!hasAkkaProjectionJdbc) {
     fail("BINDING_AKKA_PROJECTION_JDBC_MISSING", "No JdbcProjection.exactlyOnce + EventSourcedProvider.eventsByTag found in readside Scala code");

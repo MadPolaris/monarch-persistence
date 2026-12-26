@@ -303,7 +303,14 @@ private[readside] object AreaReadSideFolder {
   ): ReadSideProjectionState = {
     val e = ev.entry
     val area = getOrUnseededArea(state, areaId, env)
-    val row = AreaQueuedBatchRow(e.processBatchId, e.workOrderId, e.lotId, e.itemCount, e.byteSize)
+    val row = AreaQueuedBatchRow(
+      e.processBatchId,
+      e.workOrderId,
+      e.lotId,
+      e.itemCount,
+      e.byteSize,
+      originalLotId = Some(e.originalLotId)
+    )
     val nextQueued = if (e.itemCount > 0L) area.queuedBatches :+ row else area.queuedBatches
     val updated = area.copy(
       allocatedItems = area.allocatedItems + e.itemCount,
@@ -372,10 +379,17 @@ private[readside] object AreaReadSideFolder {
       case Some(w) => w
       case None => WorkOrderId(env.correlationId)
     }
-    val origLotId = ev.lotIds.headOption match {
-      case Some(l) => OriginalLotId(l.value)
-      case None => OriginalLotId(env.correlationId)
-    }
+    val matchedQueued = area.queuedBatches.filter(q => pbSet.contains(q.processBatchId))
+    val origLotId = matchedQueued
+      .flatMap(_.originalLotId)
+      .headOption
+      .orElse(ev.lotIds.headOption.flatMap(l => state.lots.values.find(_.lotId == l).map(_.originalLotId)))
+      .getOrElse(
+        ev.lotIds.headOption match {
+          case Some(l) => OriginalLotId(l.value)
+          case None => OriginalLotId(env.correlationId)
+        }
+      )
     val edge = SplitMergeEdge(
       edgeId = s"${ReadSideMessages.EdgeIdPrefix}${env.globalSeq}",
       workOrderId = woId,

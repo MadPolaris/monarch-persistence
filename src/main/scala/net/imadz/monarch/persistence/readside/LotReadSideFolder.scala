@@ -120,7 +120,13 @@ private[readside] object LotReadSideFolder {
           ev.isDecisionPoint,
           ev.countsTowardConservation
         )
-        val nextBatches = if (ev.itemCount > 0L) lot.activeProcessBatches :+ row else lot.activeProcessBatches
+        val baseBatches =
+          if (ev.countsTowardConservation) lot.activeProcessBatches
+          else
+            lot.activeProcessBatches.filterNot(b =>
+              !b.countsTowardConservation && b.processBatchId == ev.processBatchId
+            )
+        val nextBatches = if (ev.itemCount > 0L) baseBatches :+ row else baseBatches
         val updatedLot = lot.copy(
           inFlightItems = if (ev.countsTowardConservation) lot.inFlightItems + ev.itemCount else lot.inFlightItems,
           inFlightAmountMinor =

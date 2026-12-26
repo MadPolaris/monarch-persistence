@@ -335,7 +335,8 @@ final case class AreaQueuedBatchRow(
     workOrderId: WorkOrderId,
     lotId: LotId,
     itemCount: Long,
-    byteSize: Long
+    byteSize: Long,
+    originalLotId: Option[OriginalLotId] = None
 )
 
 /** Single equipment unit row inside `EquipmentAreaView` (P0 §4.2.4 + Must-Fix 3). */
