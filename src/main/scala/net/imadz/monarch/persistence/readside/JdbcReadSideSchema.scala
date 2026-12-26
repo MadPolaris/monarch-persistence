@@ -7,55 +7,6 @@ import play.api.libs.json.Reads
 import java.sql.{Connection, PreparedStatement, ResultSet}
 import scala.util.{Try, Using}
 
-/** Whitelisted JDBC read-side tables with static compile-time slot-scoped `DELETE` SQL (Rule 21 / OWASP: zero SQL
-  * string concatenation).
-  */
-private[readside] sealed trait ReadSideTable {
-  def deleteBySlotSql: String
-}
-
-private[readside] object ReadSideTable {
-  case object ProjectionMeta extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_projection_meta WHERE slot_name = ?"
-  }
-  case object WorkOrderViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_work_order_view WHERE slot_name = ?"
-  }
-  case object LotViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_lot_view WHERE slot_name = ?"
-  }
-  case object ControlPlaneViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_control_plane_view WHERE slot_name = ?"
-  }
-  case object EquipmentAreaViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_equipment_area_view WHERE slot_name = ?"
-  }
-  case object TimelineViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ?"
-  }
-  case object InvariantViolationViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_invariant_violation_view WHERE slot_name = ?"
-  }
-  case object SplitMergeEdgeTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_split_merge_edge WHERE slot_name = ?"
-  }
-  case object BranchViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_branch_view WHERE slot_name = ?"
-  }
-
-  val All: Vector[ReadSideTable] = Vector(
-    ProjectionMeta,
-    WorkOrderViewTable,
-    LotViewTable,
-    ControlPlaneViewTable,
-    EquipmentAreaViewTable,
-    TimelineViewTable,
-    InvariantViolationViewTable,
-    SplitMergeEdgeTable,
-    BranchViewTable
-  )
-}
-
 /** Portable ANSI/PostgreSQL-compatible JDBC DDL and parameterized query/upsert helpers for H2 (`MODE=PostgreSQL`) and
   * PostgreSQL (`R-21` / `R-23`, <= 600 LOC, zero SQL string concatenation).
   */
@@ -93,21 +44,32 @@ object JdbcReadSideSchema {
       acc.flatMap(_ => execStatement(conn, ddl))
     }
 
-  private[readside] def loadOrInitializeActiveSlot(conn: Connection): Either[RejectCode, BlueGreenSlot] =
+  private[readside] def loadActiveSlotReadOnly(conn: Connection): Either[RejectCode, BlueGreenSlot] =
     querySingleString(
       conn,
       "SELECT active_slot FROM monarch_rs_active_slot WHERE pointer_id = ?",
       Vector(SqlParam.Str(ActiveSlotPointerKey))
     ).flatMap {
-      case Some(raw) =>
-        BlueGreenSlot.parse(raw).toRight(StoreErr)
-      case None =>
-        execUpdate(
-          conn,
-          "INSERT INTO monarch_rs_active_slot (pointer_id, active_slot) VALUES (?, ?)",
-          Vector(SqlParam.Str(ActiveSlotPointerKey), SqlParam.Str(BlueGreenSlot.Blue.name))
-        ).map(_ => BlueGreenSlot.Blue)
+      case Some(raw) => BlueGreenSlot.parse(raw).toRight(StoreErr)
+      case None => Left(StoreErr)
     }
+
+  private[readside] def loadActiveSlotForUpdate(conn: Connection): Either[RejectCode, BlueGreenSlot] =
+    querySingleString(
+      conn,
+      "SELECT active_slot FROM monarch_rs_active_slot WHERE pointer_id = ? FOR UPDATE",
+      Vector(SqlParam.Str(ActiveSlotPointerKey))
+    ).flatMap {
+      case Some(raw) => BlueGreenSlot.parse(raw).toRight(StoreErr)
+      case None => Left(StoreErr)
+    }
+
+  private[readside] def ensureActiveSlotInitialized(conn: Connection): Either[RejectCode, BlueGreenSlot] =
+    execUpdate(
+      conn,
+      "INSERT INTO monarch_rs_active_slot (pointer_id, active_slot) VALUES (?, ?) ON CONFLICT DO NOTHING",
+      Vector(SqlParam.Str(ActiveSlotPointerKey), SqlParam.Str(BlueGreenSlot.Blue.name))
+    ).flatMap(_ => loadActiveSlotReadOnly(conn))
 
   private[readside] def compareAndSwapActiveSlotInConnection(
       conn: Connection,
@@ -123,11 +85,49 @@ object JdbcReadSideSchema {
     }
 
   private[readside] def clearSlotTables(conn: Connection, slot: BlueGreenSlot): Either[RejectCode, Unit] =
-    ReadSideTable.All.foldLeft[Either[RejectCode, Unit]](Right(())) { (acc, table) =>
+    clearTablesForSlot(conn, slot, ReadSideTable.All)
+
+  private def clearTablesForSlot(
+      conn: Connection,
+      slot: BlueGreenSlot,
+      tables: Vector[ReadSideTable]
+  ): Either[RejectCode, Unit] =
+    tables.foldLeft[Either[RejectCode, Unit]](Right(())) { (acc, table) =>
       acc.flatMap(_ => execUpdate(conn, table.deleteBySlotSql, Vector(SqlParam.Str(slot.name))).map(_ => ()))
     }
 
   private[readside] def persistStateForSlot(
+      conn: Connection,
+      slot: BlueGreenSlot,
+      state: ReadSideProjectionState,
+      maxTokenAudits: Int
+  ): Either[RejectCode, Unit] =
+    for {
+      _ <- clearSlotTables(conn, slot)
+      _ <- writeNonTimelineTables(conn, slot, state, maxTokenAudits)
+      _ <- writeTimeline(conn, slot, state.timeline, startIdx = 0L)
+    } yield ()
+
+  /** Updates non-timeline read tables for `slot` and appends ONLY newly folded timeline entries with monotonic
+    * `entry_idx`, never deleting or resurrecting rows pruned concurrently by `pruneTimelineOlderThan`.
+    */
+  private[readside] def persistFoldedEventForSlot(
+      conn: Connection,
+      slot: BlueGreenSlot,
+      state: ReadSideProjectionState,
+      appendedTimeline: Vector[TimelineView],
+      maxTokenAudits: Int
+  ): Either[RejectCode, Unit] =
+    for {
+      _ <- clearTablesForSlot(conn, slot, ReadSideTable.NonTimeline)
+      _ <- writeNonTimelineTables(conn, slot, state, maxTokenAudits)
+      _ <-
+        if (appendedTimeline.isEmpty) Right(())
+        else
+          nextTimelineEntryIdx(conn, slot).flatMap(startIdx => writeTimeline(conn, slot, appendedTimeline, startIdx))
+    } yield ()
+
+  private def writeNonTimelineTables(
       conn: Connection,
       slot: BlueGreenSlot,
       state: ReadSideProjectionState,
@@ -138,18 +138,30 @@ object JdbcReadSideSchema {
       issuedTokenAudits = normalized.controlPlane.issuedTokenAudits.takeRight(maxTokenAudits)
     )
     for {
-      _ <- clearSlotTables(conn, slot)
       _ <- writeMetaRow(conn, slot, normalized)
       _ <- writeWorkOrders(conn, slot, normalized.workOrders.values.toVector)
       _ <- writeLots(conn, slot, normalized.lots.values.toVector)
       _ <- writeControlPlane(conn, slot, cappedCp)
       _ <- writeAreas(conn, slot, normalized.areas.values.toVector)
-      _ <- writeTimeline(conn, slot, normalized.timeline)
       _ <- writeViolations(conn, slot, normalized.violations)
       _ <- writeSplitMergeEdges(conn, slot, normalized.splitMergeEdges)
       _ <- writeBranches(conn, slot, normalized.branches.values.toVector)
     } yield ()
   }
+
+  private def nextTimelineEntryIdx(conn: Connection, slot: BlueGreenSlot): Either[RejectCode, Long] =
+    Try {
+      Using.resource(
+        conn.prepareStatement(
+          "SELECT COALESCE(MAX(entry_idx), -1) + 1 FROM monarch_rs_timeline_view WHERE slot_name = ?"
+        )
+      ) { ps =>
+        bindParams(ps, Vector(SqlParam.Str(slot.name)))
+        Using.resource(ps.executeQuery()) { rs =>
+          if (rs.next()) Right(rs.getLong(1)) else Left(StoreErr)
+        }
+      }
+    }.toEither.left.map(_ => StoreErr).flatMap(identity)
 
   private[readside] def bindParams(ps: PreparedStatement, params: Vector[SqlParam]): Unit =
     params.zipWithIndex.foreach { case (param, idx) =>
@@ -367,7 +379,8 @@ object JdbcReadSideSchema {
   private def writeTimeline(
       conn: Connection,
       slot: BlueGreenSlot,
-      rows: Vector[TimelineView]
+      rows: Vector[TimelineView],
+      startIdx: Long
   ): Either[RejectCode, Unit] =
     rows.zipWithIndex.foldLeft[Either[RejectCode, Unit]](Right(())) { case (acc, (tl, idx)) =>
       acc.flatMap { _ =>
@@ -378,7 +391,7 @@ object JdbcReadSideSchema {
             |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin,
           Vector(
             SqlParam.Str(slot.name),
-            SqlParam.Lng(idx.toLong),
+            SqlParam.Lng(startIdx + idx.toLong),
             SqlParam.Lng(tl.globalSeq),
             SqlParam.Lng(tl.occurredAtMillis),
             SqlParam.Str(tl.correlationId),

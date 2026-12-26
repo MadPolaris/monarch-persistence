@@ -2,6 +2,9 @@ CREATE TABLE IF NOT EXISTS monarch_rs_active_slot (
   pointer_id VARCHAR(64) PRIMARY KEY,
   active_slot VARCHAR(16) NOT NULL
 );
+INSERT INTO monarch_rs_active_slot (pointer_id, active_slot)
+VALUES ('active-slot', 'Blue')
+ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS monarch_rs_projection_meta (
   slot_name VARCHAR(16) NOT NULL,

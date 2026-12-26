@@ -245,8 +245,8 @@ object InvariantValidator {
       }
       startScopes.exists { case (scopeKey, startGen) =>
         val authGen = authScopes.get(scopeKey) match {
-          case Some(v) => v
-          case None => 0L
+          case Some(v) => math.max(1L, v)
+          case None => 1L
         }
         authGen < startGen
       }

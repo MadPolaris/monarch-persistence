@@ -18,7 +18,7 @@ final case class ReadSideServingStatus(
   * through `MonarchJdbcProjection.exactlyOnce` (single production path).
   */
 trait ReadSideStoreSpi extends AutoCloseable {
-  def activeSlot: BlueGreenSlot
+  def activeSlot(): Either[RejectCode, BlueGreenSlot]
 
   def dialect: JdbcSqlDialect
 

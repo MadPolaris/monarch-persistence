@@ -76,7 +76,7 @@ private[readside] final class ReadSideProjectionRunner(
     attempt match {
       case ok @ Right(_) => ok
       case Left(err) =>
-        if (store.activeSlot == previous.activeSlot) {
+        if (store.activeSlot() == Right(previous.activeSlot)) {
           val _ = store.discardShadowSlot()
           val _ = store.saveState(previous)
         }

@@ -23,7 +23,7 @@ import java.nio.file.{Files, Paths}
 import java.sql.DriverManager
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
-import scala.concurrent.Future
+import scala.concurrent.{Await, Future}
 import scala.concurrent.duration._
 import scala.util.Using
 
@@ -46,6 +46,7 @@ private object PostgresJdbcProjectionSpec {
       lotId: LotId,
       areaId: AreaId,
       eqId: EquipmentId,
+      eabId: EquipmentAreaBatchId,
       areaCap: Capacity,
       pb1: ProcessBatchId,
       pb2: ProcessBatchId,
@@ -245,10 +246,10 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       pollUntil(deadlineNanos)(cond)
     }
 
-  /** Persists 11 real Protobuf events across ALL 5 write-side actors (ControlPlane, WorkOrder, Lot, EquipmentManager,
-    * EquipmentHost).
+  /** Persists 15 real Protobuf events across ALL 5 write-side actors (ControlPlane, WorkOrder, Lot, EquipmentManager,
+    * EquipmentHost with GenSync + Prepare + Start).
     */
-  private def emitCanonical11Events(testKit: ActorTestKit, suffix: String): CanonicalFixture = {
+  private def emitCanonical15Events(testKit: ActorTestKit, suffix: String): CanonicalFixture = {
     val woId = WorkOrderId(s"wo-pg-$suffix")
     val origLotId = OriginalLotId(s"lot-orig-pg-$suffix")
     val lotId = LotId(s"lot-pg-$suffix")
@@ -358,9 +359,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
     val pulled = pullProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), identity)
     assert(pulled.grouped && pulled.batches.map(_.processBatchId) == Vector(pb1, pb2))
 
-    // 5th write-side aggregate: EquipmentHost (AuthoritativeGenerationUpdated via real Protobuf)
+    // 5th write-side aggregate: EquipmentHost (GenSync + Prepare + Start = 5 real Protobuf events!)
     val hostSettings = EquipmentHostSettings
-      .create(codecSettings, 5.seconds, 5.seconds, 50.millis, 2, None, 100, 2)
+      .create(codecSettings, 5.minutes, 5.minutes, 50.millis, 2, None, 100, 2)
       .fold(e => fail(s"$e"), identity)
     val hostRef = testKit.spawn(
       EquipmentHost[String, String](
@@ -379,7 +380,22 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
     hostRef ! ApplyGenerationUpdate(rotCmd, hostGenProbe.ref)
     assert(hostGenProbe.receiveMessage(10.seconds) == Right(GenerationUpdateAck(eqId, RotationScope.SystemScope, 2L)))
 
-    CanonicalFixture(woId, origLotId, lotId, areaId, eqId, areaCap, pb1, pb2, cpRef)
+    val hostCmdProbe = testKit.createTestProbe[HostCommandReply]()
+    hostRef ! PrepareCommand(
+      woId,
+      lotId,
+      pb1,
+      nodeA,
+      pulled.equipmentAreaBatchId,
+      "pg-batch-in",
+      issuedToken,
+      hostCmdProbe.ref
+    )
+    assert(hostCmdProbe.receiveMessage(10.seconds) == HostCommandReply.TransitionCompleted(EquipmentState.Ready))
+    hostRef ! StartCommand(issuedToken, hostCmdProbe.ref)
+    assert(hostCmdProbe.receiveMessage(10.seconds) == HostCommandReply.TransitionCompleted(EquipmentState.Running))
+
+    CanonicalFixture(woId, origLotId, lotId, areaId, eqId, pulled.equipmentAreaBatchId, areaCap, pb1, pb2, cpRef)
   }
 
   test(
@@ -399,8 +415,8 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       JdbcReadSideStore.open(queryDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), identity)
     val testKit = ActorTestKit("monarch-pg-e2e-1", buildPgAkkaConfig(jdbcUrl))
     try {
-      val fx = emitCanonical11Events(testKit, "e1")
-      assert(queryPgTaggedCount(jdbcUrl) == 11)
+      val fx = emitCanonical15Events(testKit, "e1")
+      assert(queryPgTaggedCount(jdbcUrl) == 15)
 
       val projection = MonarchJdbcProjection.exactlyOnce(
         system = testKit.system,
@@ -413,29 +429,30 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
 
       assert(
         pollUntil(System.nanoTime() + 15.seconds.toNanos) {
-          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 11L)
+          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 15L)
         },
-        s"PostgreSQL projection did not reach offset 11, state=${queryStore.loadState()}"
+        s"PostgreSQL projection did not reach offset 15, state=${queryStore.loadState()}"
       )
 
       val st = queryStore.loadState().fold(e => fail(s"$e"), identity)
       assert(st.lifecycle == ProjectionLifecycle.Running)
-      assert(st.lastGlobalSeq == 11L)
-      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(11L))
+      assert(st.lastGlobalSeq == 15L)
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(15L))
       assert(
         queryStore.getWorkOrder(fx.woId).fold(e => fail(s"$e"), _.map(_.phase)) == Some(ReadSideConstants.PhaseActive)
       )
       assert(queryStore.getLot(fx.origLotId).fold(e => fail(s"$e"), _.map(_.inFlightItems)) == Some(20L))
       assert(st.controlPlane.systemGeneration == 2L)
       assert(st.areas(fx.areaId).inFlightItems == 20L)
-      assert(
-        st.invariantWitness.hostAuthGenByUnit.get(fx.eqId).flatMap(_.get(ReadSideMessages.ScopeSystem)) == Some(2L)
-      )
-      assert(
-        st.timeline.exists(t =>
-          t.aggregateId == fx.eqId.value && t.eventType == P0EventRegistry.HostAuthoritativeGenerationUpdated
-        )
-      )
+      val pgUnit = st
+        .areas(fx.areaId)
+        .units
+        .find(_.equipmentId == fx.eqId)
+        .getOrElse(fail("Expected EquipmentHost unit row in PostgreSQL"))
+      assert(pgUnit.executionState == ReadSideConstants.ExecRunning)
+      assert(pgUnit.occupancyPhase == ReadSideConstants.OccOccupied)
+      assert(pgUnit.activeAreaBatchId == Some(fx.eabId))
+      assert(pgUnit.externalTicketRef == Some("tkt-pg-1"))
       assert(st.groupingLoadCount == 1L)
       assert(st.splitMergeEdges.head.fromIds == Vector(fx.pb1.value, fx.pb2.value))
       assert(InvariantValidator.findFirstBreach(st).isEmpty)
@@ -445,8 +462,8 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       val restarted = testKit.spawn(ProjectionBehavior(projection), "pg-proj-1-restarted")
       Thread.sleep(300L)
       val afterRestart = queryStore.loadState().fold(e => fail(s"$e"), identity)
-      assert(afterRestart.lastGlobalSeq == 11L)
-      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(11L))
+      assert(afterRestart.lastGlobalSeq == 15L)
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(15L))
       assert(afterRestart.timeline.size == st.timeline.size)
       testKit.stop(restarted)
     } finally {
@@ -475,8 +492,8 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       JdbcReadSideStore.open(queryDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), identity)
     val testKit = ActorTestKit("monarch-pg-rollback-2", buildPgAkkaConfig(jdbcUrl))
     try {
-      val fx = emitCanonical11Events(testKit, "e2")
-      assert(queryPgTaggedCount(jdbcUrl) == 11)
+      val fx = emitCanonical15Events(testKit, "e2")
+      assert(queryPgTaggedCount(jdbcUrl) == 15)
 
       val faultTriggered = new AtomicBoolean(false)
       val failAtSeq6: (java.sql.Connection, ProjectionEnvelope) => Either[RejectCode, Unit] = { (_, env) =>
@@ -520,13 +537,13 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       val cleanActor = testKit.spawn(ProjectionBehavior(cleanProjection), "pg-proj-clean-resume")
       assert(
         pollUntil(System.nanoTime() + 15.seconds.toNanos) {
-          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 11L)
+          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 15L)
         }
       )
-      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(11L))
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(15L))
       testKit.stop(cleanActor)
 
-      // 4. Halted non-advancement probe on PG 16: freeze Blue in Halted, append event #12, restart projection -> offset MUST stay at 11!
+      // 4. Halted non-advancement probe on PG 16: freeze Blue in Halted, append event #16, restart projection -> offset MUST stay at 15!
       val cur = queryStore.loadState().fold(e => fail(s"$e"), identity)
       assert(
         projStore.saveState(cur.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))) == Right(())
@@ -535,16 +552,16 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       fx.cpRef ! IssueTokenCommand(
         LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)),
         Instant.ofEpochMilli(BaseTs).plusSeconds(600),
-        ControlActorContext("op-pg-tok-2", ControlPlaneRole.ControlOperator, "pg-event-12-while-halted"),
+        ControlActorContext("op-pg-tok-2", ControlPlaneRole.ControlOperator, "pg-event-16-while-halted"),
         tokProbe2.ref
       )
       assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
-      assert(queryPgTaggedCount(jdbcUrl) == 12)
+      assert(queryPgTaggedCount(jdbcUrl) == 16)
 
       val haltedActor = testKit.spawn(ProjectionBehavior(cleanProjection), "pg-proj-halted-check")
       Thread.sleep(500L)
-      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(11L))
-      assert(queryStore.loadState().map(_.lastGlobalSeq) == Right(11L))
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(15L))
+      assert(queryStore.loadState().map(_.lastGlobalSeq) == Right(15L))
       assert(queryStore.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Halted(HaltCause.InvariantViolation)))
       testKit.stop(haltedActor)
     } finally {
@@ -573,7 +590,7 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       JdbcReadSideStore.open(queryDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), identity)
     val testKit = ActorTestKit("monarch-pg-rebuild-3", buildPgAkkaConfig(jdbcUrl))
     try {
-      val fx = emitCanonical11Events(testKit, "e3")
+      val fx = emitCanonical15Events(testKit, "e3")
       val blueProjection = MonarchJdbcProjection.exactlyOnce(
         system = testKit.system,
         dataSource = projectionDs,
@@ -584,7 +601,7 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       val blueActor = testKit.spawn(ProjectionBehavior(blueProjection), "pg-proj-3-blue")
       assert(
         pollUntil(System.nanoTime() + 15.seconds.toNanos) {
-          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 11L)
+          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 15L)
         }
       )
       testKit.stop(blueActor)
@@ -661,7 +678,7 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
 
         assert(
           pollUntil(System.nanoTime() + 15.seconds.toNanos) {
-            projStore.loadStateForSlot(BlueGreenSlot.Green).fold(_ => false, _.lastGlobalSeq == 11L)
+            projStore.loadStateForSlot(BlueGreenSlot.Green).fold(_ => false, _.lastGlobalSeq == 15L)
           }
         )
         assert(projStore.verifyShadowSlot() == Right(true))
@@ -690,19 +707,226 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       assert(afterSwapStatus.servingSlot == BlueGreenSlot.Green)
       assert(afterSwapStatus.rebuildTargetSlot.isEmpty)
       assert(afterSwapStatus.lifecycle == ProjectionLifecycle.Running)
-      assert(afterSwapStatus.lastGlobalSeq == 11L)
+      assert(afterSwapStatus.lastGlobalSeq == 15L)
       assert(queryStore.getWorkOrder(poisonWoId) == Right(None))
       assert(
         queryStore.getWorkOrder(fx.woId).fold(e => fail(s"$e"), _.map(_.phase)) == Some(ReadSideConstants.PhaseActive)
       )
-      assert(queryPgOffset(queryDs, BlueGreenSlot.Green) == Some(11L))
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Green) == Some(15L))
       assert(InvariantValidator.findFirstBreach(queryStore.loadState().fold(e => fail(s"$e"), identity)).isEmpty)
+
+      // 7. Cycle 2 Rebuild (Green -> Blue) on PG 16: emit #16 on Green, clear stale Blue offset via ProjectionManagement.clearOffset, replay Blue 1..16!
+      val greenLive2 = testKit.spawn(
+        ProjectionBehavior(
+          MonarchJdbcProjection.exactlyOnce(
+            system = testKit.system,
+            dataSource = projectionDs,
+            store = projStore,
+            targetSlot = BlueGreenSlot.Green,
+            configuredAreaCapacities = Map(fx.areaId -> fx.areaCap)
+          )
+        ),
+        "pg-proj-3-green-live2"
+      )
+      val tokProbe2 = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      fx.cpRef ! IssueTokenCommand(
+        LotTokenScope(fx.woId, fx.lotId, Some(fx.areaId)),
+        Instant.ofEpochMilli(BaseTs).plusSeconds(600),
+        ControlActorContext("op-pg-c2", ControlPlaneRole.ControlOperator, "pg-event-16-on-green"),
+        tokProbe2.ref
+      )
+      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 16L)
+        }
+      )
+      testKit.stop(greenLive2)
+
+      val (oldC2, shadowC2, _) = projStore
+        .startShadowRebuild("op-pg-sre", "pg-cycle2-green-to-blue")
+        .fold(e => fail(s"$e"), identity)
+      assert(oldC2 == BlueGreenSlot.Green && shadowC2 == BlueGreenSlot.Blue)
+      val _ = Await.result(
+        MonarchJdbcProjection.clearSlotOffset(testKit.system, projectionDs, BlueGreenSlot.Blue),
+        10.seconds
+      )
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == None)
+
+      val blueC2Actor = testKit.spawn(ProjectionBehavior(blueProjection), "pg-proj-3-blue-cycle2")
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          projStore.loadStateForSlot(BlueGreenSlot.Blue).fold(_ => false, _.lastGlobalSeq == 16L)
+        },
+        s"PG Cycle 2 Blue rebuild did not reach 16, state=${projStore.loadStateForSlot(BlueGreenSlot.Blue)}"
+      )
+      assert(projStore.verifyShadowSlot() == Right(true))
+      assert(projStore.commitBlueGreenSwap(BlueGreenSlot.Green) == Right(BlueGreenSlot.Blue))
+      assert(queryStore.activeSlot() == Right(BlueGreenSlot.Blue))
+      assert(queryStore.loadState().map(_.lastGlobalSeq) == Right(16L))
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(16L))
+      testKit.stop(blueC2Actor)
     } finally {
       testKit.shutdownTestKit()
       queryStore.close()
       projStore.close()
       queryDs.close()
       projectionDs.close()
+    }
+  }
+
+  test(
+    "Negative Probe (Defect 3, 5 & 6 on PG 16): poolMaxSize=1 HaltAndRollback avoids deadlock & persists I-3 violation without advancing offset; concurrent pruneTimelineOlderThan never resurrects rows"
+  ) {
+    val jdbcUrl = createIsolatedDatabase("monarch_pg_pool1_4")
+    runPreProvisionMigrations(jdbcUrl)
+
+    val pgSettings1 = ReadSideProjectionSettings
+      .create(30, 50, 2000, 50, jdbcPoolMaxSize = 1, jdbcDialect = JdbcSqlDialect.Postgres)
+      .fold(e => fail(s"$e"), identity)
+    // Strictly 1 connection in PostgreSQL projection pool (Defect 3 counterexample!)
+    val projectionDs1 = openPgPool(jdbcUrl, 1, "pg-proj-pool1-4")
+    val queryDs = openPgPool(jdbcUrl, 4, "pg-query-pool-4")
+    val projStore1 =
+      JdbcReadSideStore.open(projectionDs1, pgSettings1, autoCreateTables = false).fold(e => fail(s"$e"), identity)
+    val queryStore =
+      JdbcReadSideStore.open(queryDs, pgSettings1, autoCreateTables = false).fold(e => fail(s"$e"), identity)
+    val testKit = ActorTestKit(
+      "monarch-pg-pool1-4",
+      ConfigFactory
+        .parseString("akka.projection.jdbc.blocking-jdbc-dispatcher.thread-pool-executor.fixed-pool-size = 1")
+        .withFallback(buildPgAkkaConfig(jdbcUrl))
+    )
+    try {
+      val woId = WorkOrderId("wo-pg-p1")
+      val origLotId = OriginalLotId("lot-orig-pg-p1")
+      val lotId = LotId("lot-pg-p1")
+      val areaId = AreaId("area-unseeded-pg-p1")
+      val eqId = EquipmentId("eq-pg-p1")
+      val pb1 = ProcessBatchId("pb-pg-p1")
+      val baseInstant = Instant.ofEpochMilli(BaseTs)
+      val (signer, pubEntry) = JcaAsymmetricProof.generateEcdsaP256("cp-pg-p1", "k1").fold(e => fail(s"$e"), identity)
+      val verifier = new KeyRingProofVerifier("cp-pg-p1", Vector(pubEntry))
+
+      val cpSettings = ControlPlaneSettings
+        .create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 4, 50, 100, 2)
+        .fold(e => fail(s"$e"), identity)
+      val cpRef = testKit.spawn(
+        ControlPlaneActor(
+          ReadSideConstants.ControlPlaneSingletonId,
+          signer,
+          cpSettings,
+          ControlPlaneCallbacks(),
+          () => baseInstant
+        ),
+        "cp-pg-p1"
+      )
+      val tokProbe = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      cpRef ! IssueTokenCommand(
+        LotTokenScope(woId, lotId, Some(areaId)),
+        baseInstant.plusSeconds(300),
+        ControlActorContext("op-pg-p1", ControlPlaneRole.ControlOperator, "pg-p1-ok"),
+        tokProbe.ref
+      )
+      assert(tokProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+
+      val areaCap = Capacity.create(100L, 16384L, 50L, 4).fold(e => fail(s"$e"), identity)
+      val mgrSettings = EquipmentManagerSettings
+        .create(areaCap, GroupingPolicy.WithinWorkOrder(), 1, 2.seconds, 200.millis, 100, 2)
+        .fold(e => fail(s"$e"), identity)
+      val mgrRef = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](areaId, mgrSettings, verifier, clock = () => baseInstant),
+        "area-pg-p1"
+      )
+      val regProbe = testKit.createTestProbe[Either[RejectCode, EquipmentManagerView]]()
+      val manifest = BatchManifest(pb1, origLotId, lotId, 10L, 1000L, Vector.empty)
+      val batch = ProcessBatch[WholeBatchInput[String], String](
+        pb1,
+        woId,
+        origLotId,
+        lotId,
+        areaId,
+        WholeBatchInput("pg-p1", manifest)
+      )
+      mgrRef ! RegisterBatchCommand(AreaBatchRegistration(batch, 256L, GroupKey("g1")), eqId, regProbe.ref)
+      assert(regProbe.receiveMessage(10.seconds).fold(_ => false, _ => true))
+
+      val proj1 = MonarchJdbcProjection.exactlyOnce(
+        system = testKit.system,
+        dataSource = projectionDs1,
+        store = projStore1,
+        targetSlot = BlueGreenSlot.Blue,
+        configuredAreaCapacities = Map.empty
+      )
+      val actor1 = testKit.spawn(ProjectionBehavior(proj1), "pg-proj-pool1-halt")
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          queryStore
+            .loadState()
+            .fold(_ => false, st => st.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+        },
+        s"PG poolMaxSize=1 HaltAndRollback did not persist Halted(I-3), state=${queryStore.loadState()}"
+      )
+      val halted = queryStore.loadState().fold(e => fail(s"$e"), identity)
+      assert(halted.lastGlobalSeq == 1L)
+      assert(queryPgOffset(queryDs, BlueGreenSlot.Blue) == Some(1L))
+      assert(halted.violations.size == 1)
+      assert(halted.violations.head.invariantCode == ReadSideConstants.InvariantI3)
+      assert(halted.violations.head.globalSeq == 2L)
+      assert(halted.timeline.size == 1)
+      testKit.stop(actor1)
+
+      // Concurrent pruneTimelineOlderThan race on PostgreSQL 16 (Defect 6)
+      val oldTs = BaseTs - (40L * ReadSideConstants.MillisPerDay)
+      val freshTs = BaseTs - (2L * ReadSideConstants.MillisPerDay)
+      val tl1 = TimelineView(
+        1L,
+        oldTs,
+        "corr-pg",
+        TimelineLane.Control,
+        AggregateKind.ControlPlaneName,
+        ReadSideConstants.ControlPlaneSingletonId,
+        P0EventRegistry.CpTokenIssuedAudit,
+        "old",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+      )
+      val tl2 = tl1.copy(globalSeq = 2L, occurredAtMillis = freshTs, summary = "fresh")
+      assert(
+        projStore1.saveState(
+          ReadSideProjectionState(activeSlot = BlueGreenSlot.Blue, lastGlobalSeq = 2L, timeline = Vector(tl1, tl2))
+        ) == Right(())
+      )
+      Using.resource(projectionDs1.getConnection()) { connA =>
+        connA.setAutoCommit(false)
+        val loadedFold = projStore1
+          .loadFoldStateForSlotInConnection(connA, BlueGreenSlot.Blue)
+          .fold(e => fail(s"$e"), identity)
+        assert(queryStore.pruneTimelineOlderThan(BaseTs - (10L * ReadSideConstants.MillisPerDay)) == Right(1))
+        val tl3 = tl1.copy(globalSeq = 3L, occurredAtMillis = BaseTs, summary = "new-3")
+        assert(
+          projStore1.saveFoldedEventForSlotInConnection(
+            connA,
+            BlueGreenSlot.Blue,
+            loadedFold.copy(lastGlobalSeq = 3L),
+            Vector(tl3)
+          ) == Right(())
+        )
+        connA.commit()
+      }
+      assert(queryStore.loadState().fold(e => fail(s"$e"), _.timeline.map(_.globalSeq)) == Vector(2L, 3L))
+    } finally {
+      testKit.shutdownTestKit()
+      queryStore.close()
+      projStore1.close()
+      queryDs.close()
+      projectionDs1.close()
     }
   }
 }

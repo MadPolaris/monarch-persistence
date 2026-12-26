@@ -444,7 +444,7 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
 
     val store1 = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
     try {
-      assert(store1.activeSlot == BlueGreenSlot.Blue)
+      assert(store1.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(store1.dialect == JdbcSqlDialect.H2)
       assert(store1.saveState(expected) == Right(()))
     } finally {
@@ -503,28 +503,48 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     try {
       val blueState = buildRichSentinelState(witnessBreachFlags = false)
       assert(store.saveState(blueState) == Right(()))
-      assert(store.activeSlot == BlueGreenSlot.Blue)
+      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
 
       // Unprepared shadow slot fails verification & commit
       assert(store.verifyShadowSlot() == Right(false))
       assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
 
-      // Prepare Green shadow with broken state -> verifyShadowSlot returns false -> discard cleans shadow
-      assert(store.prepareShadowSlot() == Right(BlueGreenSlot.Green))
-      val brokenShadow = buildRichSentinelState(witnessBreachFlags = true).copy(activeSlot = BlueGreenSlot.Green)
-      assert(store.writeShadowState(brokenShadow) == Right(()))
-      assert(store.verifyShadowSlot() == Right(false))
-      assert(store.discardShadowSlot() == Right(()))
-      assert(store.verifyShadowSlot() == Right(false))
-      assert(store.activeSlot == BlueGreenSlot.Blue)
-
-      // Prepare clean Green shadow -> verify true -> ACID slot pointer flip Blue -> Green
+      // Shadow ready while active slot is still Running (NOT Rebuilding) MUST fail closed on commitBlueGreenSwap!
       assert(store.prepareShadowSlot() == Right(BlueGreenSlot.Green))
       val greenState = blueState.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 99L)
       assert(store.writeShadowState(greenState) == Right(()))
       assert(store.verifyShadowSlot() == Right(true))
+      assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
+
+      // Start audited shadow rebuild (marks Blue Rebuilding and clears Green)
+      assert(store.startShadowRebuild("op-test", "swap-drill").fold(_ => false, _ => true))
+
+      // Broken / Halted / Stale shadow MUST fail verifyShadowSlot & commitBlueGreenSwap fail-closed!
+      val brokenShadow = buildRichSentinelState(witnessBreachFlags = true).copy(activeSlot = BlueGreenSlot.Green)
+      assert(store.writeShadowState(brokenShadow) == Right(()))
+      assert(store.verifyShadowSlot() == Right(false))
+      assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+
+      val haltedShadow = greenState.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+      assert(store.writeShadowState(haltedShadow) == Right(()))
+      assert(store.verifyShadowSlot() == Right(false))
+      assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+
+      val staleShadow = greenState.copy(lastGlobalSeq = blueState.lastGlobalSeq - 1L)
+      assert(store.writeShadowState(staleShadow) == Right(()))
+      assert(store.verifyShadowSlot() == Right(false))
+      assert(store.commitBlueGreenSwap() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+
+      assert(store.discardShadowSlot() == Right(()))
+      assert(store.verifyShadowSlot() == Right(false))
+      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
+
+      // Clean Green shadow with watermark >= current -> verify true -> ACID slot pointer flip Blue -> Green
+      assert(store.writeShadowState(greenState) == Right(()))
+      assert(store.verifyShadowSlot() == Right(true))
       assert(store.commitBlueGreenSwap() == Right(BlueGreenSlot.Green))
-      assert(store.activeSlot == BlueGreenSlot.Green)
+      assert(store.activeSlot() == Right(BlueGreenSlot.Green))
       assert(store.loadState().map(_.lastGlobalSeq) == Right(99L))
       assert(store.loadState().map(_.activeSlot) == Right(BlueGreenSlot.Green))
     } finally {
@@ -534,17 +554,17 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     // Reopen must see Green active slot durably persisted in monarch_rs_active_slot
     val reopened = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
     try {
-      assert(reopened.activeSlot == BlueGreenSlot.Green)
+      assert(reopened.activeSlot() == Right(BlueGreenSlot.Green))
       assert(reopened.loadState().map(_.lastGlobalSeq) == Right(99L))
 
       // Swap back Green -> Blue
-      assert(reopened.prepareShadowSlot() == Right(BlueGreenSlot.Blue))
+      assert(reopened.startShadowRebuild("op-test", "swap-back").fold(_ => false, _ => true))
       val backToBlue = buildRichSentinelState(witnessBreachFlags = false)
         .copy(activeSlot = BlueGreenSlot.Blue, lastGlobalSeq = 120L)
       assert(reopened.writeShadowState(backToBlue) == Right(()))
       assert(reopened.verifyShadowSlot() == Right(true))
       assert(reopened.commitBlueGreenSwap() == Right(BlueGreenSlot.Blue))
-      assert(reopened.activeSlot == BlueGreenSlot.Blue)
+      assert(reopened.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(reopened.loadState().map(_.lastGlobalSeq) == Right(120L))
     } finally {
       reopened.close()
@@ -627,9 +647,24 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       corruptAndCheck("UPDATE monarch_rs_lot_view SET payload_json = '{\"lotPhase\":\"Bogus\"}'")
       corruptAndCheck("UPDATE monarch_rs_branch_view SET payload_json = '{\"status\":\"Bogus\"}'")
       corruptAndCheck("UPDATE monarch_rs_invariant_violation_view SET payload_json = '{\"severity\":\"WARN\"}'")
+
+      // Corrupt or missing active_slot MUST fail closed on activeSlot() (zero silent Blue fallback!)
+      corruptAndCheck("UPDATE monarch_rs_active_slot SET active_slot = 'Purple' WHERE pointer_id = 'active-slot'")
+      assert(store.activeSlot() == storeFailure)
+      val c = store.dataSource.getConnection()
+      try {
+        val st = c.createStatement()
+        try {
+          val _ = st.executeUpdate("DELETE FROM monarch_rs_active_slot")
+        } finally st.close()
+      } finally c.close()
+      assert(store.activeSlot() == storeFailure)
+      assert(store.loadState() == storeFailure)
     } finally {
       store.close()
     }
+    // Closed store MUST fail closed on activeSlot() (never silently return Blue)
+    assert(store.activeSlot() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
   }
 
   test("JdbcReadSideStore supports concurrent multi-reader queries alongside single-writer transactional updates") {
@@ -680,11 +715,11 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
       assert(storeA.saveState(base) == Right(()))
-      assert(storeA.activeSlot == BlueGreenSlot.Blue)
-      assert(storeB.activeSlot == BlueGreenSlot.Blue)
+      assert(storeA.activeSlot() == Right(BlueGreenSlot.Blue))
+      assert(storeB.activeSlot() == Right(BlueGreenSlot.Blue))
 
-      // Store B prepares Green, writes healthy Green state, and swaps DB active_slot Blue -> Green
-      assert(storeB.prepareShadowSlot() == Right(BlueGreenSlot.Green))
+      // Store B starts shadow rebuild, writes healthy Green state, and swaps DB active_slot Blue -> Green
+      assert(storeB.startShadowRebuild("op-b", "multistore-swap").fold(_ => false, _ => true))
       assert(storeB.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 77L)) == Right(()))
       assert(storeB.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
 
@@ -697,7 +732,7 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       )
       // 2. prepareShadowSlot() on Store A MUST clear Blue (opposite of live Green), NEVER wiping live Green!
       assert(storeA.prepareShadowSlot() == Right(BlueGreenSlot.Blue))
-      assert(storeA.activeSlot == BlueGreenSlot.Green)
+      assert(storeA.activeSlot() == Right(BlueGreenSlot.Green))
       assert(storeA.loadState().map(_.lastGlobalSeq) == Right(77L))
       assert(storeB.loadState().map(_.lastGlobalSeq) == Right(77L))
     } finally {

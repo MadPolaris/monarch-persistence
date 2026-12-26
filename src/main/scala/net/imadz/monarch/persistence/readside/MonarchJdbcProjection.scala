@@ -1,15 +1,17 @@
 package net.imadz.monarch.persistence.readside
 
+import akka.{Done, NotUsed}
 import akka.actor.typed.ActorSystem
 import akka.japi.function
 import akka.persistence.jdbc.query.scaladsl.JdbcReadJournal
-import akka.persistence.query.{Offset, Sequence}
-import akka.projection.{HandlerRecoveryStrategy, ProjectionId}
+import akka.persistence.query.{NoOffset, Offset, Sequence}
+import akka.projection.{HandlerRecoveryStrategy, ProjectionBehavior, ProjectionId}
 import akka.projection.eventsourced.EventEnvelope
 import akka.projection.eventsourced.scaladsl.EventSourcedProvider
 import akka.projection.jdbc.JdbcSession
 import akka.projection.jdbc.scaladsl.{JdbcHandler, JdbcProjection}
-import akka.projection.scaladsl.{ExactlyOnceProjection, SourceProvider}
+import akka.projection.scaladsl.{ExactlyOnceProjection, ProjectionManagement, SourceProvider}
+import akka.stream.scaladsl.Source
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneEvent
 import net.imadz.monarch.persistence.equipment.{EquipmentHostEvent, EquipmentManagerEvent}
@@ -17,7 +19,10 @@ import net.imadz.monarch.persistence.lot.LotEvent
 import net.imadz.monarch.persistence.workorder.WorkOrderEvent
 
 import java.sql.Connection
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import javax.sql.DataSource
+import scala.concurrent.Future
 import scala.util.control.NoStackTrace
 
 /** Typed framework-boundary abort exception passed to `akka-projection-jdbc`'s `JdbcSessionUtil` so the framework
@@ -28,9 +33,21 @@ final case class MonarchProjectionAbortException(code: RejectCode)
     extends RuntimeException(code.businessCode)
     with NoStackTrace
 
+private[readside] object MonarchProjectionAbortException {
+  // Akka Projection JDBC `JdbcHandler.process: Unit` / `JdbcSession.close: Unit` require throwing to trigger
+  // `JdbcSessionUtil` rollback + `HandlerRecoveryStrategy.fail` without swallowing errors.
+  // scalafix:off DisableSyntax.throw
+  def raise(code: RejectCode): Unit =
+    throw MonarchProjectionAbortException(code)
+  // scalafix:on DisableSyntax.throw
+}
+
 /** Standard `akka.projection.jdbc.JdbcSession` backed by a dedicated projection HikariCP `DataSource` (PostgreSQL
   * production / H2 PostgreSQL-mode fast local, `R-23`). Transaction commit, rollback, close, and
   * `akka_projection_offset_store` updates are owned 100% by `akka-projection-jdbc`.
+  *
+  * Deferred post-rollback halt audits run strictly inside `close()` AFTER `connection.close()` has released the
+  * HikariCP connection back to the pool, preventing self-deadlock even when `jdbcPoolMaxSize == 1`.
   */
 final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
   private val connection: Connection = {
@@ -38,6 +55,11 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
     c.setAutoCommit(false)
     c
   }
+  private val rolledBack = new AtomicBoolean(false)
+  private val postRollbackAction = new AtomicReference[Option[() => Either[RejectCode, Unit]]](None)
+
+  private[readside] def registerPostRollbackAction(action: () => Either[RejectCode, Unit]): Unit =
+    postRollbackAction.set(Some(action))
 
   override def withConnection[Result](func: function.Function[Connection, Result]): Result =
     func.apply(connection)
@@ -45,11 +67,22 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
   override def commit(): Unit =
     connection.commit()
 
-  override def rollback(): Unit =
+  override def rollback(): Unit = {
+    rolledBack.set(true)
     connection.rollback()
+  }
 
-  override def close(): Unit =
+  override def close(): Unit = {
     connection.close()
+    if (rolledBack.get()) {
+      postRollbackAction.getAndSet(None).foreach { action =>
+        action() match {
+          case Right(()) => ()
+          case Left(err) => MonarchProjectionAbortException.raise(err)
+        }
+      }
+    }
+  }
 }
 
 private[readside] sealed trait HandlerFailure
@@ -79,7 +112,7 @@ final class MonarchJdbcProjectionHandler(
 
   override def process(session: MonarchJdbcSession, envelope: EventEnvelope[AnyRef]): Unit = {
     val outcome: Either[HandlerFailure, Unit] = session.withConnection { conn =>
-      store.loadStateForSlotInConnection(conn, targetSlot).left.map(HandlerFailure.RollbackOnly.apply).flatMap {
+      store.loadFoldStateForSlotInConnection(conn, targetSlot).left.map(HandlerFailure.RollbackOnly.apply).flatMap {
         current =>
           current.lifecycle match {
             case ProjectionLifecycle.Halted(_) =>
@@ -94,12 +127,12 @@ final class MonarchJdbcProjectionHandler(
     outcome match {
       case Right(()) => ()
       case Left(HandlerFailure.HaltAndRollback(code, haltedState)) =>
-        // Persist Halted + InvariantViolationView audit on its own connection BEFORE aborting Akka's TX so
-        // /monitor/violations sees the breach while akka_projection_offset_store rolls back cleanly to prior offset.
-        val _ = store.saveStateForSlot(targetSlot, haltedState)
-        abortTransactionForAkka(code)
+        // Schedule Halted + InvariantViolationView audit AFTER Akka rolls back & closes `session`'s connection
+        // (avoids HikariCP pool self-deadlock even at poolMaxSize == 1 and never swallows audit write failures).
+        session.registerPostRollbackAction(() => store.saveHaltAuditForSlot(targetSlot, haltedState))
+        MonarchProjectionAbortException.raise(code)
       case Left(HandlerFailure.RollbackOnly(code)) =>
-        abortTransactionForAkka(code)
+        MonarchProjectionAbortException.raise(code)
     }
   }
 
@@ -115,8 +148,9 @@ final class MonarchJdbcProjectionHandler(
       .map(HandlerFailure.RollbackOnly.apply)
       .flatMap { adapted =>
         foldAndValidate(seeded, adapted, envelope.timestamp).flatMap { nextState =>
+          val appendedTimeline = nextState.timeline.drop(seeded.timeline.size)
           store
-            .saveStateForSlotInConnection(conn, targetSlot, nextState)
+            .saveFoldedEventForSlotInConnection(conn, targetSlot, nextState, appendedTimeline)
             .flatMap { _ =>
               afterSaveInTx match {
                 case Some(hook) => hook(conn, adapted)
@@ -207,12 +241,6 @@ final class MonarchJdbcProjectionHandler(
       violations = prior.violations :+ violation
     )
   }
-
-  // Akka Projection JDBC `JdbcHandler.process: Unit` requires throwing to trigger `JdbcSessionUtil` rollback + `HandlerRecoveryStrategy.fail`.
-  // scalafix:off DisableSyntax.throw
-  private def abortTransactionForAkka(code: RejectCode): Unit =
-    throw MonarchProjectionAbortException(code)
-  // scalafix:on DisableSyntax.throw
 }
 
 /** Sole production projection factory wiring real `akka-persistence-jdbc` (`JdbcReadJournal`) →
@@ -258,6 +286,52 @@ object MonarchJdbcProjection {
         handler = () => new MonarchJdbcProjectionHandler(store, targetSlot, configuredAreaCapacities, afterSaveInTx)
       )(system)
       .withRecoveryStrategy(HandlerRecoveryStrategy.fail)
+  }
+
+  /** Clears a running slot projection's Akka-managed offset via official `ProjectionManagement.clearOffset` (`R-24`).
+    */
+  def clearRunningSlotOffset(
+      system: ActorSystem[_],
+      slot: BlueGreenSlot,
+      tag: String = MonarchProjectionTags.ReadSide,
+      projectionName: String = DefaultProjectionName
+  ): Future[Done] =
+    ProjectionManagement(system).clearOffset(projectionId(slot, tag, projectionName))
+
+  /** Clears a stopped/shadow slot's Akka-managed offset cleanly via official `ProjectionManagement.clearOffset`
+    * (`R-24`) using a zero-event `Source.never` management `ProjectionBehavior` so stale offsets from prior Blue-Green
+    * cycles are deleted by Akka's own `JdbcOffsetStore` without ever prematurely consuming journal events into an empty
+    * shadow slot (enabling repeatable `Blue -> Green -> Blue` rebuild cycles).
+    */
+  def clearSlotOffset(
+      system: ActorSystem[_],
+      dataSource: DataSource,
+      slot: BlueGreenSlot,
+      tag: String = MonarchProjectionTags.ReadSide,
+      projectionName: String = DefaultProjectionName
+  ): Future[Done] = {
+    val pid = projectionId(slot, tag, projectionName)
+    val idleSource = new SourceProvider[Offset, EventEnvelope[AnyRef]] {
+      override def source(offset: () => Future[Option[Offset]]): Future[Source[EventEnvelope[AnyRef], NotUsed]] =
+        Future.successful(Source.never[EventEnvelope[AnyRef]])
+      override def extractOffset(envelope: EventEnvelope[AnyRef]): Offset = NoOffset
+      override def extractCreationTime(envelope: EventEnvelope[AnyRef]): Long = 0L
+    }
+    val noopHandler = new JdbcHandler[EventEnvelope[AnyRef], MonarchJdbcSession] {
+      override def process(session: MonarchJdbcSession, envelope: EventEnvelope[AnyRef]): Unit = ()
+    }
+    val mgmtProj = JdbcProjection.exactlyOnce(
+      projectionId = pid,
+      sourceProvider = idleSource,
+      sessionFactory = () => new MonarchJdbcSession(dataSource),
+      handler = () => noopHandler
+    )(system)
+    val actorName = s"monarch-offset-clear-${slot.name.toLowerCase}-${UUID.randomUUID().toString}"
+    val mgmtActor = system.systemActorOf(ProjectionBehavior(mgmtProj), actorName)
+    implicit val ec: scala.concurrent.ExecutionContext = system.executionContext
+    ProjectionManagement(system).clearOffset(pid).andThen { case _ =>
+      mgmtActor ! ProjectionBehavior.Stop
+    }
   }
 
   /** Extracts the real Akka Persistence JDBC `Sequence(ordering)` offset (zero synthetic sequence counter). */
