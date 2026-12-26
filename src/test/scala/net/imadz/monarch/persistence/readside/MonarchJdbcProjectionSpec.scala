@@ -97,11 +97,11 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       assert(JdbcReadSideSchema.createReadSideTablesIfNotExists(conn) == Right(()))
     }
 
-  private def queryOffsetRowCount(ds: HikariDataSource): Int =
+  private def queryStoredOffset(ds: HikariDataSource): Option[Long] =
     Using.resource(ds.getConnection()) { conn =>
       Using.resource(conn.createStatement()) { st =>
-        Using.resource(st.executeQuery("SELECT COUNT(*) FROM akka_projection_offset_store")) { rs =>
-          if (rs.next()) rs.getInt(1) else 0
+        Using.resource(st.executeQuery("SELECT current_offset FROM akka_projection_offset_store")) { rs =>
+          if (rs.next()) Some(rs.getString(1).toLong) else None
         }
       }
     }
@@ -339,31 +339,77 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       assert(projected.splitMergeEdges.head.edgeKind == SplitMergeEdgeKind.GroupingLoad)
       assert(projected.splitMergeEdges.head.fromIds == Vector(pb1.value, pb2.value))
       assert(InvariantValidator.findFirstBreach(projected).isEmpty)
-      assert(queryOffsetRowCount(ds) == 1)
+      // Step 2 single watermark parity: monarch_rs_projection_meta.last_global_seq == akka_projection_offset_store.current_offset
+      assert(queryStoredOffset(ds) == Some(projected.lastGlobalSeq))
+      assert(
+        store.servingStatus() == Right(
+          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Running, projected.lastGlobalSeq, None)
+        )
+      )
 
       // 6. Stop and restart projection -> resumes idempotently from akka_projection_offset_store without duplicating rows
       testKit.stop(projActor)
       val restartedActor = testKit.spawn(ProjectionBehavior(projection), "monarch-jdbc-projection-restarted")
       Thread.sleep(300L)
       val afterRestart = store.loadState().fold(e => fail(s"$e"), identity)
-      assert(afterRestart.lastGlobalSeq == taggedCount.toLong)
+      assert(afterRestart.lastGlobalSeq == projected.lastGlobalSeq)
+      assert(queryStoredOffset(ds) == Some(afterRestart.lastGlobalSeq))
       assert(afterRestart.timeline.size == projected.timeline.size)
       assert(afterRestart.groupingLoadCount == 1L)
       assert(InvariantValidator.findFirstBreach(afterRestart).isEmpty)
       testKit.stop(restartedActor)
 
-      // 7. Direct fail-closed check on unknown event class via adaptEventEnvelope
-      val unknownAdapted = MonarchJdbcProjection.adaptEventEnvelope(
-        afterRestart,
-        EventEnvelope(
-          offset = akka.persistence.query.Sequence(99L),
-          persistenceId = "unknown-1",
-          sequenceNr = 1L,
-          event = "unexpected-unregistered-event",
-          timestamp = BaseTs + 999L
+      // 7. Audited Blue-Green rebuild directly from JdbcReadJournal with honest servingStatus & exact offset parity
+      val observedStatusDuringRebuild =
+        new java.util.concurrent.atomic.AtomicReference[Option[ReadSideServingStatus]](None)
+      val rebuildFut = MonarchJdbcProjection.rebuildBlueGreenFromJournal(
+        system = testKit.system,
+        store = store,
+        operatorId = "op-sre",
+        reason = "blue-green-parity-check",
+        nowMillis = BaseTs + 500L,
+        configuredAreaCapacities = Map(areaId -> areaCap),
+        onShadowPrepared = Some(st => observedStatusDuringRebuild.set(Some(st)))
+      )
+      val rebuilt =
+        scala.concurrent.Await.result(rebuildFut, 15.seconds).fold(e => fail(s"Rebuild failed: $e"), identity)
+      // During rebuild, live readers were honestly told they were reading old slot Blue while Green was rebuilding!
+      val midStatus = observedStatusDuringRebuild.get().getOrElse(fail("Expected onShadowPrepared status"))
+      assert(midStatus.servingSlot == BlueGreenSlot.Blue)
+      assert(midStatus.rebuildTargetSlot == Some(BlueGreenSlot.Green))
+      assert(
+        midStatus.lifecycle == ProjectionLifecycle.Rebuilding(
+          None,
+          ShadowBuildStatus.Building,
+          "op-sre",
+          "blue-green-parity-check"
         )
       )
-      ReadSideFold.ingestEnvelope(afterRestart, unknownAdapted) match {
+      // After atomic swap, active slot is Green and lastGlobalSeq == akka_projection_offset_store.current_offset!
+      assert(rebuilt.activeSlot == BlueGreenSlot.Green)
+      assert(rebuilt.lastGlobalSeq == projected.lastGlobalSeq)
+      assert(queryStoredOffset(ds) == Some(rebuilt.lastGlobalSeq))
+      assert(rebuilt.groupingLoadCount == 1L)
+      assert(InvariantValidator.findFirstBreach(rebuilt).isEmpty)
+
+      // 8. Non-Sequence offset rejected fail-closed; unknown event halts UnknownEventType
+      assert(
+        MonarchJdbcProjection.extractSequenceOffset(akka.persistence.query.NoOffset) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidGlobalSeq))
+      )
+      val unknownAdapted = MonarchJdbcProjection
+        .adaptEventEnvelope(
+          rebuilt,
+          EventEnvelope(
+            offset = akka.persistence.query.Sequence(99L),
+            persistenceId = "unknown-1",
+            sequenceNr = 1L,
+            event = "unexpected-unregistered-event",
+            timestamp = BaseTs + 999L
+          )
+        )
+        .fold(e => fail(s"$e"), identity)
+      ReadSideFold.ingestJournalOffsetEnvelope(rebuilt, unknownAdapted) match {
         case ProjectionOutcome.Transitioned("projectionPhase", ProjectionLifecycle.HaltedPhaseName, halted) =>
           assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.UnknownEventType))
         case other =>

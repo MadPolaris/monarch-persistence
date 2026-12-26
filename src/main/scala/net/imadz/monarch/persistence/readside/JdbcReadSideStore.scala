@@ -7,6 +7,7 @@ import net.imadz.monarch.persistence.readside.ReadSideJsonCodecs._
 
 import java.sql.{Connection, ResultSet}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.locks.ReentrantLock
 import javax.sql.DataSource
 import scala.util.{Try, Using}
 
@@ -24,10 +25,25 @@ final class JdbcReadSideStore private (
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val activeSlotRef = new AtomicReference[BlueGreenSlot](initialSlot)
   private val closedFlag = new AtomicBoolean(false)
+  private val writeLock = new ReentrantLock()
 
   override def activeSlot: BlueGreenSlot = activeSlotRef.get()
 
   override def dialect: JdbcSqlDialect = settings.jdbcDialect
+
+  override def servingStatus(): Either[RejectCode, ReadSideServingStatus] =
+    loadState().map { st =>
+      val target = st.lifecycle match {
+        case ProjectionLifecycle.Rebuilding(_, _, _, _) => Some(st.activeSlot.opposite)
+        case _ => None
+      }
+      ReadSideServingStatus(
+        servingSlot = st.activeSlot,
+        lifecycle = st.lifecycle,
+        lastGlobalSeq = st.lastGlobalSeq,
+        rebuildTargetSlot = target
+      )
+    }
 
   override def loadState(): Either[RejectCode, ReadSideProjectionState] =
     withReadConnection { conn =>
@@ -265,6 +281,30 @@ final class JdbcReadSideStore private (
       }
     }
 
+  /** Atomically commits a Blue-Green slot swap AND synchronizes `akka_projection_offset_store` to the shadow slot's
+    * exact replayed Akka `Sequence` offset in ONE ACID JDBC transaction (`R-23`).
+    */
+  def commitBlueGreenSwapWithOffset(
+      projectionName: String,
+      projectionKey: String,
+      replayedOffset: Long,
+      updatedAtMillis: Long
+  ): Either[RejectCode, BlueGreenSlot] =
+    withWriteTransaction { conn =>
+      val nextSlot = activeSlotRef.get().opposite
+      for {
+        _ <- loadMetaRow(conn, nextSlot).flatMap {
+          case Some(_) => Right(())
+          case None => Left(StoreErr)
+        }
+        _ <- updateActiveSlotInConnection(conn, nextSlot)
+        _ <- upsertProjectionSequenceOffset(conn, projectionName, projectionKey, replayedOffset, updatedAtMillis)
+      } yield {
+        activeSlotRef.set(nextSlot)
+        nextSlot
+      }
+    }
+
   override def discardShadowSlot(): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
       val shadow = activeSlotRef.get().opposite
@@ -283,33 +323,43 @@ final class JdbcReadSideStore private (
     else
       Try {
         Using.resource(dataSource.getConnection()) { conn =>
+          val prevAutoCommit = conn.getAutoCommit
+          conn.setAutoCommit(false)
           conn.setReadOnly(true)
           try fn(conn)
-          finally conn.setReadOnly(false)
+          finally {
+            Try(conn.rollback())
+            Try(conn.setReadOnly(false))
+            Try(conn.setAutoCommit(prevAutoCommit))
+          }
         }
       }.toEither.left.map(_ => StoreErr).flatMap(identity)
 
   private def withWriteTransaction[A](fn: Connection => Either[RejectCode, A]): Either[RejectCode, A] =
     if (closedFlag.get()) Left(StoreErr)
-    else
-      Try {
-        Using.resource(dataSource.getConnection()) { conn =>
-          val prevAutoCommit = conn.getAutoCommit
-          conn.setAutoCommit(false)
-          try {
-            fn(conn) match {
-              case ok @ Right(_) =>
-                conn.commit()
-                ok
-              case err @ Left(_) =>
-                conn.rollback()
-                err
+    else {
+      writeLock.lock()
+      try
+        Try {
+          Using.resource(dataSource.getConnection()) { conn =>
+            val prevAutoCommit = conn.getAutoCommit
+            conn.setAutoCommit(false)
+            try {
+              fn(conn) match {
+                case ok @ Right(_) =>
+                  conn.commit()
+                  ok
+                case err @ Left(_) =>
+                  conn.rollback()
+                  err
+              }
+            } finally {
+              Try(conn.setAutoCommit(prevAutoCommit))
             }
-          } finally {
-            conn.setAutoCommit(prevAutoCommit)
           }
-        }
-      }.toEither.left.map(_ => StoreErr).flatMap(identity)
+        }.toEither.left.map(_ => StoreErr).flatMap(identity)
+      finally writeLock.unlock()
+    }
 
   private def validatePageParams(limit: Int, offset: Int): Either[RejectCode, Unit] =
     if (limit > 0 && offset >= 0) Right(())
@@ -481,7 +531,9 @@ object JdbcReadSideStore {
       jdbcUrl: String,
       username: String,
       password: String,
-      settings: ReadSideProjectionSettings
+      settings: ReadSideProjectionSettings,
+      schema: Option[String] = None,
+      autoCreateTables: Boolean = true
   ): Either[RejectCode, JdbcReadSideStore] =
     if (jdbcUrl.trim.isEmpty) {
       Left(CoreRejectCodes.harmless(s"${ReadSideRejectCodes.InvalidReadSideSettings}:jdbcUrl"))
@@ -494,11 +546,12 @@ object JdbcReadSideStore {
         cfg.setDriverClassName(settings.jdbcDialect.jdbcDriverClass)
         cfg.setMaximumPoolSize(settings.jdbcPoolMaxSize)
         cfg.setConnectionTimeout(settings.jdbcConnectionTimeoutMillis.toLong)
+        schema.map(_.trim).filter(_.nonEmpty).foreach(cfg.setSchema)
         new HikariDataSource(cfg)
       }.toEither.left
         .map(_ => StoreErr)
         .flatMap { pool =>
-          openDataSource(pool, Some(pool), settings) match {
+          openDataSource(pool, Some(pool), settings, autoCreateTables) match {
             case ok @ Right(_) => ok
             case Left(err) =>
               pool.close()
@@ -510,14 +563,16 @@ object JdbcReadSideStore {
   /** Opens a `JdbcReadSideStore` on a caller-managed `DataSource` (e.g. shared with `akka-projection-jdbc`). */
   def open(
       dataSource: DataSource,
-      settings: ReadSideProjectionSettings
+      settings: ReadSideProjectionSettings,
+      autoCreateTables: Boolean = true
   ): Either[RejectCode, JdbcReadSideStore] =
-    openDataSource(dataSource, None, settings)
+    openDataSource(dataSource, None, settings, autoCreateTables)
 
   private def openDataSource(
       dataSource: DataSource,
       ownedPool: Option[HikariDataSource],
-      settings: ReadSideProjectionSettings
+      settings: ReadSideProjectionSettings,
+      autoCreateTables: Boolean
   ): Either[RejectCode, JdbcReadSideStore] =
     Try {
       Using.resource(dataSource.getConnection()) { conn =>
@@ -525,23 +580,14 @@ object JdbcReadSideStore {
         conn.setAutoCommit(false)
         try {
           val init = for {
-            _ <- createReadSideTablesIfNotExists(conn)
+            _ <- if (autoCreateTables) createReadSideTablesIfNotExists(conn) else Right(())
             slot <- loadOrInitializeActiveSlot(conn)
           } yield slot
           init match {
-            case Right(slot) =>
-              conn.commit()
-              Right(slot)
-            case Left(err) =>
-              conn.rollback()
-              Left(err)
+            case Right(slot) => conn.commit(); Right(slot)
+            case Left(err) => conn.rollback(); Left(err)
           }
-        } finally {
-          conn.setAutoCommit(prevAutoCommit)
-        }
+        } finally Try(conn.setAutoCommit(prevAutoCommit))
       }
-    }.toEither.left
-      .map(_ => StoreErr)
-      .flatMap(identity)
-      .map(slot => new JdbcReadSideStore(dataSource, ownedPool, settings, slot))
+    }.toEither.left.map(_ => StoreErr).flatMap(identity).map(new JdbcReadSideStore(dataSource, ownedPool, settings, _))
 }

@@ -1,9 +1,6 @@
 package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
-import net.imadz.monarch.persistence.controlplane.ControlPlaneEvent
-import net.imadz.monarch.persistence.equipment.{EquipmentHostEvent, EquipmentManagerEvent}
-import net.imadz.monarch.persistence.lot.LotEvent
 
 /** Outcome of a pure `ReadSideProjection` state transition aligned with EARS Contract TCKs. */
 sealed trait ProjectionOutcome
@@ -125,11 +122,33 @@ object ReadSideFold {
     state.copy(areas = state.areas.updated(areaId, updated))
   }
 
-  /** Ingests one typed `ProjectionEnvelope` with strict continuity, idempotency, and fail-closed halt semantics. */
+  /** Ingests one typed `ProjectionEnvelope` with strict contiguous `globalSeq == lastGlobalSeq + 1` semantics (locked
+    * EARS contract).
+    */
   def ingestEnvelope(
       state: ReadSideProjectionState,
       envelope: ProjectionEnvelope,
       ctx: IngestEnvelopeContext = IngestEnvelopeContext()
+  ): ProjectionOutcome =
+    ingestEnvelopeInternal(state, envelope, ctx, strictContiguousGlobalSeq = true)
+
+  /** Ingests one typed `ProjectionEnvelope` carrying the real Akka Persistence JDBC `Sequence(ordering)` offset as
+    * `globalSeq` (single watermark aligned 1:1 with `akka_projection_offset_store`; enforces strict monotonic journal
+    * offset + strict contiguous per-aggregate `sequenceNr == lastAgg + 1`, tolerating sparse PostgreSQL `BIGSERIAL`
+    * gaps from rolled-back write transactions or untagged events).
+    */
+  def ingestJournalOffsetEnvelope(
+      state: ReadSideProjectionState,
+      envelope: ProjectionEnvelope,
+      ctx: IngestEnvelopeContext = IngestEnvelopeContext()
+  ): ProjectionOutcome =
+    ingestEnvelopeInternal(state, envelope, ctx, strictContiguousGlobalSeq = false)
+
+  private def ingestEnvelopeInternal(
+      state: ReadSideProjectionState,
+      envelope: ProjectionEnvelope,
+      ctx: IngestEnvelopeContext,
+      strictContiguousGlobalSeq: Boolean
   ): ProjectionOutcome =
     state.lifecycle match {
       case ProjectionLifecycle.Halted(_) =>
@@ -137,13 +156,14 @@ object ReadSideFold {
       case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding))
       case ProjectionLifecycle.Running =>
-        ingestWhileRunning(state, envelope, ctx)
+        ingestWhileRunning(state, envelope, ctx, strictContiguousGlobalSeq)
     }
 
   private def ingestWhileRunning(
       state: ReadSideProjectionState,
       envelope: ProjectionEnvelope,
-      ctx: IngestEnvelopeContext
+      ctx: IngestEnvelopeContext,
+      strictContiguousGlobalSeq: Boolean
   ): ProjectionOutcome = {
     val payloadKindMismatch = envelope.payload match {
       case _: JournalEventPayload.Unknown => false
@@ -174,7 +194,7 @@ object ReadSideFold {
             s"""{"eventType":${ReadSideJsonCodecs.jsonEscape(u.rawEventType)}}"""
           )
         case knownPayload =>
-          ingestKnownPayload(state, envelope, knownPayload, ctx)
+          ingestKnownPayload(state, envelope, knownPayload, ctx, strictContiguousGlobalSeq)
       }
     }
   }
@@ -183,7 +203,8 @@ object ReadSideFold {
       state: ReadSideProjectionState,
       envelope: ProjectionEnvelope,
       payload: JournalEventPayload,
-      ctx: IngestEnvelopeContext
+      ctx: IngestEnvelopeContext,
+      strictContiguousGlobalSeq: Boolean
   ): ProjectionOutcome = {
     val lastAgg = state.lastAggregateSeqFor(envelope.persistenceId)
     if (envelope.globalSeq <= 0L) {
@@ -194,7 +215,7 @@ object ReadSideFold {
       ProjectionOutcome.SucceededEmpty(state)
     } else if (envelope.globalSeq <= state.lastGlobalSeq && envelope.sequenceNr > lastAgg) {
       haltSequenceGap(state, envelope, lastAgg)
-    } else if (envelope.globalSeq > state.lastGlobalSeq + 1L) {
+    } else if (strictContiguousGlobalSeq && envelope.globalSeq > state.lastGlobalSeq + 1L) {
       haltSequenceGap(state, envelope, lastAgg)
     } else if (envelope.sequenceNr != lastAgg + 1L) {
       haltSequenceGap(state, envelope, lastAgg)
@@ -271,174 +292,13 @@ object ReadSideFold {
           journalCursor = JournalCursorStatus.Lagging
         )
     }
-    afterEvent.copy(timeline = afterEvent.timeline :+ buildTimelineEntry(afterEvent, envelope, payload))
+    afterEvent.copy(timeline =
+      afterEvent.timeline :+ JournalEnvelopeAdapter.buildTimelineEntry(afterEvent, envelope, payload)
+    )
   }
 
   private def flagTerminalMutation(state: ReadSideProjectionState): ReadSideProjectionState =
     state.copy(invariantWitness = state.invariantWitness.copy(activationOrTombstoneBroken = true))
-
-  private def buildTimelineEntry(
-      state: ReadSideProjectionState,
-      env: ProjectionEnvelope,
-      payload: JournalEventPayload
-  ): TimelineView = {
-    val (woOpt, origLotOpt, lotOpt, eqOpt, areaOpt, eabOpt) = extractTimelineRefs(state, payload)
-    TimelineView(
-      globalSeq = env.globalSeq,
-      occurredAtMillis = env.occurredAtMillis,
-      correlationId = env.correlationId,
-      lane = payload.defaultLane,
-      aggregateType = env.aggregateType,
-      aggregateId = env.aggregateId,
-      eventType = payload.eventType,
-      summary = payload.eventType,
-      workOrderId = woOpt,
-      originalLotId = origLotOpt,
-      lotId = lotOpt,
-      equipmentId = eqOpt,
-      areaId = areaOpt,
-      equipmentAreaBatchId = eabOpt,
-      operatorId = env.operatorId,
-      reason = env.reason
-    )
-  }
-
-  private def nonEmptyOpt(raw: String): Option[String] =
-    if (raw.trim.nonEmpty) Some(raw) else None
-
-  private def extractTimelineRefs(
-      state: ReadSideProjectionState,
-      payload: JournalEventPayload
-  ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = payload match {
-    case JournalEventPayload.WorkOrder(woId, _) =>
-      (nonEmptyOpt(woId.value), None, None, None, None, None)
-    case JournalEventPayload.Lot(woId, origId, e) =>
-      extractLotTimelineRefs(state, woId, origId, e)
-    case JournalEventPayload.Area(areaId, e) =>
-      extractAreaTimelineRefs(areaId, e)
-    case JournalEventPayload.Host(areaId, eqId, e) =>
-      extractHostTimelineRefs(areaId, eqId, e)
-    case JournalEventPayload.ControlPlane(e) =>
-      extractCpTimelineRefs(e)
-    case _: JournalEventPayload.Unknown =>
-      (None, None, None, None, None, None)
-  }
-
-  private def extractLotTimelineRefs(
-      state: ReadSideProjectionState,
-      woId: WorkOrderId,
-      origId: OriginalLotId,
-      e: LotEvent
-  ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = {
-    val lotViewOpt = state.lots.get(origId)
-    val resolvedWo = nonEmptyOpt(woId.value).orElse(lotViewOpt.flatMap(l => nonEmptyOpt(l.workOrderId.value)))
-    val eventLot = e match {
-      case init: LotEvent.LotInitialized => nonEmptyOpt(init.lotId.value)
-      case _ => None
-    }
-    val resolvedLot = eventLot.orElse(lotViewOpt.flatMap(l => nonEmptyOpt(l.lotId.value)))
-    (resolvedWo, nonEmptyOpt(origId.value), resolvedLot, None, None, None)
-  }
-
-  private def extractAreaTimelineRefs(
-      areaId: AreaId,
-      e: EquipmentManagerEvent
-  ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = {
-    val areaOpt = nonEmptyOpt(areaId.value)
-    e match {
-      case x: EquipmentManagerEvent.AreaBatchRegistered =>
-        (
-          nonEmptyOpt(x.entry.workOrderId.value),
-          nonEmptyOpt(x.entry.originalLotId.value),
-          nonEmptyOpt(x.entry.lotId.value),
-          None,
-          areaOpt,
-          None
-        )
-      case x: EquipmentManagerEvent.AreaBatchPulled =>
-        (
-          nonEmptyOpt(x.workOrderId.value),
-          None,
-          nonEmptyOpt(x.lotId.value),
-          x.assignedEquipmentId.flatMap(id => nonEmptyOpt(id.value)),
-          areaOpt,
-          nonEmptyOpt(x.equipmentAreaBatchId.value)
-        )
-      case x: EquipmentManagerEvent.AreaGroupingLoaded =>
-        (
-          x.workOrderIds.headOption.flatMap(id => nonEmptyOpt(id.value)),
-          None,
-          x.lotIds.headOption.flatMap(id => nonEmptyOpt(id.value)),
-          x.assignedEquipmentId.flatMap(id => nonEmptyOpt(id.value)),
-          areaOpt,
-          nonEmptyOpt(x.equipmentAreaBatchId.value)
-        )
-      case other =>
-        val eabOpt = other match {
-          case x: EquipmentManagerEvent.AreaPrepareFailedAccounted => nonEmptyOpt(x.equipmentAreaBatchId.value)
-          case x: EquipmentManagerEvent.AreaCapacityReleased => nonEmptyOpt(x.equipmentAreaBatchId.value)
-          case _ => None
-        }
-        (None, None, None, None, areaOpt, eabOpt)
-    }
-  }
-
-  private def extractHostTimelineRefs(
-      areaId: AreaId,
-      eqId: EquipmentId,
-      e: EquipmentHostEvent
-  ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = {
-    val (woOpt, lotOpt) = e match {
-      case x: EquipmentHostEvent.PrepareRequested =>
-        (nonEmptyOpt(x.workOrderId.value), nonEmptyOpt(x.lotId.value))
-      case x: EquipmentHostEvent.StartFailed =>
-        (nonEmptyOpt(x.outboxEntry.workOrderId.value), nonEmptyOpt(x.outboxEntry.lotId.value))
-      case x: EquipmentHostEvent.ProcessingCompletedRecorded =>
-        (nonEmptyOpt(x.outboxEntry.workOrderId.value), nonEmptyOpt(x.outboxEntry.lotId.value))
-      case x: EquipmentHostEvent.VerificationResolved =>
-        (
-          x.outboxEntry.flatMap(o => nonEmptyOpt(o.workOrderId.value)),
-          x.outboxEntry.flatMap(o => nonEmptyOpt(o.lotId.value))
-        )
-      case _ => (None, None)
-    }
-    (
-      woOpt,
-      None,
-      lotOpt,
-      nonEmptyOpt(eqId.value),
-      nonEmptyOpt(areaId.value),
-      JournalEventMetadata.hostEquipmentAreaBatchId(e).flatMap(id => nonEmptyOpt(id.value))
-    )
-  }
-
-  private def extractCpTimelineRefs(
-      e: ControlPlaneEvent
-  ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = e match {
-    case x: ControlPlaneEvent.BreakpointWaitEscalated =>
-      (nonEmptyOpt(x.workOrderId.value), None, nonEmptyOpt(x.lotId.value), None, None, None)
-    case x: ControlPlaneEvent.TokenIssuedAudit =>
-      x.audit.scope match {
-        case s: LotTokenScope =>
-          (
-            nonEmptyOpt(s.workOrderId.value),
-            None,
-            nonEmptyOpt(s.lotId.value),
-            None,
-            s.areaId.flatMap(a => nonEmptyOpt(a.value)),
-            None
-          )
-        case s: AreaOpsTokenScope =>
-          (None, None, None, None, nonEmptyOpt(s.areaId.value), None)
-      }
-    case other =>
-      val areaOpt = other match {
-        case x: ControlPlaneEvent.AreaRotationAckRecorded => nonEmptyOpt(x.areaId.value)
-        case x: ControlPlaneEvent.ExcludedAreaRejoined => nonEmptyOpt(x.areaId.value)
-        case _ => None
-      }
-      (None, None, None, None, areaOpt, None)
-  }
 
   private def haltSequenceGap(
       state: ReadSideProjectionState,

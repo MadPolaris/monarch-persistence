@@ -5778,6 +5778,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     val naiveVerifySpi = new ReadSideStoreSpi {
       override def activeSlot: BlueGreenSlot = underlying.activeSlot
       override def dialect: JdbcSqlDialect = underlying.dialect
+      override def servingStatus(): Either[RejectCode, ReadSideServingStatus] = underlying.servingStatus()
       override def loadState(): Either[RejectCode, ReadSideProjectionState] = underlying.loadState()
       override def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit] = underlying.saveState(state)
       override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =

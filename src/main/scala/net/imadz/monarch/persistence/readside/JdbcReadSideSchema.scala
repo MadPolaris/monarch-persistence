@@ -62,6 +62,7 @@ private[readside] object ReadSideTable {
 object JdbcReadSideSchema {
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val ActiveSlotPointerKey: String = "active-slot"
+  private val SeqOffsetManifest: String = "SEQ"
   private val TrueInt: Int = 1
   private val FalseInt: Int = 0
 
@@ -70,6 +71,7 @@ object JdbcReadSideSchema {
     final case class Str(value: String) extends SqlParam
     final case class Lng(value: Long) extends SqlParam
     final case class IntVal(value: Int) extends SqlParam
+    final case class Bool(value: Boolean) extends SqlParam
   }
 
   /** Idempotently creates all `monarch_rs_*` read-side tables and indexes on H2 (`MODE=PostgreSQL`) or PostgreSQL. */
@@ -120,6 +122,38 @@ object JdbcReadSideSchema {
       if (updated == 1) Right(()) else Left(StoreErr)
     }
 
+  private[readside] def upsertProjectionSequenceOffset(
+      conn: Connection,
+      projectionName: String,
+      projectionKey: String,
+      offset: Long,
+      updatedAtMillis: Long
+  ): Either[RejectCode, Unit] =
+    for {
+      _ <- execUpdate(
+        conn,
+        "DELETE FROM akka_projection_offset_store WHERE projection_name = ? AND projection_key = ?",
+        Vector(SqlParam.Str(projectionName), SqlParam.Str(projectionKey))
+      )
+      _ <-
+        if (offset > 0L)
+          execUpdate(
+            conn,
+            """INSERT INTO akka_projection_offset_store (
+              |  projection_name, projection_key, current_offset, manifest, mergeable, last_updated
+              |) VALUES (?, ?, ?, ?, ?, ?)""".stripMargin,
+            Vector(
+              SqlParam.Str(projectionName),
+              SqlParam.Str(projectionKey),
+              SqlParam.Str(offset.toString),
+              SqlParam.Str(SeqOffsetManifest),
+              SqlParam.Bool(false),
+              SqlParam.Lng(updatedAtMillis)
+            )
+          )
+        else Right(0)
+    } yield ()
+
   private[readside] def clearSlotTables(conn: Connection, slot: BlueGreenSlot): Either[RejectCode, Unit] =
     ReadSideTable.All.foldLeft[Either[RejectCode, Unit]](Right(())) { (acc, table) =>
       acc.flatMap(_ => execUpdate(conn, table.deleteBySlotSql, Vector(SqlParam.Str(slot.name))).map(_ => ()))
@@ -156,6 +190,7 @@ object JdbcReadSideSchema {
         case SqlParam.Str(v) => ps.setString(position, v)
         case SqlParam.Lng(v) => ps.setLong(position, v)
         case SqlParam.IntVal(v) => ps.setInt(position, v)
+        case SqlParam.Bool(v) => ps.setBoolean(position, v)
       }
     }
 
