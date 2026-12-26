@@ -177,14 +177,13 @@ private[readside] object LotReadSideFolder {
               case Some(id) => lot.activeProcessBatches.filterNot(_.processBatchId == id)
               case None => lot.activeProcessBatches
             }
-        val nextBatches = LotBranchReadSideHelper.retireSideBranchesOnTerminal(filteredPbs, ev.closesLotTerminal)
         val nextHistory =
           if (ev.fromManualDisposition) lot.historySummary
           else updateNodeSummary(lot.historySummary, ev.nodeId, ev.settlementClass, ev.itemCount, env.occurredAtMillis)
         val i7Breach = detectI7Breach(lot, matchedRow, ev)
         val updatedLot = applySettlementCounters(
           lot.copy(
-            activeProcessBatches = nextBatches,
+            activeProcessBatches = filteredPbs,
             historySummary = nextHistory,
             lotPhase = if (ev.closesLotTerminal) ReadSideConstants.PhaseTerminal else lot.lotPhase,
             updatedAtMillis = env.occurredAtMillis,
@@ -358,8 +357,6 @@ private[readside] object LotReadSideFolder {
         }
         val updatedLot = lot.copy(
           activeHolds = lot.activeHolds.filterNot(_.holdId == ev.holdId),
-          activeProcessBatches =
-            LotBranchReadSideHelper.retireSideBranchesOnTerminal(lot.activeProcessBatches, ev.closesLotTerminal),
           lotPhase = if (ev.closesLotTerminal) ReadSideConstants.PhaseTerminal else lot.lotPhase,
           updatedAtMillis = env.occurredAtMillis,
           lastGlobalSeq = env.globalSeq
@@ -471,8 +468,6 @@ private[readside] object LotReadSideFolder {
           failedItems = nextFailedItems,
           failedAmountMinor = nextFailedAmt,
           activeHolds = lot.activeHolds.filterNot(h => cleared.contains(h.holdId)),
-          activeProcessBatches =
-            LotBranchReadSideHelper.retireSideBranchesOnTerminal(lot.activeProcessBatches, ev.closesLotTerminal),
           pendingBreakpoints = nextPending,
           lotPhase = if (ev.closesLotTerminal) ReadSideConstants.PhaseTerminal else lot.lotPhase,
           updatedAtMillis = env.occurredAtMillis,
@@ -565,8 +560,6 @@ private[readside] object LotReadSideFolder {
       case Some(lot) =>
         val updatedLot = lot.copy(
           awaitingToken = false,
-          activeProcessBatches =
-            LotBranchReadSideHelper.retireSideBranchesOnTerminal(lot.activeProcessBatches, ev.closesLotTerminal),
           lotPhase = if (ev.closesLotTerminal) ReadSideConstants.PhaseTerminal else lot.lotPhase,
           updatedAtMillis = env.occurredAtMillis,
           lastGlobalSeq = env.globalSeq

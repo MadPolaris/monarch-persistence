@@ -5988,11 +5988,31 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         BaseTs + 7L
       )
     )
-    // Defect 2: Primary closes Lot Terminal while countsTowardConservation=false side branch stays in activeProcessBatches
-    val settleClose = JournalEnvelopeAdapter.fromLotEvent(
+    // Settle non-conservation side branch pb-r3-side cleanly before terminal close (unsettled side branch halts I-1, see Regression 18)
+    val settleSide = JournalEnvelopeAdapter.fromLotEvent(
       8L,
       "lot-r3",
       7L,
+      WoId,
+      OrigLotId,
+      LotEvent.FeedbackSettled(
+        FeedbackId("fb-r3-side"),
+        Some(ProcessBatchId("pb-r3-side")),
+        NodeA,
+        SettlementClass.Succeeded,
+        4L,
+        400L,
+        fromManualDisposition = false,
+        clearsDecisionTracking = false,
+        closesLotTerminal = false,
+        BaseTs + 8L,
+        isTerminalSettlement = true
+      )
+    )
+    val settleClose = JournalEnvelopeAdapter.fromLotEvent(
+      9L,
+      "lot-r3",
+      8L,
       WoId,
       OrigLotId,
       LotEvent.FeedbackSettled(
@@ -6005,7 +6025,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         fromManualDisposition = false,
         clearsDecisionTracking = false,
         closesLotTerminal = true,
-        BaseTs + 8L,
+        BaseTs + 9L,
         isTerminalSettlement = true
       )
     )
@@ -6017,6 +6037,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       settleUncertain,
       manualReworkUncertain,
       dispRework,
+      settleSide,
       settleClose
     ).foldLeft(s0)(foldMustSucceed(_, _))
     assert(sClosed.lots(OrigLotId).lotPhase == ReadSideConstants.PhaseTerminal)
@@ -6025,36 +6046,36 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
 
     // Defect 3 (Lot I-9): post-terminal LotTokenUpdated trips I-9
     val postTermToken = JournalEnvelopeAdapter.fromLotEvent(
-      9L,
+      10L,
       "lot-r3",
-      8L,
+      9L,
       WoId,
       OrigLotId,
-      LotEvent.LotTokenUpdated(SampleToken, closesLotTerminal = false, BaseTs + 9L)
+      LotEvent.LotTokenUpdated(SampleToken, closesLotTerminal = false, BaseTs + 10L)
     )
     val sLotRevived = foldMustSucceed(sClosed, postTermToken)
     assert(InvariantValidator.findFirstBreach(sLotRevived).map(_.invariantCode) == Some(ReadSideConstants.InvariantI9))
 
     // Defect 3 (WorkOrder I-9): post-tombstone FeederCursorAdvanced trips I-9
     val woTermR3 = JournalEnvelopeAdapter.fromWorkOrderEvent(
-      9L,
+      10L,
       "wo-r3",
       2L,
       WoId,
-      WorkOrderEvent.WorkOrderPhaseChanged(WorkOrderPhase.Terminal("rcpt-r3", BaseTs + 9L), BaseTs + 9L)
+      WorkOrderEvent.WorkOrderPhaseChanged(WorkOrderPhase.Terminal("rcpt-r3", BaseTs + 10L), BaseTs + 10L)
     )
     val woTomb = JournalEnvelopeAdapter.fromWorkOrderEvent(
-      10L,
+      11L,
       "wo-r3",
       3L,
       WoId,
       WorkOrderEvent.WorkOrderTombstoned(
-        ActivationTombstone(ActivationKey("act-r3"), WoId, "fp-r3", "rcpt-r3", BaseTs + 10L),
-        BaseTs + 10L
+        ActivationTombstone(ActivationKey("act-r3"), WoId, "fp-r3", "rcpt-r3", BaseTs + 11L),
+        BaseTs + 11L
       )
     )
     val woFeederAfterTomb = JournalEnvelopeAdapter.fromWorkOrderEvent(
-      11L,
+      12L,
       "wo-r3",
       4L,
       WoId,
@@ -10208,6 +10229,159 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     assert(
       ReadSideFold.ingestEnvelope(base0, mismatchedKindBadSchema) ==
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidEnvelopeIdentity))
+    )
+  }
+
+  test(
+    "Adversarial Regression 18: terminal close with unsettled non-conservation side-branch ProcessBatch halts I-1, and BreakpointDispatchReleased rejects side-branch conservation mismatch"
+  ) {
+    val pbMain = ProcessBatchId("pb-reg18-main")
+    val pbSide = ProcessBatchId("pb-reg18-side")
+    val initEnv = JournalEnvelopeAdapter.fromLotEvent(
+      1L,
+      "lot-reg18",
+      1L,
+      WoId,
+      OrigLotId,
+      LotEvent.LotInitialized(
+        OrigLotId,
+        LotIdVal,
+        WoId,
+        10L,
+        1000L,
+        NodeA,
+        ExecTok,
+        SampleToken,
+        65536L,
+        64,
+        BaseTs + 1L
+      )
+    )
+    val dispMain = JournalEnvelopeAdapter.fromLotEvent(
+      2L,
+      "lot-reg18",
+      2L,
+      WoId,
+      OrigLotId,
+      LotEvent.ProcessBatchDispatched(
+        pbMain,
+        NodeA,
+        ExecTok,
+        10L,
+        1000L,
+        isDecisionPoint = false,
+        countsTowardConservation = true,
+        BaseTs + 2L
+      )
+    )
+    val dispSide = JournalEnvelopeAdapter.fromLotEvent(
+      3L,
+      "lot-reg18",
+      3L,
+      WoId,
+      OrigLotId,
+      LotEvent.ProcessBatchDispatched(
+        pbSide,
+        NodeA,
+        ExecTok,
+        10L,
+        1000L,
+        isDecisionPoint = false,
+        countsTowardConservation = false,
+        BaseTs + 3L
+      )
+    )
+    val prematureClose = JournalEnvelopeAdapter.fromLotEvent(
+      4L,
+      "lot-reg18",
+      4L,
+      WoId,
+      OrigLotId,
+      LotEvent.FeedbackSettled(
+        FeedbackId("fb-reg18-1"),
+        Some(pbMain),
+        NodeA,
+        SettlementClass.Succeeded,
+        10L,
+        1000L,
+        fromManualDisposition = false,
+        clearsDecisionTracking = false,
+        closesLotTerminal = true,
+        BaseTs + 4L,
+        isTerminalSettlement = true
+      )
+    )
+    val st3 = Vector(initEnv, dispMain, dispSide).foldLeft(ReadSideProjectionState()) { (acc, env) =>
+      ReadSideFold.ingestEnvelope(acc, env) match {
+        case ProjectionOutcome.SucceededEmpty(next) => next
+        case ProjectionOutcome.Transitioned(_, _, next) => next
+        case ProjectionOutcome.Rejected(c) => fail(s"Unexpected reject on setup: $c")
+      }
+    }
+    val st4 = ReadSideFold.ingestEnvelope(st3, prematureClose) match {
+      case ProjectionOutcome.SucceededEmpty(next) => next
+      case ProjectionOutcome.Transitioned(_, _, next) => next
+      case ProjectionOutcome.Rejected(c) => fail(s"Unexpected reject on prematureClose: $c")
+    }
+    // Unsettled side-branch pbSide MUST NOT be silently dropped on terminal close -> I-1 MUST halt!
+    assert(st4.lots(OrigLotId).activeProcessBatches.map(_.processBatchId) == Vector(pbSide))
+    assert(InvariantValidator.findFirstBreach(st4).map(_.invariantCode) == Some(ReadSideConstants.InvariantI1))
+
+    // Defect #5: BreakpointDispatchReleased releasing non-conservation hold h-side MUST NOT accept releasedItems=10
+    val hSide = HoldId("h-reg18-side")
+    val hMain = HoldId("h-reg18-main")
+    val parkedLot = st3
+      .lots(OrigLotId)
+      .copy(
+        inFlightItems = 0L,
+        inFlightAmountMinor = 0L,
+        pendingBreakpointItems = 10L,
+        pendingBreakpointAmountMinor = 1000L,
+        activeProcessBatches = Vector.empty,
+        pendingBreakpoints = Vector(
+          PendingBreakpointRow(
+            primaryHoldId = hMain,
+            associatedHoldIds = Vector(hMain),
+            ruleIds = Vector("bp-rule-1"),
+            sourceNode = NodeA,
+            targetNode = NodeB,
+            itemCount = 10L,
+            amountMinor = 1000L,
+            countsTowardConservation = true,
+            parkedAtMillis = BaseTs + 2L,
+            escalationState = ReadSideConstants.EscalationNormal
+          ),
+          PendingBreakpointRow(
+            primaryHoldId = hSide,
+            associatedHoldIds = Vector(hSide),
+            ruleIds = Vector("bp-rule-2"),
+            sourceNode = NodeA,
+            targetNode = NodeB,
+            itemCount = 10L,
+            amountMinor = 1000L,
+            countsTowardConservation = false,
+            parkedAtMillis = BaseTs + 3L,
+            escalationState = ReadSideConstants.EscalationNormal
+          )
+        )
+      )
+    val stBp = st3.copy(lots = st3.lots.updated(OrigLotId, parkedLot))
+    val badReleaseEnv = JournalEnvelopeAdapter.fromLotEvent(
+      4L,
+      "lot-reg18",
+      4L,
+      WoId,
+      OrigLotId,
+      LotEvent.BreakpointDispatchReleased(
+        releasedPrimaryHoldIds = Vector(hSide),
+        releasedItems = 10L,
+        releasedAmountMinor = 1000L,
+        releasedAtMillis = BaseTs + 5L
+      )
+    )
+    assert(
+      ReadSideFold.ingestEnvelope(stBp, badReleaseEnv) ==
+        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionStoredFlagConflict))
     )
   }
 }

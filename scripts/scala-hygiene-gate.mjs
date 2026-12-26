@@ -9,6 +9,7 @@
  *     3. HYGIENE_SQL_STRING_CONCAT                 - SQL/PRAGMA string interpolation (s"DELETE FROM $t", s"PRAGMA ...=$v") (Rule 21 / OWASP)
  *     4. HYGIENE_PRAGMA_HARDCODE                   - Hardcoded PRAGMA journal_mode/synchronous/busy_timeout literals in Scala code (Rule 21)
  *     5. HYGIENE_FABRICATED_MAX_DEFAULT            - Fabricated Long.MaxValue/Int.MaxValue fallbacks or silent identityHandler unknown-event pass-through (Rules 7, 10)
+ *     6. HYGIENE_PROJECTION_FRAMEWORK_FIGHT        - Fighting Akka Projection JDBC ownership (R-24): manual DML on akka_projection_offset_store/management, manual session.commit/rollback/close inside JdbcHandler, hand-rolled currentEventsByTag replay in readside/, or JVM ReentrantLock / AtomicReference[BlueGreenSlot] crutches in readside/
  *
  *   Brownfield-ratcheted rules (0 new violations above baseline; 0 tolerance in readside/ & new files):
  *     6. HYGIENE_MAGIC_NUMBER                      - Bare numeric literals (excluding 0, 1, -1) outside val constant declarations (Rule 21)
@@ -33,6 +34,7 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_SQL_STRING_CONCAT",
   "HYGIENE_PRAGMA_HARDCODE",
   "HYGIENE_FABRICATED_MAX_DEFAULT",
+  "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
 ]);
 
 const RULES = [
@@ -44,6 +46,7 @@ const RULES = [
   "HYGIENE_SQL_STRING_CONCAT",
   "HYGIENE_PRAGMA_HARDCODE",
   "HYGIENE_FABRICATED_MAX_DEFAULT",
+  "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_SWALLOWED_ERROR",
   "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
@@ -148,6 +151,10 @@ const FABRICATED_MAX_DEFAULT_RE = /\.getOrElse\s*\(\s*(?:Long|Int)\.MaxValue\s*\
 const SWALLOWED_ERROR_RE = /\bTry\s*\([^)]*\)\.toOption\b|\bcatch\s*\{\s*case\s+_\s*=>|\.recover\s*\{\s*case\s+_\s*=>/;
 const DOMAIN_REQUIRE_THROW_RE = /\brequire\s*\(|\bthrow\s+new\b/;
 const OPTION_GUARD_RE = /\.get\s*\([^)]*\)\s*\.\s*(?:exists|forall)\s*\(/;
+const OFFSET_STORE_DML_RE = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:[a-zA-Z0-9_]+\.)?akka_projection_(?:offset_store|management)\b/i;
+const HANDLER_SESSION_TX_RE = /\bsession\.(?:commit|rollback|close)\s*\(\s*\)/;
+const HAND_ROLLED_REPLAY_RE = /\.currentEventsByTag\s*\(/;
+const READSIDE_JVM_CONCURRENCY_CRUTCH_RE = /\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -266,6 +273,22 @@ function scanFile(filePath, repoRoot) {
         file: rel,
         line: lineNo,
         rule: "HYGIENE_OPTION_GUARD_EXISTS_FORALL",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // R-24 (ZERO TOLERANCE): never fight Akka Projection JDBC framework ownership
+    if (
+      strings.some((s) => OFFSET_STORE_DML_RE.test(s.value)) ||
+      (isReadSideFile &&
+        (HANDLER_SESSION_TX_RE.test(trimmed) ||
+          HAND_ROLLED_REPLAY_RE.test(trimmed) ||
+          READSIDE_JVM_CONCURRENCY_CRUTCH_RE.test(trimmed)))
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
         excerpt: raw.trim().slice(0, 120),
       });
     }

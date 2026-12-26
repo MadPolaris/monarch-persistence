@@ -5,29 +5,29 @@ import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.readside.JdbcReadSideSchema._
 import net.imadz.monarch.persistence.readside.ReadSideJsonCodecs._
 
-import java.sql.{Connection, ResultSet}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
-import java.util.concurrent.locks.ReentrantLock
+import java.sql.Connection
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.sql.DataSource
 import scala.util.{Try, Using}
 
-/** Production JDBC implementation of `ReadSideStoreSpi` for H2 (`MODE=PostgreSQL` embedded default) and PostgreSQL via
-  * HikariCP (`wave_2b2.runtime-binding.json#readside-store-spi`, `R-21` / `R-23`, <= 600 LOC). Supports both standalone
-  * pooled operations and participating inside an `akka-projection-jdbc` `JdbcSession` ACID transaction (`exactlyOnce`).
+/** Production JDBC implementation of `ReadSideStoreSpi` for PostgreSQL (production default) and H2 (`MODE=PostgreSQL`
+  * local/fast profile) via HikariCP (`wave_2b2.runtime-binding.json#readside-store-spi`, `R-21` / `R-23`, <= 600 LOC).
+  *
+  * Delegates transaction lifecycle and offset storage 100% to `akka-projection-jdbc` (`JdbcProjection.exactlyOnce`):
+  * zero JVM write locks, zero manual `akka_projection_offset_store` SQL, and zero JVM-cached active slot trust (every
+  * read and Blue-Green operation resolves `monarch_rs_active_slot` directly from the database inside its transaction).
   */
 final class JdbcReadSideStore private (
     val dataSource: DataSource,
     ownedPool: Option[HikariDataSource],
-    settings: ReadSideProjectionSettings,
-    initialSlot: BlueGreenSlot
+    settings: ReadSideProjectionSettings
 ) extends ReadSideStoreSpi {
 
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
-  private val activeSlotRef = new AtomicReference[BlueGreenSlot](initialSlot)
   private val closedFlag = new AtomicBoolean(false)
-  private val writeLock = new ReentrantLock()
 
-  override def activeSlot: BlueGreenSlot = activeSlotRef.get()
+  override def activeSlot: BlueGreenSlot =
+    withReadConnection(loadOrInitializeActiveSlot).getOrElse(BlueGreenSlot.Blue)
 
   override def dialect: JdbcSqlDialect = settings.jdbcDialect
 
@@ -47,32 +47,43 @@ final class JdbcReadSideStore private (
 
   override def loadState(): Either[RejectCode, ReadSideProjectionState] =
     withReadConnection { conn =>
-      loadStateInConnection(conn)
+      loadOrInitializeActiveSlot(conn).flatMap(slot => loadStateForSlotInConnection(conn, slot))
     }
 
   override def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
-      saveStateInConnection(conn, state)
+      loadOrInitializeActiveSlot(conn).flatMap(slot => saveStateForSlotInConnection(conn, slot, state))
     }
 
-  /** Loads the active slot's full `ReadSideProjectionState` using a caller-owned `JdbcSession` connection. */
-  private[readside] def loadStateInConnection(conn: Connection): Either[RejectCode, ReadSideProjectionState] =
-    loadOrInitializeActiveSlot(conn).flatMap { slot =>
-      activeSlotRef.set(slot)
-      loadStateForSlot(conn, slot)
-    }
-
-  /** Persists the active slot's full `ReadSideProjectionState` inside a caller-owned `JdbcSession` transaction (atomic
-    * with `akka_projection_offset_store`).
-    */
-  private[readside] def saveStateInConnection(
+  /** Loads the specified slot's full `ReadSideProjectionState` on an Akka-managed `JdbcSession` connection. */
+  private[readside] def loadStateForSlotInConnection(
       conn: Connection,
+      slot: BlueGreenSlot
+  ): Either[RejectCode, ReadSideProjectionState] =
+    loadStateForSlot(conn, slot)
+
+  /** Persists the specified slot's full `ReadSideProjectionState` inside an Akka-managed `JdbcSession` transaction
+    * (committed/rolled back atomically with `akka_projection_offset_store` by `akka-projection-jdbc`).
+    */
+  private[readside] def saveStateForSlotInConnection(
+      conn: Connection,
+      slot: BlueGreenSlot,
       state: ReadSideProjectionState
   ): Either[RejectCode, Unit] =
-    loadOrInitializeActiveSlot(conn).flatMap { slot =>
-      activeSlotRef.set(slot)
-      persistStateForSlot(conn, slot, state, settings.maxTokenAuditRetained)
-    }
+    persistStateForSlot(conn, slot, state, settings.maxTokenAuditRetained)
+
+  /** Loads a specific slot's state in its own read transaction (e.g., verifying a shadow slot during rebuild). */
+  def loadStateForSlot(slot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
+    withReadConnection(conn => loadStateForSlot(conn, slot))
+
+  /** Persists a specific slot's state in its own short ACID transaction (used for Halted violation audit before failing
+    * the Akka Projection transaction so offset stays frozen prior to the bad event).
+    */
+  private[readside] def saveStateForSlot(
+      slot: BlueGreenSlot,
+      state: ReadSideProjectionState
+  ): Either[RejectCode, Unit] =
+    withWriteTransaction(conn => persistStateForSlot(conn, slot, state, settings.maxTokenAuditRetained))
 
   override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =
     withActiveSlotRead { (conn, slot) =>
@@ -186,7 +197,6 @@ final class JdbcReadSideStore private (
   override def pruneTimelineOlderThan(cutoffMillis: Long): Either[RejectCode, Int] =
     withWriteTransaction { conn =>
       loadOrInitializeActiveSlot(conn).flatMap { slot =>
-        activeSlotRef.set(slot)
         execUpdate(
           conn,
           "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ? AND occurred_at_millis < ?",
@@ -240,71 +250,119 @@ final class JdbcReadSideStore private (
 
   override def prepareShadowSlot(): Either[RejectCode, BlueGreenSlot] =
     withWriteTransaction { conn =>
-      val shadow = activeSlotRef.get().opposite
-      clearSlotTables(conn, shadow).map(_ => shadow)
+      for {
+        current <- loadOrInitializeActiveSlot(conn)
+        shadow = current.opposite
+        _ <- clearSlotTables(conn, shadow)
+      } yield shadow
+    }
+
+  /** Marks the authoritative DB active slot as `Rebuilding` (exposing honest `ReadSideServingStatus` to live readers
+    * without interrupting them) and clears the opposite shadow slot in ONE ACID transaction before starting a standard
+    * Akka `JdbcProjection.exactlyOnce` on the shadow slot.
+    */
+  def startShadowRebuild(
+      operatorId: String,
+      reason: String
+  ): Either[RejectCode, (BlueGreenSlot, BlueGreenSlot, ReadSideServingStatus)] =
+    withWriteTransaction { conn =>
+      for {
+        current <- loadOrInitializeActiveSlot(conn)
+        currentState <- loadStateForSlot(conn, current)
+        started <- ReadSideFold.rebuildBlueGreen(currentState, RebuildBlueGreenAction.Start(operatorId, reason)) match {
+          case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
+          case ProjectionOutcome.SucceededEmpty(next) => Right(next)
+          case ProjectionOutcome.Rejected(code) => Left(code)
+        }
+        shadow = current.opposite
+        _ <- persistStateForSlot(conn, current, started, settings.maxTokenAuditRetained)
+        _ <- clearSlotTables(conn, shadow)
+      } yield {
+        val status = ReadSideServingStatus(current, started.lifecycle, started.lastGlobalSeq, Some(shadow))
+        (current, shadow, status)
+      }
+    }
+
+  /** Aborts an in-progress shadow rebuild cleanly (only if `expectedActiveSlot` is still active in DB), clearing the
+    * shadow slot and restoring the live slot's previous lifecycle.
+    */
+  def abortShadowRebuild(
+      expectedActiveSlot: BlueGreenSlot,
+      previousLifecycle: ProjectionLifecycle
+  ): Either[RejectCode, Unit] =
+    withWriteTransaction { conn =>
+      for {
+        current <- loadOrInitializeActiveSlot(conn)
+        _ <- if (current == expectedActiveSlot) Right(()) else Left(StoreErr)
+        currentState <- loadStateForSlot(conn, current)
+        _ <- persistStateForSlot(
+          conn,
+          current,
+          currentState.copy(lifecycle = previousLifecycle),
+          settings.maxTokenAuditRetained
+        )
+        _ <- clearSlotTables(conn, current.opposite)
+      } yield ()
     }
 
   override def writeShadowState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
-      val shadow = activeSlotRef.get().opposite
-      persistStateForSlot(conn, shadow, state, settings.maxTokenAuditRetained)
+      loadOrInitializeActiveSlot(conn).flatMap { current =>
+        persistStateForSlot(conn, current.opposite, state, settings.maxTokenAuditRetained)
+      }
     }
 
   override def verifyShadowSlot(): Either[RejectCode, Boolean] =
     withReadConnection { conn =>
-      val shadow = activeSlotRef.get().opposite
-      loadMetaRow(conn, shadow).flatMap {
-        case None => Right(false)
-        case Some(_) =>
-          loadStateForSlot(conn, shadow).map { loaded =>
-            val invariantsOk = InvariantValidator.findFirstBreach(loaded).isEmpty
-            val phaseOk = loaded.lifecycle == ProjectionLifecycle.Running
-            invariantsOk && phaseOk
-          }
+      loadOrInitializeActiveSlot(conn).flatMap { current =>
+        val shadow = current.opposite
+        loadMetaRow(conn, shadow).flatMap {
+          case None => Right(false)
+          case Some(_) =>
+            loadStateForSlot(conn, shadow).map { loaded =>
+              val invariantsOk = InvariantValidator.findFirstBreach(loaded).isEmpty
+              val phaseOk = loaded.lifecycle == ProjectionLifecycle.Running
+              invariantsOk && phaseOk
+            }
+        }
       }
     }
 
   override def commitBlueGreenSwap(): Either[RejectCode, BlueGreenSlot] =
     withWriteTransaction { conn =>
-      val nextSlot = activeSlotRef.get().opposite
-      loadMetaRow(conn, nextSlot).flatMap {
-        case None => Left(StoreErr)
-        case Some(_) =>
-          updateActiveSlotInConnection(conn, nextSlot).map { _ =>
-            activeSlotRef.set(nextSlot)
-            nextSlot
-          }
-      }
+      loadOrInitializeActiveSlot(conn).flatMap(current => commitSwapInConnection(conn, current))
     }
 
-  /** Atomically commits a Blue-Green slot swap AND synchronizes `akka_projection_offset_store` to the shadow slot's
-    * exact replayed Akka `Sequence` offset in ONE ACID JDBC transaction (`R-23`).
+  /** Compare-and-swap atomic Blue-Green pointer cutover (`WHERE pointer_id = 'active-slot' AND active_slot = ?`). Fails
+    * closed if another coordinator already flipped the active slot. Zero `akka_projection_offset_store` mutation: each
+    * slot's Akka Projection owns its own offset.
     */
-  def commitBlueGreenSwapWithOffset(
-      projectionName: String,
-      projectionKey: String,
-      replayedOffset: Long,
-      updatedAtMillis: Long
-  ): Either[RejectCode, BlueGreenSlot] =
+  def commitBlueGreenSwap(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, BlueGreenSlot] =
     withWriteTransaction { conn =>
-      val nextSlot = activeSlotRef.get().opposite
-      for {
-        _ <- loadMetaRow(conn, nextSlot).flatMap {
-          case Some(_) => Right(())
-          case None => Left(StoreErr)
-        }
-        _ <- updateActiveSlotInConnection(conn, nextSlot)
-        _ <- upsertProjectionSequenceOffset(conn, projectionName, projectionKey, replayedOffset, updatedAtMillis)
-      } yield {
-        activeSlotRef.set(nextSlot)
-        nextSlot
-      }
+      commitSwapInConnection(conn, expectedActiveSlot)
     }
+
+  private def commitSwapInConnection(
+      conn: Connection,
+      expectedCurrent: BlueGreenSlot
+  ): Either[RejectCode, BlueGreenSlot] = {
+    val nextSlot = expectedCurrent.opposite
+    for {
+      current <- loadOrInitializeActiveSlot(conn)
+      _ <- if (current == expectedCurrent) Right(()) else Left(StoreErr)
+      _ <- loadMetaRow(conn, nextSlot).flatMap {
+        case Some(_) => Right(())
+        case None => Left(StoreErr)
+      }
+      _ <- compareAndSwapActiveSlotInConnection(conn, expectedCurrent, nextSlot)
+    } yield nextSlot
+  }
 
   override def discardShadowSlot(): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
-      val shadow = activeSlotRef.get().opposite
-      clearSlotTables(conn, shadow)
+      loadOrInitializeActiveSlot(conn).flatMap { current =>
+        clearSlotTables(conn, current.opposite)
+      }
     }
 
   override def close(): Unit =
@@ -316,10 +374,7 @@ final class JdbcReadSideStore private (
 
   private def withActiveSlotRead[A](fn: (Connection, BlueGreenSlot) => Either[RejectCode, A]): Either[RejectCode, A] =
     withReadConnection { conn =>
-      loadOrInitializeActiveSlot(conn).flatMap { slot =>
-        activeSlotRef.set(slot)
-        fn(conn, slot)
-      }
+      loadOrInitializeActiveSlot(conn).flatMap(slot => fn(conn, slot))
     }
 
   private def withReadConnection[A](fn: Connection => Either[RejectCode, A]): Either[RejectCode, A] =
@@ -332,38 +387,34 @@ final class JdbcReadSideStore private (
           conn.setReadOnly(true)
           try fn(conn)
           finally {
-            Try(conn.rollback())
-            Try(conn.setReadOnly(false))
-            Try(conn.setAutoCommit(prevAutoCommit))
+            val _ = Try(conn.rollback())
+            val _ = Try(conn.setReadOnly(false))
+            val _ = Try(conn.setAutoCommit(prevAutoCommit))
           }
         }
       }.toEither.left.map(_ => StoreErr).flatMap(identity)
 
   private def withWriteTransaction[A](fn: Connection => Either[RejectCode, A]): Either[RejectCode, A] =
     if (closedFlag.get()) Left(StoreErr)
-    else {
-      writeLock.lock()
-      try
-        Try {
-          Using.resource(dataSource.getConnection()) { conn =>
-            val prevAutoCommit = conn.getAutoCommit
-            conn.setAutoCommit(false)
-            try {
-              fn(conn) match {
-                case ok @ Right(_) =>
-                  conn.commit()
-                  ok
-                case err @ Left(_) =>
-                  conn.rollback()
-                  err
-              }
-            } finally {
-              Try(conn.setAutoCommit(prevAutoCommit))
+    else
+      Try {
+        Using.resource(dataSource.getConnection()) { conn =>
+          val prevAutoCommit = conn.getAutoCommit
+          conn.setAutoCommit(false)
+          try {
+            fn(conn) match {
+              case ok @ Right(_) =>
+                conn.commit()
+                ok
+              case err @ Left(_) =>
+                conn.rollback()
+                err
             }
+          } finally {
+            val _ = Try(conn.setAutoCommit(prevAutoCommit))
           }
-        }.toEither.left.map(_ => StoreErr).flatMap(identity)
-      finally writeLock.unlock()
-    }
+        }
+      }.toEither.left.map(_ => StoreErr).flatMap(identity)
 
   private def validatePageParams(limit: Int, offset: Int): Either[RejectCode, Unit] =
     if (limit > 0 && offset >= 0) Right(())
@@ -421,14 +472,8 @@ final class JdbcReadSideStore private (
         slotParam
       )
     } yield {
-      val base = metaOpt match {
-        case Some(m) => m
-        case None => ReadSideProjectionState(activeSlot = slot)
-      }
-      val cp = cpOpt match {
-        case Some(v) => v
-        case None => ControlPlaneView.Empty
-      }
+      val base = metaOpt.getOrElse(ReadSideProjectionState(activeSlot = slot))
+      val cp = cpOpt.getOrElse(ControlPlaneView.Empty)
       base.copy(
         workOrders = wos.map(w => w.workOrderId -> w).toMap,
         lots = lots.map(l => l.originalLotId -> l).toMap,
@@ -441,96 +486,11 @@ final class JdbcReadSideStore private (
       )
     }
   }
-
-  private def loadMetaRow(
-      conn: Connection,
-      expectedSlot: BlueGreenSlot
-  ): Either[RejectCode, Option[ReadSideProjectionState]] =
-    Try {
-      Using.resource(
-        conn.prepareStatement(
-          """SELECT projection_phase, halt_reason, rebuild_shadow_ready, rebuild_operator_id, rebuild_reason,
-            |  active_slot, journal_cursor_caught_up, last_global_seq, side_branch_count, grouping_load_count,
-            |  aggregate_versions_json, invariant_witness_json
-            |FROM monarch_rs_projection_meta WHERE slot_name = ? AND singleton_id = ?""".stripMargin
-        )
-      ) { ps =>
-        bindParams(ps, Vector(SqlParam.Str(expectedSlot.name), SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId)))
-        Using.resource(ps.executeQuery()) { rs =>
-          if (!rs.next()) Right(None)
-          else decodeMetaResultSet(rs, expectedSlot).map(Some.apply)
-        }
-      }
-    }.toEither.left.map(_ => StoreErr).flatMap(identity)
-
-  private def decodeMetaResultSet(
-      rs: ResultSet,
-      expectedSlot: BlueGreenSlot
-  ): Either[RejectCode, ReadSideProjectionState] = {
-    val phaseName = Option(rs.getString("projection_phase")).getOrElse("")
-    val haltReasonName = Option(rs.getString("halt_reason")).getOrElse("")
-    val shadowReady = rs.getInt("rebuild_shadow_ready") == 1
-    val opId = Option(rs.getString("rebuild_operator_id")).getOrElse("")
-    val reason = Option(rs.getString("rebuild_reason")).getOrElse("")
-    val slotName = Option(rs.getString("active_slot")).getOrElse("")
-    val caughtUp = rs.getInt("journal_cursor_caught_up") == 1
-    val lastGlobalSeq = rs.getLong("last_global_seq")
-    val sideBranchCount = rs.getLong("side_branch_count")
-    val groupingLoadCount = rs.getLong("grouping_load_count")
-    val aggVersionsRawOpt = Option(rs.getString("aggregate_versions_json"))
-    val witnessRawOpt = Option(rs.getString("invariant_witness_json"))
-    for {
-      lifecycle <- decodeLifecycle(phaseName, haltReasonName, shadowReady, opId, reason)
-      parsedSlot <- BlueGreenSlot.parse(slotName).filter(_ == expectedSlot).toRight(StoreErr)
-      aggVersionsJson <- aggVersionsRawOpt.toRight(StoreErr)
-      witnessJson <- witnessRawOpt.toRight(StoreErr)
-      aggVersions <- ReadSideJsonCodecs.decode[Map[String, Long]](aggVersionsJson)
-      witness <- ReadSideJsonCodecs.decode[InvariantWitnessState](witnessJson)
-    } yield ReadSideProjectionState(
-      lifecycle = lifecycle,
-      activeSlot = parsedSlot,
-      journalCursor = if (caughtUp) JournalCursorStatus.CaughtUp else JournalCursorStatus.Lagging,
-      lastGlobalSeq = lastGlobalSeq,
-      aggregateVersions = aggVersions,
-      sideBranchCount = sideBranchCount,
-      groupingLoadCount = groupingLoadCount,
-      invariantWitness = witness
-    )
-  }
-
-  private def decodeLifecycle(
-      phaseName: String,
-      haltReasonName: String,
-      shadowReady: Boolean,
-      opId: String,
-      reason: String
-  ): Either[RejectCode, ProjectionLifecycle] =
-    HaltCause.parseOptional(haltReasonName) match {
-      case None => Left(StoreErr)
-      case Some(causeOpt) =>
-        phaseName match {
-          case ProjectionLifecycle.RunningPhaseName if causeOpt.isEmpty && !shadowReady =>
-            Right(ProjectionLifecycle.Running)
-          case ProjectionLifecycle.HaltedPhaseName if !shadowReady =>
-            causeOpt match {
-              case Some(cause) => Right(ProjectionLifecycle.Halted(cause))
-              case None => Left(StoreErr)
-            }
-          case ProjectionLifecycle.RebuildingPhaseName if opId.trim.nonEmpty && reason.trim.nonEmpty =>
-            val status = if (shadowReady) ShadowBuildStatus.Ready else ShadowBuildStatus.Building
-            Right(ProjectionLifecycle.Rebuilding(causeOpt, status, opId, reason))
-          case _ =>
-            Left(StoreErr)
-        }
-    }
 }
 
 object JdbcReadSideStore {
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
 
-  /** Opens a HikariCP-backed `JdbcReadSideStore` against an H2 (`MODE=PostgreSQL`) or PostgreSQL JDBC URL and
-    * idempotently initializes all `monarch_rs_*` tables.
-    */
   def openJdbc(
       jdbcUrl: String,
       username: String,
@@ -564,7 +524,6 @@ object JdbcReadSideStore {
         }
     }
 
-  /** Opens a `JdbcReadSideStore` on a caller-managed `DataSource` (e.g. shared with `akka-projection-jdbc`). */
   def open(
       dataSource: DataSource,
       settings: ReadSideProjectionSettings,
@@ -585,13 +544,18 @@ object JdbcReadSideStore {
         try {
           val init = for {
             _ <- if (autoCreateTables) createReadSideTablesIfNotExists(conn) else Right(())
-            slot <- loadOrInitializeActiveSlot(conn)
-          } yield slot
+            _ <- loadOrInitializeActiveSlot(conn)
+          } yield ()
           init match {
-            case Right(slot) => conn.commit(); Right(slot)
+            case Right(()) => conn.commit(); Right(())
             case Left(err) => conn.rollback(); Left(err)
           }
-        } finally Try(conn.setAutoCommit(prevAutoCommit))
+        } finally {
+          val _ = Try(conn.setAutoCommit(prevAutoCommit))
+        }
       }
-    }.toEither.left.map(_ => StoreErr).flatMap(identity).map(new JdbcReadSideStore(dataSource, ownedPool, settings, _))
+    }.toEither.left
+      .map(_ => StoreErr)
+      .flatMap(identity)
+      .map(_ => new JdbcReadSideStore(dataSource, ownedPool, settings))
 }

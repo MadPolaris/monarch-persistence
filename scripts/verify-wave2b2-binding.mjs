@@ -292,6 +292,9 @@ function checkJournalAndReferenceCheck(binding) {
   if (!Array.isArray(rc.exactlyOncePreconditions) || rc.exactlyOncePreconditions.length < 3) {
     fail("BINDING_REFCHECK_EXACTLY_ONCE", "referenceCheck.exactlyOncePreconditions must document same-DB/same-TX, pool alignment, and single watermark");
   }
+  if (!rc.frameworkOwnershipBoundary || typeof rc.frameworkOwnershipBoundary.handlerResponsibility !== "string" || typeof rc.frameworkOwnershipBoundary.frameworkResponsibility !== "string") {
+    fail("BINDING_REFCHECK_FRAMEWORK_OWNERSHIP", "referenceCheck.frameworkOwnershipBoundary must explicitly lock R-24 handlerResponsibility vs frameworkResponsibility");
+  }
   if (!Array.isArray(rc.handwrittenScope) || rc.handwrittenScope.length < 3) {
     fail("BINDING_REFCHECK_HANDWRITTEN_SCOPE", "referenceCheck.handwrittenScope must bound handwritten code to fold/validator/blue-green");
   }
@@ -556,18 +559,32 @@ function checkCodeAssemblyParity(binding) {
   }
 
   const combined = scalaFiles.map((f) => f.text).join("\n");
-  if (/\bsqlite\b/i.test(combined)) {
+  const stripScalaComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  const combinedCode = stripScalaComments(combined);
+  if (/\bsqlite\b/i.test(combinedCode)) {
     fail("BINDING_RETIRED_SQLITE_CODE", "Retired SQLite reference detected in readside Scala sources");
   }
-  if (/class\s+ReadSideProjectionRunner\b/.test(combined)) {
+  if (/class\s+ReadSideProjectionRunner\b/.test(combinedCode)) {
     fail("BINDING_DUAL_PRODUCTION_PATH", "Polling ReadSideProjectionRunner MUST NOT exist in src/main/scala (sole production path is MonarchJdbcProjection.exactlyOnce)");
   }
   const projFile = path.resolve(READSIDE_SRC_DIR, "MonarchJdbcProjection.scala");
   if (fs.existsSync(projFile)) {
-    const projText = fs.readFileSync(projFile, "utf8");
-    if (/state\.lastGlobalSeq\s*\+\s*1L?/.test(projText)) {
+    const projCode = stripScalaComments(fs.readFileSync(projFile, "utf8"));
+    if (/state\.lastGlobalSeq\s*\+\s*1L?/.test(projCode)) {
       fail("BINDING_SYNTHETIC_WATERMARK_FORBIDDEN", "MonarchJdbcProjection.scala MUST NOT fabricate state.lastGlobalSeq + 1; use real Akka Sequence(ordering) offset");
     }
+    if (!/HandlerRecoveryStrategy\.fail/.test(projCode)) {
+      fail("BINDING_PROJECTION_FAIL_CLOSED_RECOVERY_MISSING", "MonarchJdbcProjection.scala MUST configure HandlerRecoveryStrategy.fail (R-24)");
+    }
+    if (/\bsession\.(?:commit|rollback|close)\s*\(\s*\)/.test(projCode) || /\.currentEventsByTag\s*\(/.test(projCode)) {
+      fail("BINDING_PROJECTION_FRAMEWORK_FIGHT", "MonarchJdbcProjection.scala MUST NOT manually commit/rollback/close session in handler or hand-roll currentEventsByTag replay (R-24)");
+    }
+  }
+  if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:[a-zA-Z0-9_]+\.)?akka_projection_(?:offset_store|management)\b/i.test(combinedCode)) {
+    fail("BINDING_MANUAL_OFFSET_DML_FORBIDDEN", "readside/ Scala code MUST NOT execute manual DML on akka_projection_offset_store/management (owned 100% by Akka Projection, R-24)");
+  }
+  if (/\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/.test(combinedCode)) {
+    fail("BINDING_READSIDE_JVM_CONCURRENCY_CRUTCH", "readside/ Scala code MUST NOT use JVM ReentrantLock or AtomicReference[BlueGreenSlot] crutches (R-24)");
   }
   const hasAkkaProjectionJdbc = /JdbcProjection\.exactlyOnce/.test(combined) && /EventSourcedProvider\.eventsByTag/.test(combined);
   if (!hasAkkaProjectionJdbc) {

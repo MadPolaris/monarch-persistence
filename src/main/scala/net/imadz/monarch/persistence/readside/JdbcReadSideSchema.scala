@@ -62,7 +62,6 @@ private[readside] object ReadSideTable {
 object JdbcReadSideSchema {
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val ActiveSlotPointerKey: String = "active-slot"
-  private val SeqOffsetManifest: String = "SEQ"
   private val TrueInt: Int = 1
   private val FalseInt: Int = 0
 
@@ -110,49 +109,18 @@ object JdbcReadSideSchema {
         ).map(_ => BlueGreenSlot.Blue)
     }
 
-  private[readside] def updateActiveSlotInConnection(
+  private[readside] def compareAndSwapActiveSlotInConnection(
       conn: Connection,
+      expectedSlot: BlueGreenSlot,
       nextSlot: BlueGreenSlot
   ): Either[RejectCode, Unit] =
     execUpdate(
       conn,
-      "UPDATE monarch_rs_active_slot SET active_slot = ? WHERE pointer_id = ?",
-      Vector(SqlParam.Str(nextSlot.name), SqlParam.Str(ActiveSlotPointerKey))
+      "UPDATE monarch_rs_active_slot SET active_slot = ? WHERE pointer_id = ? AND active_slot = ?",
+      Vector(SqlParam.Str(nextSlot.name), SqlParam.Str(ActiveSlotPointerKey), SqlParam.Str(expectedSlot.name))
     ).flatMap { updated =>
       if (updated == 1) Right(()) else Left(StoreErr)
     }
-
-  private[readside] def upsertProjectionSequenceOffset(
-      conn: Connection,
-      projectionName: String,
-      projectionKey: String,
-      offset: Long,
-      updatedAtMillis: Long
-  ): Either[RejectCode, Unit] =
-    for {
-      _ <- execUpdate(
-        conn,
-        "DELETE FROM akka_projection_offset_store WHERE projection_name = ? AND projection_key = ?",
-        Vector(SqlParam.Str(projectionName), SqlParam.Str(projectionKey))
-      )
-      _ <-
-        if (offset > 0L)
-          execUpdate(
-            conn,
-            """INSERT INTO akka_projection_offset_store (
-              |  projection_name, projection_key, current_offset, manifest, mergeable, last_updated
-              |) VALUES (?, ?, ?, ?, ?, ?)""".stripMargin,
-            Vector(
-              SqlParam.Str(projectionName),
-              SqlParam.Str(projectionKey),
-              SqlParam.Str(offset.toString),
-              SqlParam.Str(SeqOffsetManifest),
-              SqlParam.Bool(false),
-              SqlParam.Lng(updatedAtMillis)
-            )
-          )
-        else Right(0)
-    } yield ()
 
   private[readside] def clearSlotTables(conn: Connection, slot: BlueGreenSlot): Either[RejectCode, Unit] =
     ReadSideTable.All.foldLeft[Either[RejectCode, Unit]](Right(())) { (acc, table) =>
@@ -493,5 +461,81 @@ object JdbcReadSideSchema {
           )
         ).map(_ => ())
       }
+    }
+
+  private[readside] def loadMetaRow(
+      conn: Connection,
+      expectedSlot: BlueGreenSlot
+  ): Either[RejectCode, Option[ReadSideProjectionState]] =
+    Try {
+      Using.resource(
+        conn.prepareStatement(
+          """SELECT projection_phase, halt_reason, rebuild_shadow_ready, rebuild_operator_id, rebuild_reason,
+            |  active_slot, journal_cursor_caught_up, last_global_seq, side_branch_count, grouping_load_count,
+            |  aggregate_versions_json, invariant_witness_json
+            |FROM monarch_rs_projection_meta WHERE slot_name = ? AND singleton_id = ?""".stripMargin
+        )
+      ) { ps =>
+        bindParams(ps, Vector(SqlParam.Str(expectedSlot.name), SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId)))
+        Using.resource(ps.executeQuery()) { rs =>
+          if (!rs.next()) Right(None)
+          else decodeMetaResultSet(rs, expectedSlot).map(Some.apply)
+        }
+      }
+    }.toEither.left.map(_ => StoreErr).flatMap(identity)
+
+  private def decodeMetaResultSet(
+      rs: ResultSet,
+      expectedSlot: BlueGreenSlot
+  ): Either[RejectCode, ReadSideProjectionState] = {
+    val phaseName = Option(rs.getString("projection_phase")).getOrElse("")
+    val haltReasonName = Option(rs.getString("halt_reason")).getOrElse("")
+    val shadowReady = rs.getInt("rebuild_shadow_ready") == TrueInt
+    val opId = Option(rs.getString("rebuild_operator_id")).getOrElse("")
+    val reason = Option(rs.getString("rebuild_reason")).getOrElse("")
+    val slotName = Option(rs.getString("active_slot")).getOrElse("")
+    val caughtUp = rs.getInt("journal_cursor_caught_up") == TrueInt
+    val lastGlobalSeq = rs.getLong("last_global_seq")
+    val sideBranchCount = rs.getLong("side_branch_count")
+    val groupingLoadCount = rs.getLong("grouping_load_count")
+    for {
+      lifecycle <- decodeLifecycle(phaseName, haltReasonName, shadowReady, opId, reason)
+      parsedSlot <- BlueGreenSlot.parse(slotName).filter(_ == expectedSlot).toRight(StoreErr)
+      aggVersionsJson <- Option(rs.getString("aggregate_versions_json")).toRight(StoreErr)
+      witnessJson <- Option(rs.getString("invariant_witness_json")).toRight(StoreErr)
+      aggVersions <- ReadSideJsonCodecs.decode[Map[String, Long]](aggVersionsJson)
+      witness <- ReadSideJsonCodecs.decode[InvariantWitnessState](witnessJson)
+    } yield ReadSideProjectionState(
+      lifecycle = lifecycle,
+      activeSlot = parsedSlot,
+      journalCursor = if (caughtUp) JournalCursorStatus.CaughtUp else JournalCursorStatus.Lagging,
+      lastGlobalSeq = lastGlobalSeq,
+      aggregateVersions = aggVersions,
+      sideBranchCount = sideBranchCount,
+      groupingLoadCount = groupingLoadCount,
+      invariantWitness = witness
+    )
+  }
+
+  private def decodeLifecycle(
+      phaseName: String,
+      haltReasonName: String,
+      shadowReady: Boolean,
+      opId: String,
+      reason: String
+  ): Either[RejectCode, ProjectionLifecycle] =
+    HaltCause.parseOptional(haltReasonName) match {
+      case None => Left(StoreErr)
+      case Some(causeOpt) =>
+        phaseName match {
+          case ProjectionLifecycle.RunningPhaseName if causeOpt.isEmpty && !shadowReady =>
+            Right(ProjectionLifecycle.Running)
+          case ProjectionLifecycle.HaltedPhaseName if !shadowReady =>
+            causeOpt.toRight(StoreErr).map(ProjectionLifecycle.Halted.apply)
+          case ProjectionLifecycle.RebuildingPhaseName if opId.trim.nonEmpty && reason.trim.nonEmpty =>
+            val status = if (shadowReady) ShadowBuildStatus.Ready else ShadowBuildStatus.Building
+            Right(ProjectionLifecycle.Rebuilding(causeOpt, status, opId, reason))
+          case _ => Left(StoreErr)
+        }
     }
 }

@@ -632,7 +632,7 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     }
   }
 
-  test("JdbcReadSideStore supports concurrent multi-reader queries alongside transactional writes") {
+  test("JdbcReadSideStore supports concurrent multi-reader queries alongside single-writer transactional updates") {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-concurrent-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
@@ -642,18 +642,23 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       val base = buildRichSentinelState(witnessBreachFlags = false)
       assert(store.saveState(base) == Right(()))
 
-      val tasks = (1 to 16).map { i =>
+      // 1 sequential transactional writer (matching Akka Projection single-writer per shard) + 3 concurrent reader tasks
+      val writerTask = new Callable[Either[RejectCode, Long]] {
+        override def call(): Either[RejectCode, Long] =
+          (1 to 4).foldLeft[Either[RejectCode, Long]](Right(42L)) { (acc, step) =>
+            acc.flatMap { _ =>
+              val nextSeq = 42L + step.toLong
+              store.saveState(base.copy(lastGlobalSeq = nextSeq)).map(_ => nextSeq)
+            }
+          }
+      }
+      val readerTasks = (1 to 12).map { _ =>
         new Callable[Either[RejectCode, Long]] {
           override def call(): Either[RejectCode, Long] =
-            if (i % 4 == 0) {
-              store.saveState(base.copy(lastGlobalSeq = 42L + i.toLong)).map(_ => 42L + i.toLong)
-            } else {
-              store.loadState().map(_.lastGlobalSeq)
-            }
+            store.loadState().map(_.lastGlobalSeq)
         }
-      }.asJava
-
-      val futures = pool.invokeAll(tasks, 15L, TimeUnit.SECONDS).asScala.toVector
+      }
+      val futures = pool.invokeAll((writerTask +: readerTasks).asJava, 15L, TimeUnit.SECONDS).asScala.toVector
       futures.foreach { f =>
         val res = f.get()
         assert(res.fold(_ => false, seq => seq >= 42L))
@@ -661,6 +666,43 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     } finally {
       pool.shutdownNow()
       store.close()
+    }
+  }
+
+  test(
+    "JdbcReadSideStore multi-store Blue-Green operations resolve authoritative DB active slot (never wipe live slot)"
+  ) {
+    val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-multistore-")
+    val url = h2FileUrl(tmpDir)
+    val settings = defaultSettings()
+    val storeA = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val storeB = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    try {
+      val base = buildRichSentinelState(witnessBreachFlags = false)
+      assert(storeA.saveState(base) == Right(()))
+      assert(storeA.activeSlot == BlueGreenSlot.Blue)
+      assert(storeB.activeSlot == BlueGreenSlot.Blue)
+
+      // Store B prepares Green, writes healthy Green state, and swaps DB active_slot Blue -> Green
+      assert(storeB.prepareShadowSlot() == Right(BlueGreenSlot.Green))
+      assert(storeB.writeShadowState(base.copy(activeSlot = BlueGreenSlot.Green, lastGlobalSeq = 77L)) == Right(()))
+      assert(storeB.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
+
+      // Store A (opened when DB was Blue) MUST resolve authoritative DB active_slot=Green:
+      // 1. Stale CAS commitBlueGreenSwap(Blue) MUST fail closed
+      assert(
+        storeA.commitBlueGreenSwap(BlueGreenSlot.Blue) == Left(
+          CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
+        )
+      )
+      // 2. prepareShadowSlot() on Store A MUST clear Blue (opposite of live Green), NEVER wiping live Green!
+      assert(storeA.prepareShadowSlot() == Right(BlueGreenSlot.Blue))
+      assert(storeA.activeSlot == BlueGreenSlot.Green)
+      assert(storeA.loadState().map(_.lastGlobalSeq) == Right(77L))
+      assert(storeB.loadState().map(_.lastGlobalSeq) == Right(77L))
+    } finally {
+      storeB.close()
+      storeA.close()
     }
   }
 

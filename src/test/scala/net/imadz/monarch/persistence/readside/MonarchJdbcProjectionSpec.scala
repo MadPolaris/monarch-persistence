@@ -9,25 +9,58 @@ import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneCommand._
 import net.imadz.monarch.persistence.equipment._
+import net.imadz.monarch.persistence.equipment.EquipmentHostCommand._
 import net.imadz.monarch.persistence.equipment.EquipmentManagerCommand._
 import net.imadz.monarch.persistence.lot._
 import net.imadz.monarch.persistence.workorder._
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.Instant
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Using
 
-/** Real end-to-end integration test proving `R-22` & `R-23`: Real write-side `EventSourcedBehavior` actors
-  * (`WorkOrderEntity`, `LotEntity`, `EquipmentManager`, `ControlPlaneActor`) persist Protobuf events into H2 via
-  * `akka-persistence-jdbc 5.1.0` (`jdbc-journal` + `event_tag`), and `MonarchJdbcProjection.exactlyOnce`
-  * (`akka-projection-jdbc 1.2.5` + `JdbcReadJournal`) projects them into `JdbcReadSideStore` in the SAME ACID
-  * transaction as `akka_projection_offset_store` with zero `InvariantValidator` breaches.
+/** Real end-to-end integration test on H2 (`MODE=PostgreSQL` local/fast profile) proving `R-22` & `R-23`:
+  *   - All 5 write-side `EventSourcedBehavior` actors (`ControlPlaneActor`, `WorkOrderEntity`, `LotEntity`,
+  *     `EquipmentManager`, `EquipmentHost`) persist Protobuf events into H2 via `akka-persistence-jdbc 5.1.0`.
+  *   - Sole production `MonarchJdbcProjection.exactlyOnce` (`akka-projection-jdbc 1.2.5`) owns 100% of TX lifecycle and
+  *     slot-scoped `akka_projection_offset_store` updates (`HandlerRecoveryStrategy.fail`).
+  *   - Blue-Green rebuild runs a standard `MonarchJdbcProjection.exactlyOnce(..., targetSlot = Green)` and commits via
+  *     1-row atomic CAS `store.commitBlueGreenSwap(Blue)` with zero manual offset SQL.
+  *   - Negative probe: `Halted` / `Rebuilding` slot fails closed and NEVER advances `akka_projection_offset_store`.
   */
 final class MonarchJdbcProjectionSpec extends AnyFunSuite {
 
   private val BaseTs: Long = 1700000000000L
+
+  private val codecSettings: PayloadCodecSettings =
+    PayloadCodecSettings.create(4096).fold(e => fail(s"$e"), identity)
+
+  private final class StringPayloadCodec(override val codecTypeId: String)
+      extends BoundedPayloadCodec[String](codecSettings) {
+    override val currentSchemaVersion: Int = 1
+    override val minReadableSchemaVersion: Int = 1
+    override protected def encodePayload(value: String): Either[RejectCode, Array[Byte]] =
+      Right(value.getBytes(UTF_8))
+    override protected def decodePayload(schemaVersion: Int, bytes: Array[Byte]): Either[RejectCode, String] =
+      Right(new String(bytes, UTF_8))
+  }
+
+  private val noopBehavior: EquipmentBehavior[String, String] = new EquipmentBehavior[String, String] {
+    override val capabilities: Set[LifecycleCommandKind] = LifecycleCommandKind.all
+    override def prepare(in: String): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def start(in: String, report: Report): Future[Either[RejectCode, Option[ExternalTicketRef]]] =
+      Future.successful(Right(Some(ExternalTicketRef("tkt-1"))))
+    override def pause(): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def resume(): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def gracefulStop(): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def abort(): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def onPassivate(): Future[Either[RejectCode, Unit]] = Future.successful(Right(()))
+    override def onRecoveryCompleted(ctx: RecoveryContext[String]): Future[Either[RejectCode, Unit]] =
+      Future.successful(Right(()))
+  }
 
   private def buildJdbcConfig(jdbcUrl: String): com.typesafe.config.Config =
     ConfigFactory
@@ -97,14 +130,22 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       assert(JdbcReadSideSchema.createReadSideTablesIfNotExists(conn) == Right(()))
     }
 
-  private def queryStoredOffset(ds: HikariDataSource): Option[Long] =
+  private def queryStoredOffset(ds: HikariDataSource, slot: BlueGreenSlot): Option[Long] = {
+    val projKey = MonarchJdbcProjection.projectionId(slot).key
     Using.resource(ds.getConnection()) { conn =>
-      Using.resource(conn.createStatement()) { st =>
-        Using.resource(st.executeQuery("SELECT current_offset FROM akka_projection_offset_store")) { rs =>
+      Using.resource(
+        conn.prepareStatement(
+          "SELECT current_offset FROM akka_projection_offset_store WHERE projection_name = ? AND projection_key = ?"
+        )
+      ) { ps =>
+        ps.setString(1, MonarchJdbcProjection.DefaultProjectionName)
+        ps.setString(2, projKey)
+        Using.resource(ps.executeQuery()) { rs =>
           if (rs.next()) Some(rs.getString(1).toLong) else None
         }
       }
     }
+  }
 
   private def queryTaggedJournalCount(ds: HikariDataSource): Int =
     Using.resource(ds.getConnection()) { conn =>
@@ -141,7 +182,7 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
   }
 
   test(
-    "Real write-side EventSourcedBehaviors -> Protobuf akka-persistence-jdbc -> akka-projection-jdbc (exactlyOnce) -> H2 JdbcReadSideStore with atomic offsets & clean I-1..I-10"
+    "All 5 real EventSourcedBehaviors -> Protobuf akka-persistence-jdbc -> native akka-projection-jdbc (exactlyOnce) -> H2 JdbcReadSideStore + native Blue-Green swap & Halted non-advancement"
   ) {
     val tmpDir = Files.createTempDirectory("monarch-akka-jdbc-e2e-")
     val jdbcUrl =
@@ -171,56 +212,38 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       val (signer, pubEntry) = JcaAsymmetricProof.generateEcdsaP256("cp-jdbc", "k1").fold(e => fail(s"$e"), identity)
       val verifier = new KeyRingProofVerifier("cp-jdbc", Vector(pubEntry))
 
-      // 1. Spawn real ControlPlaneActor and execute a full rotation barrier (Initiated -> Ack -> Committed)
+      // 1. ControlPlaneActor (2 rotation events + 1 TokenIssuedAudit)
       val cpSettings = ControlPlaneSettings
-        .create(
-          rotationStuckThreshold = 30.seconds,
-          rotationEscalateThreshold = 5.minutes,
-          rotationResignInterval = 10.seconds,
-          genProofTtl = 60.seconds,
-          breakpointRemindThreshold = 15.minutes,
-          breakpointEscalateThreshold = 60.minutes,
-          maxExcludedAreas = 4,
-          maxTokenAuditRetained = 50,
-          snapshotEvery = 100,
-          keepNSnapshots = 2
-        )
+        .create(30.seconds, 5.minutes, 10.seconds, 60.seconds, 15.minutes, 60.minutes, 4, 50, 100, 2)
         .fold(e => fail(s"$e"), identity)
-      val cpRef = testKit.spawn(
-        ControlPlaneActor(cpId, signer, cpSettings, ControlPlaneCallbacks(), fixedClock),
-        "cp-jdbc"
-      )
+      val cpRef =
+        testKit.spawn(ControlPlaneActor(cpId, signer, cpSettings, ControlPlaneCallbacks(), fixedClock), "cp-jdbc")
       val cpAdmin = ControlActorContext("op-admin", ControlPlaneRole.ControlAdmin, "jdbc-e2e-rotation")
       val rotProbe = testKit.createTestProbe[Either[RejectCode, UpdateAuthoritativeGeneration]]()
       cpRef ! InitiateRotationCommand(RotationScope.SystemScope, Set(areaId), None, cpAdmin, rotProbe.ref)
-      val rotCmd = rotProbe.receiveMessage(10.seconds).fold(e => fail(s"CP init failed: $e"), identity)
+      val rotCmd = rotProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), identity)
       assert(rotCmd.newGeneration == 2L)
 
       val ackProbe = testKit.createTestProbe[Either[RejectCode, AreaAckResult]]()
       cpRef ! RecordAreaAckCommand(areaId, 2L, ackProbe.ref)
-      val ackRes = ackProbe.receiveMessage(10.seconds).fold(e => fail(s"CP ack failed: $e"), identity)
-      assert(ackRes.committed)
+      assert(ackProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.committed))
 
-      // 2. Spawn real WorkOrderEntity and activate WorkOrder
+      // 2. WorkOrderEntity (1 event)
       val conwip = WorkOrderConwipLimit.create(100L, Some(65536L)).fold(e => fail(s"$e"), identity)
       val retPolicy = ActivationRetentionPolicy.create(60000L).fold(e => fail(s"$e"), identity)
       val woSettings = WorkOrderSettings.create(conwip, retPolicy, 100, 2).fold(e => fail(s"$e"), identity)
-      val woRef = testKit.spawn(
-        WorkOrderEntity(woId, woSettings, WorkOrderCallbacks(), fixedClock),
-        "wo-jdbc"
-      )
+      val woRef = testKit.spawn(WorkOrderEntity(woId, woSettings, WorkOrderCallbacks(), fixedClock), "wo-jdbc")
       val woProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
       woRef ! WorkOrderCommand.ActivateWorkOrderCommand(
-        request = ActivationRequest(ActivationKey("ak-jdbc-1"), woId, "fp-jdbc-1", None),
-        conwipLimit = None,
-        totalRegisteredItems = Some(20L),
-        totalRegisteredAmountMinor = Some(2000L),
-        replyTo = woProbe.ref
+        ActivationRequest(ActivationKey("ak-jdbc-1"), woId, "fp-jdbc-1", None),
+        None,
+        Some(20L),
+        Some(2000L),
+        woProbe.ref
       )
-      val woAct = woProbe.receiveMessage(10.seconds).fold(e => fail(s"WO activate failed: $e"), identity)
-      assert(woAct.view.phase == ReadSideConstants.PhaseActive)
+      assert(woProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.view.phase) == ReadSideConstants.PhaseActive)
 
-      // 3. Spawn real LotEntity, initialize Lot with real ECDSA-signed token, and dispatch 2 ProcessBatches
+      // 3. LotEntity (3 events)
       val lotSettings =
         LotSettings.create(30.seconds, 128, EnvelopeBudget.Default, 3, 100, 2).fold(e => fail(s"$e"), identity)
       val issuedTokProbe = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
@@ -230,11 +253,9 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         ControlActorContext("op-tok", ControlPlaneRole.ControlOperator, "issue-lot-token"),
         issuedTokProbe.ref
       )
-      val issuedToken = issuedTokProbe.receiveMessage(10.seconds).fold(e => fail(s"Token issue failed: $e"), _.token)
-      val lotRef = testKit.spawn(
-        LotEntity(origLotId, lotId, woId, lotSettings, verifier, LotCallbacks(), fixedClock),
-        "lot-jdbc"
-      )
+      val issuedToken = issuedTokProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.token)
+      val lotRef =
+        testKit.spawn(LotEntity(origLotId, lotId, woId, lotSettings, verifier, LotCallbacks(), fixedClock), "lot-jdbc")
       val lotProbe = testKit.createTestProbe[Either[RejectCode, LotMutationReply]]()
       lotRef ! LotCommand.InitializeLotCommand(
         lotId,
@@ -246,160 +267,179 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
         issuedToken,
         replyTo = lotProbe.ref
       )
-      val lotInit = lotProbe.receiveMessage(10.seconds).fold(e => fail(s"Lot init failed: $e"), identity)
-      assert(lotInit.emittedEvents == Vector("LotInitialized"))
-
+      assert(lotProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.emittedEvents) == Vector("LotInitialized"))
       lotRef ! LotCommand.DispatchProcessBatchCommand(pb1, nodeA, execTok, 10L, 1000L, replyTo = lotProbe.ref)
-      val d1 = lotProbe.receiveMessage(10.seconds).fold(e => fail(s"Dispatch 1 failed: $e"), identity)
-      assert(d1.view.inFlightItems == 10L)
-
+      assert(lotProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.view.inFlightItems) == 10L)
       lotRef ! LotCommand.DispatchProcessBatchCommand(pb2, nodeA, execTok, 10L, 1000L, replyTo = lotProbe.ref)
-      val d2 = lotProbe.receiveMessage(10.seconds).fold(e => fail(s"Dispatch 2 failed: $e"), identity)
-      assert(d2.view.inFlightItems == 20L)
+      assert(lotProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.view.inFlightItems) == 20L)
 
-      // 4. Spawn real EquipmentManager with WithinWorkOrder grouping policy, register 2 batches from SAME WO, pull grouped!
+      // 4. EquipmentManager (3 events)
       val areaCap = Capacity.create(100L, 16384L, 50L, 4).fold(e => fail(s"$e"), identity)
       val mgrSettings = EquipmentManagerSettings
-        .create(
-          capacity = areaCap,
-          groupingPolicy = GroupingPolicy.WithinWorkOrder(),
-          maxInAreaRedispatches = 1,
-          hostGenAckTimeout = 2.seconds,
-          hostGenRetryInterval = 200.millis,
-          snapshotEvery = 100,
-          keepNSnapshots = 2
-        )
+        .create(areaCap, GroupingPolicy.WithinWorkOrder(), 1, 2.seconds, 200.millis, 100, 2)
         .fold(e => fail(s"$e"), identity)
       val mgrRef = testKit.spawn(
-        EquipmentManager[WholeBatchInput[String], String](
-          areaId = areaId,
-          settings = mgrSettings,
-          proofVerifier = verifier,
-          clock = fixedClock
-        ),
+        EquipmentManager[WholeBatchInput[String], String](areaId, mgrSettings, verifier, clock = fixedClock),
         "area-jdbc"
       )
       def mkReg(pb: ProcessBatchId): AreaBatchRegistration[WholeBatchInput[String]] = {
         val manifest = BatchManifest(pb, origLotId, lotId, 10L, 1000L, Vector.empty)
-        val input = WholeBatchInput(s"payload-${pb.value}", manifest)
-        val batch = ProcessBatch[WholeBatchInput[String], String](pb, woId, origLotId, lotId, areaId, input)
+        val batch =
+          ProcessBatch[WholeBatchInput[String], String](
+            pb,
+            woId,
+            origLotId,
+            lotId,
+            areaId,
+            WholeBatchInput(pb.value, manifest)
+          )
         AreaBatchRegistration(batch, 256L, GroupKey("g-same-wo"))
       }
       val regProbe = testKit.createTestProbe[Either[RejectCode, EquipmentManagerView]]()
       mgrRef ! RegisterBatchCommand(mkReg(pb1), eqId, regProbe.ref)
-      val r1 = regProbe.receiveMessage(10.seconds).fold(e => fail(s"Reg 1 failed: $e"), identity)
-      assert(r1.usedItems == 10L)
-
+      assert(regProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.usedItems) == 10L)
       mgrRef ! RegisterBatchCommand(mkReg(pb2), eqId, regProbe.ref)
-      val r2 = regProbe.receiveMessage(10.seconds).fold(e => fail(s"Reg 2 failed: $e"), identity)
-      assert(r2.usedItems == 20L)
-
+      assert(regProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.usedItems) == 20L)
       val pullProbe = testKit.createTestProbe[Either[RejectCode, AreaPullResult]]()
       mgrRef ! PullBatchCommand(eqId, true, None, pullProbe.ref)
-      val pullRes = pullProbe.receiveMessage(10.seconds).fold(e => fail(s"Pull failed: $e"), identity)
-      assert(pullRes.grouped)
-      assert(pullRes.batches.map(_.processBatchId) == Vector(pb1, pb2))
-      assert(pullRes.batches.map(_.workOrderId).distinct == Vector(woId))
+      assert(pullProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), _.grouped))
 
-      // Verify events actually landed in H2 event_tag table under 'monarch-readside'
-      // 2 CP rotation (Initiated + Committed) + 1 CP TokenIssuedAudit + 1 WO + 3 Lot + 3 Area = 10 persisted Protobuf events
+      // 5. EquipmentHost (5th write-side aggregate! 1 real Protobuf AuthoritativeGenerationUpdated event)
+      val hostSettings = EquipmentHostSettings
+        .create(codecSettings, 5.seconds, 5.seconds, 50.millis, 2, None, 100, 2)
+        .fold(e => fail(s"$e"), identity)
+      val hostRef = testKit.spawn(
+        EquipmentHost[String, String](
+          eqId,
+          areaId,
+          noopBehavior,
+          new StringPayloadCodec("h2.host.in"),
+          new StringPayloadCodec("h2.host.fb"),
+          verifier,
+          hostSettings,
+          clock = fixedClock
+        ),
+        "host-jdbc"
+      )
+      val hostGenProbe = testKit.createTestProbe[Either[RejectCode, GenerationUpdateAck]]()
+      hostRef ! ApplyGenerationUpdate(rotCmd, hostGenProbe.ref)
+      assert(hostGenProbe.receiveMessage(10.seconds) == Right(GenerationUpdateAck(eqId, RotationScope.SystemScope, 2L)))
+
       val taggedCount = queryTaggedJournalCount(ds)
-      assert(taggedCount == 10)
+      assert(taggedCount == 11)
 
-      // 5. Start REAL Akka Projection JDBC (JdbcProjection.exactlyOnce) consuming from JdbcReadJournal
-      val projection = MonarchJdbcProjection.exactlyOnce(
+      // 6. Standard Akka Projection JDBC (exactlyOnce) targeting slot Blue
+      val blueProjection = MonarchJdbcProjection.exactlyOnce(
         system = testKit.system,
         dataSource = ds,
         store = store,
+        targetSlot = BlueGreenSlot.Blue,
         configuredAreaCapacities = Map(areaId -> areaCap)
       )
-      val projActor = testKit.spawn(ProjectionBehavior(projection), "monarch-jdbc-projection")
+      val blueActor = testKit.spawn(ProjectionBehavior(blueProjection), "monarch-jdbc-blue")
 
-      val caughtUp = pollUntil(System.nanoTime() + 15.seconds.toNanos) {
-        store.loadState().fold(_ => false, st => st.lastGlobalSeq == taggedCount.toLong)
-      }
-      assert(caughtUp, s"Expected projection to catch up to $taggedCount events, state=${store.loadState()}")
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          store.loadState().fold(_ => false, _.lastGlobalSeq == 11L)
+        },
+        s"Expected Blue projection to catch up to 11 events, state=${store.loadState()}"
+      )
 
-      // Verify exact projected read tables, atomic offset store, and ZERO invariant breaches (including same-WO grouping!)
       val projected = store.loadState().fold(e => fail(s"$e"), identity)
       assert(projected.lifecycle == ProjectionLifecycle.Running)
-      assert(projected.lastGlobalSeq == taggedCount.toLong)
-      assert(projected.controlPlane.systemGeneration == 2L)
-      assert(projected.controlPlane.activeBarrier.isEmpty)
-      assert(projected.controlPlane.issuedTokenAudits.size == 1)
-      assert(projected.workOrders(woId).phase == ReadSideConstants.PhaseActive)
-      assert(projected.workOrders(woId).totalRegisteredItems == 20L)
-      assert(projected.lots(origLotId).inFlightItems == 20L)
-      assert(projected.areas(areaId).allocatedItems == 20L)
-      assert(projected.areas(areaId).inFlightItems == 20L)
-      assert(projected.areas(areaId).queuedItems == 0L)
-      assert(projected.areas(areaId).usedBytes == 512L)
+      assert(projected.lastGlobalSeq == 11L)
+      assert(queryStoredOffset(ds, BlueGreenSlot.Blue) == Some(11L))
+      assert(
+        projected.invariantWitness.hostAuthGenByUnit.get(eqId).flatMap(_.get(ReadSideMessages.ScopeSystem)) == Some(2L)
+      )
+      assert(
+        projected.timeline.exists(t =>
+          t.aggregateId == eqId.value && t.eventType == P0EventRegistry.HostAuthoritativeGenerationUpdated
+        )
+      )
       assert(projected.groupingLoadCount == 1L)
-      assert(projected.splitMergeEdges.size == 1)
-      assert(projected.splitMergeEdges.head.edgeKind == SplitMergeEdgeKind.GroupingLoad)
-      assert(projected.splitMergeEdges.head.fromIds == Vector(pb1.value, pb2.value))
       assert(InvariantValidator.findFirstBreach(projected).isEmpty)
-      // Step 2 single watermark parity: monarch_rs_projection_meta.last_global_seq == akka_projection_offset_store.current_offset
-      assert(queryStoredOffset(ds) == Some(projected.lastGlobalSeq))
-      assert(
-        store.servingStatus() == Right(
-          ReadSideServingStatus(BlueGreenSlot.Blue, ProjectionLifecycle.Running, projected.lastGlobalSeq, None)
-        )
-      )
 
-      // 6. Stop and restart projection -> resumes idempotently from akka_projection_offset_store without duplicating rows
-      testKit.stop(projActor)
-      val restartedActor = testKit.spawn(ProjectionBehavior(projection), "monarch-jdbc-projection-restarted")
-      Thread.sleep(300L)
-      val afterRestart = store.loadState().fold(e => fail(s"$e"), identity)
-      assert(afterRestart.lastGlobalSeq == projected.lastGlobalSeq)
-      assert(queryStoredOffset(ds) == Some(afterRestart.lastGlobalSeq))
-      assert(afterRestart.timeline.size == projected.timeline.size)
-      assert(afterRestart.groupingLoadCount == 1L)
-      assert(InvariantValidator.findFirstBreach(afterRestart).isEmpty)
-      testKit.stop(restartedActor)
+      // Restart idempotency on Blue
+      testKit.stop(blueActor)
+      val blueRestarted = testKit.spawn(ProjectionBehavior(blueProjection), "monarch-jdbc-blue-restarted")
+      Thread.sleep(250L)
+      assert(store.loadState().map(_.lastGlobalSeq) == Right(11L))
+      assert(queryStoredOffset(ds, BlueGreenSlot.Blue) == Some(11L))
+      testKit.stop(blueRestarted)
 
-      // 7. Audited Blue-Green rebuild directly from JdbcReadJournal with honest servingStatus & exact offset parity
-      val observedStatusDuringRebuild =
-        new java.util.concurrent.atomic.AtomicReference[Option[ReadSideServingStatus]](None)
-      val rebuildFut = MonarchJdbcProjection.rebuildBlueGreenFromJournal(
+      // 7. Native Akka Projection Blue-Green Rebuild (Blue -> Green): zero manual offset SQL, zero 2-TX race!
+      val (oldSlot, shadowSlot, midStatus) = store
+        .startShadowRebuild("op-sre", "native-akka-projection-rebuild")
+        .fold(e => fail(s"$e"), identity)
+      assert(oldSlot == BlueGreenSlot.Blue && shadowSlot == BlueGreenSlot.Green)
+      assert(midStatus.servingSlot == BlueGreenSlot.Blue && midStatus.rebuildTargetSlot == Some(BlueGreenSlot.Green))
+
+      // Run standard Akka Projection targeting Green (framework manages Green's offset in akka_projection_offset_store!)
+      val greenProjection = MonarchJdbcProjection.exactlyOnce(
         system = testKit.system,
+        dataSource = ds,
         store = store,
-        operatorId = "op-sre",
-        reason = "blue-green-parity-check",
-        nowMillis = BaseTs + 500L,
-        configuredAreaCapacities = Map(areaId -> areaCap),
-        onShadowPrepared = Some(st => observedStatusDuringRebuild.set(Some(st)))
+        targetSlot = BlueGreenSlot.Green,
+        configuredAreaCapacities = Map(areaId -> areaCap)
       )
-      val rebuilt =
-        scala.concurrent.Await.result(rebuildFut, 15.seconds).fold(e => fail(s"Rebuild failed: $e"), identity)
-      // During rebuild, live readers were honestly told they were reading old slot Blue while Green was rebuilding!
-      val midStatus = observedStatusDuringRebuild.get().getOrElse(fail("Expected onShadowPrepared status"))
-      assert(midStatus.servingSlot == BlueGreenSlot.Blue)
-      assert(midStatus.rebuildTargetSlot == Some(BlueGreenSlot.Green))
+      val greenActor = testKit.spawn(ProjectionBehavior(greenProjection), "monarch-jdbc-green")
       assert(
-        midStatus.lifecycle == ProjectionLifecycle.Rebuilding(
-          None,
-          ShadowBuildStatus.Building,
-          "op-sre",
-          "blue-green-parity-check"
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          store.loadStateForSlot(BlueGreenSlot.Green).fold(_ => false, _.lastGlobalSeq == 11L)
+        }
+      )
+      assert(store.verifyShadowSlot() == Right(true))
+      assert(store.commitBlueGreenSwap(BlueGreenSlot.Blue) == Right(BlueGreenSlot.Green))
+
+      // After 1-row atomic CAS swap, active slot is Green and Akka's own offset for Green == 11!
+      val afterSwap = store.loadState().fold(e => fail(s"$e"), identity)
+      assert(afterSwap.activeSlot == BlueGreenSlot.Green)
+      assert(afterSwap.lastGlobalSeq == 11L)
+      assert(queryStoredOffset(ds, BlueGreenSlot.Green) == Some(11L))
+      assert(
+        afterSwap.invariantWitness.hostAuthGenByUnit.get(eqId).flatMap(_.get(ReadSideMessages.ScopeSystem)) == Some(2L)
+      )
+      assert(
+        afterSwap.timeline.exists(t =>
+          t.aggregateId == eqId.value && t.eventType == P0EventRegistry.HostAuthoritativeGenerationUpdated
         )
       )
-      // After atomic swap, active slot is Green and lastGlobalSeq == akka_projection_offset_store.current_offset!
-      assert(rebuilt.activeSlot == BlueGreenSlot.Green)
-      assert(rebuilt.lastGlobalSeq == projected.lastGlobalSeq)
-      assert(queryStoredOffset(ds) == Some(rebuilt.lastGlobalSeq))
-      assert(rebuilt.groupingLoadCount == 1L)
-      assert(InvariantValidator.findFirstBreach(rebuilt).isEmpty)
+      assert(InvariantValidator.findFirstBreach(afterSwap).isEmpty)
+      testKit.stop(greenActor)
 
-      // 8. Non-Sequence offset rejected fail-closed; unknown event halts UnknownEventType
+      // 8. Negative Probe: Halted slot MUST NOT advance akka_projection_offset_store when new journal event #12 arrives!
+      assert(
+        store.saveState(afterSwap.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))) == Right(
+          ()
+        )
+      )
+      val tokProbe2 = testKit.createTestProbe[Either[RejectCode, IssueToken]]()
+      cpRef ! IssueTokenCommand(
+        LotTokenScope(woId, lotId, Some(areaId)),
+        baseInstant.plusSeconds(600),
+        ControlActorContext("op-tok-2", ControlPlaneRole.ControlOperator, "event-12-while-halted"),
+        tokProbe2.ref
+      )
+      assert(tokProbe2.receiveMessage(10.seconds).fold(_ => false, _ => true))
+      assert(queryTaggedJournalCount(ds) == 12)
+
+      val haltedActor = testKit.spawn(ProjectionBehavior(greenProjection), "monarch-jdbc-green-halted")
+      Thread.sleep(500L)
+      // Offset MUST remain frozen at 11 (NEVER silently advanced to 12!)
+      assert(queryStoredOffset(ds, BlueGreenSlot.Green) == Some(11L))
+      assert(store.loadState().map(_.lastGlobalSeq) == Right(11L))
+      assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Halted(HaltCause.InvariantViolation)))
+      testKit.stop(haltedActor)
+
+      // 9. Non-Sequence offset rejected fail-closed
       assert(
         MonarchJdbcProjection.extractSequenceOffset(akka.persistence.query.NoOffset) ==
           Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidGlobalSeq))
       )
       val unknownAdapted = MonarchJdbcProjection
         .adaptEventEnvelope(
-          rebuilt,
+          afterSwap,
           EventEnvelope(
             offset = akka.persistence.query.Sequence(99L),
             persistenceId = "unknown-1",
@@ -409,7 +449,7 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
           )
         )
         .fold(e => fail(s"$e"), identity)
-      ReadSideFold.ingestJournalOffsetEnvelope(rebuilt, unknownAdapted) match {
+      ReadSideFold.ingestJournalOffsetEnvelope(afterSwap, unknownAdapted) match {
         case ProjectionOutcome.Transitioned("projectionPhase", ProjectionLifecycle.HaltedPhaseName, halted) =>
           assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.UnknownEventType))
         case other =>

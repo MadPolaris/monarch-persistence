@@ -119,8 +119,6 @@ private[readside] object LotTopologyReadSideFolder {
         val updatedLot =
           if (ev.closesLotTerminal) {
             lot.copy(
-              activeProcessBatches =
-                LotBranchReadSideHelper.retireSideBranchesOnTerminal(lot.activeProcessBatches, closesTerminal = true),
               lotPhase = ReadSideConstants.PhaseTerminal,
               updatedAtMillis = env.occurredAtMillis,
               lastGlobalSeq = env.globalSeq

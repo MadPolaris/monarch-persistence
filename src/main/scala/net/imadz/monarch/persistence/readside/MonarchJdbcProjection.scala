@@ -3,14 +3,13 @@ package net.imadz.monarch.persistence.readside
 import akka.actor.typed.ActorSystem
 import akka.japi.function
 import akka.persistence.jdbc.query.scaladsl.JdbcReadJournal
-import akka.persistence.query.{NoOffset, Offset, PersistenceQuery, Sequence}
-import akka.projection.ProjectionId
+import akka.persistence.query.{Offset, Sequence}
+import akka.projection.{HandlerRecoveryStrategy, ProjectionId}
 import akka.projection.eventsourced.EventEnvelope
 import akka.projection.eventsourced.scaladsl.EventSourcedProvider
 import akka.projection.jdbc.JdbcSession
 import akka.projection.jdbc.scaladsl.{JdbcHandler, JdbcProjection}
 import akka.projection.scaladsl.{ExactlyOnceProjection, SourceProvider}
-import akka.stream.scaladsl.Sink
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneEvent
 import net.imadz.monarch.persistence.equipment.{EquipmentHostEvent, EquipmentManagerEvent}
@@ -19,11 +18,19 @@ import net.imadz.monarch.persistence.workorder.WorkOrderEvent
 
 import java.sql.Connection
 import javax.sql.DataSource
-import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NoStackTrace
+
+/** Typed framework-boundary abort exception passed to `akka-projection-jdbc`'s `JdbcSessionUtil` so the framework
+  * itself executes `session.rollback()` + `session.close()` and stops via `HandlerRecoveryStrategy.fail` without
+  * advancing `akka_projection_offset_store`.
+  */
+final case class MonarchProjectionAbortException(code: RejectCode)
+    extends RuntimeException(code.businessCode)
+    with NoStackTrace
 
 /** Standard `akka.projection.jdbc.JdbcSession` backed by a dedicated projection HikariCP `DataSource` (PostgreSQL
-  * production / H2 PostgreSQL-mode fast local, `R-23`). Offset commits (`akka_projection_offset_store`) and
-  * `monarch_rs_*` read-table updates execute on the SAME JDBC connection and commit/rollback in ONE ACID transaction.
+  * production / H2 PostgreSQL-mode fast local, `R-23`). Transaction commit, rollback, close, and
+  * `akka_projection_offset_store` updates are owned 100% by `akka-projection-jdbc`.
   */
 final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
   private val connection: Connection = {
@@ -45,52 +52,129 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
     connection.close()
 }
 
-/** Sole production `akka-projection-jdbc` `JdbcHandler` consuming real Protobuf-deserialized write-side Event ADTs from
-  * `akka-persistence-jdbc` (`JdbcReadJournal`) directly (`R-22` / `R-23`). Uses Akka's real `Sequence(ordering)` offset
-  * as the single watermark (zero synthetic `lastGlobalSeq + 1` counter).
+private[readside] sealed trait HandlerFailure
+private[readside] object HandlerFailure {
+  final case class RollbackOnly(code: RejectCode) extends HandlerFailure
+  final case class HaltAndRollback(code: RejectCode, haltedState: ReadSideProjectionState) extends HandlerFailure
+}
+
+/** Pure Akka Projection JDBC `JdbcHandler` (`R-22` / `R-23`):
+  *   - Sole responsibility: pure event fold (`ReadSideFold` + `InvariantValidator`) + slot-scoped read-table CRUD
+  *     inside Akka's `JdbcSession` transaction.
+  *   - Offset management, commit, rollback, and fail-closed recovery stop are owned 100% by `akka-projection-jdbc`
+  *     (`JdbcProjection.exactlyOnce` + `HandlerRecoveryStrategy.fail`).
+  *   - Never advances `akka_projection_offset_store` while `Halted` or `Rebuilding`, or on any
+  *     invariant/unknown-event/storage failure.
   */
 final class MonarchJdbcProjectionHandler(
     store: JdbcReadSideStore,
+    targetSlot: BlueGreenSlot = BlueGreenSlot.Blue,
     configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
     afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None
 ) extends JdbcHandler[EventEnvelope[AnyRef], MonarchJdbcSession] {
 
+  private val AlreadyHaltedErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted)
+  private val RebuildingErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding)
+  private val InvariantHaltErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted)
+
   override def process(session: MonarchJdbcSession, envelope: EventEnvelope[AnyRef]): Unit = {
-    val result: Either[RejectCode, Unit] = session.withConnection { conn =>
-      store.loadStateInConnection(conn).flatMap { current =>
-        current.lifecycle match {
-          case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-            Right(())
-          case ProjectionLifecycle.Running =>
-            val seeded = seedAreaCapacities(current, envelope.timestamp)
-            MonarchJdbcProjection.adaptEventEnvelope(seeded, envelope).flatMap { adapted =>
-              val persisted = ReadSideFold.ingestJournalOffsetEnvelope(seeded, adapted) match {
-                case ProjectionOutcome.Rejected(code) =>
-                  val halted = haltOnProjectionReject(seeded, adapted, code)
-                  store.saveStateInConnection(conn, halted)
-                case ProjectionOutcome.SucceededEmpty(folded) =>
-                  validateAndSave(conn, folded, envelope.timestamp)
-                case ProjectionOutcome.Transitioned(_, _, folded) =>
-                  validateAndSave(conn, folded, envelope.timestamp)
-              }
-              persisted.flatMap { _ =>
-                afterSaveInTx match {
-                  case Some(hook) => hook(conn, adapted)
-                  case None => Right(())
-                }
-              }
-            }
-        }
+    val outcome: Either[HandlerFailure, Unit] = session.withConnection { conn =>
+      store.loadStateForSlotInConnection(conn, targetSlot).left.map(HandlerFailure.RollbackOnly.apply).flatMap {
+        current =>
+          current.lifecycle match {
+            case ProjectionLifecycle.Halted(_) =>
+              Left(HandlerFailure.RollbackOnly(AlreadyHaltedErr))
+            case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+              Left(HandlerFailure.RollbackOnly(RebuildingErr))
+            case ProjectionLifecycle.Running =>
+              processRunningEvent(conn, current, envelope)
+          }
       }
     }
-    result match {
+    outcome match {
       case Right(()) => ()
-      case Left(_) =>
-        // Roll back and close the session connection so Akka Projection cannot commit the offset on a failed DB write.
-        session.rollback()
-        session.close()
+      case Left(HandlerFailure.HaltAndRollback(code, haltedState)) =>
+        // Persist Halted + InvariantViolationView audit on its own connection BEFORE aborting Akka's TX so
+        // /monitor/violations sees the breach while akka_projection_offset_store rolls back cleanly to prior offset.
+        val _ = store.saveStateForSlot(targetSlot, haltedState)
+        abortTransactionForAkka(code)
+      case Left(HandlerFailure.RollbackOnly(code)) =>
+        abortTransactionForAkka(code)
     }
   }
+
+  private def processRunningEvent(
+      conn: Connection,
+      current: ReadSideProjectionState,
+      envelope: EventEnvelope[AnyRef]
+  ): Either[HandlerFailure, Unit] = {
+    val seeded = seedAreaCapacities(current, envelope.timestamp)
+    MonarchJdbcProjection
+      .adaptEventEnvelope(seeded, envelope)
+      .left
+      .map(HandlerFailure.RollbackOnly.apply)
+      .flatMap { adapted =>
+        foldAndValidate(seeded, adapted, envelope.timestamp).flatMap { nextState =>
+          store
+            .saveStateForSlotInConnection(conn, targetSlot, nextState)
+            .flatMap { _ =>
+              afterSaveInTx match {
+                case Some(hook) => hook(conn, adapted)
+                case None => Right(())
+              }
+            }
+            .left
+            .map(HandlerFailure.RollbackOnly.apply)
+        }
+      }
+  }
+
+  private def foldAndValidate(
+      seeded: ReadSideProjectionState,
+      adapted: ProjectionEnvelope,
+      detectedAtMillis: Long
+  ): Either[HandlerFailure, ReadSideProjectionState] =
+    ReadSideFold.ingestJournalOffsetEnvelope(seeded, adapted) match {
+      case ProjectionOutcome.Rejected(code) =>
+        Left(HandlerFailure.HaltAndRollback(code, buildHaltedAuditState(seeded, adapted, code)))
+      case ProjectionOutcome.SucceededEmpty(folded) =>
+        checkInvariantsOrHalt(seeded, folded, detectedAtMillis)
+      case ProjectionOutcome.Transitioned(_, _, folded) =>
+        checkInvariantsOrHalt(seeded, folded, detectedAtMillis)
+    }
+
+  private def checkInvariantsOrHalt(
+      prior: ReadSideProjectionState,
+      folded: ReadSideProjectionState,
+      detectedAtMillis: Long
+  ): Either[HandlerFailure, ReadSideProjectionState] =
+    folded.lifecycle match {
+      case ProjectionLifecycle.Halted(_) =>
+        val audit = prior.copy(
+          lifecycle = folded.lifecycle,
+          journalCursor = JournalCursorStatus.Lagging,
+          violations = folded.violations
+        )
+        Left(HandlerFailure.HaltAndRollback(InvariantHaltErr, audit))
+      case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+        Left(HandlerFailure.RollbackOnly(RebuildingErr))
+      case ProjectionLifecycle.Running =>
+        InvariantValidator.validate(folded, InvariantCheckWitness.Clean, detectedAtMillis) match {
+          case ProjectionOutcome.SucceededEmpty(next) => Right(next)
+          case ProjectionOutcome.Transitioned(_, _, next) =>
+            next.lifecycle match {
+              case ProjectionLifecycle.Halted(_) =>
+                val audit = prior.copy(
+                  lifecycle = next.lifecycle,
+                  journalCursor = JournalCursorStatus.Lagging,
+                  violations = next.violations
+                )
+                Left(HandlerFailure.HaltAndRollback(InvariantHaltErr, audit))
+              case _ => Right(next)
+            }
+          case ProjectionOutcome.Rejected(code) => Left(HandlerFailure.RollbackOnly(code))
+        }
+    }
 
   private def seedAreaCapacities(
       state: ReadSideProjectionState,
@@ -100,29 +184,13 @@ final class MonarchJdbcProjectionHandler(
       ReadSideFold.seedAreaCapacity(acc, areaId, cap, atMillis)
     }
 
-  private def validateAndSave(
-      conn: Connection,
-      folded: ReadSideProjectionState,
-      detectedAtMillis: Long
-  ): Either[RejectCode, Unit] =
-    folded.lifecycle match {
-      case ProjectionLifecycle.Running =>
-        InvariantValidator.validate(folded, InvariantCheckWitness.Clean, detectedAtMillis) match {
-          case ProjectionOutcome.SucceededEmpty(next) => store.saveStateInConnection(conn, next)
-          case ProjectionOutcome.Transitioned(_, _, next) => store.saveStateInConnection(conn, next)
-          case ProjectionOutcome.Rejected(code) => Left(code)
-        }
-      case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-        store.saveStateInConnection(conn, folded)
-    }
-
-  private def haltOnProjectionReject(
-      state: ReadSideProjectionState,
+  private def buildHaltedAuditState(
+      prior: ReadSideProjectionState,
       envelope: ProjectionEnvelope,
       code: RejectCode
   ): ReadSideProjectionState = {
     val violation = InvariantViolationView(
-      violationId = s"${ReadSideMessages.ViolationIdPrefix}${envelope.globalSeq}-${state.violationCount + 1L}",
+      violationId = s"${ReadSideMessages.ViolationIdPrefix}${envelope.globalSeq}-${prior.violationCount + 1L}",
       invariantCode = code.businessCode,
       severity = ReadSideConstants.FatalHaltSeverity,
       globalSeq = envelope.globalSeq,
@@ -133,27 +201,44 @@ final class MonarchJdbcProjectionHandler(
       detectedAtMillis = envelope.occurredAtMillis,
       projectionHalted = true
     )
-    state.copy(
+    prior.copy(
       lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation),
       journalCursor = JournalCursorStatus.Lagging,
-      violations = state.violations :+ violation
+      violations = prior.violations :+ violation
     )
   }
+
+  // Akka Projection JDBC `JdbcHandler.process: Unit` requires throwing to trigger `JdbcSessionUtil` rollback + `HandlerRecoveryStrategy.fail`.
+  // scalafix:off DisableSyntax.throw
+  private def abortTransactionForAkka(code: RejectCode): Unit =
+    throw MonarchProjectionAbortException(code)
+  // scalafix:on DisableSyntax.throw
 }
 
-/** Sole production projection factory & Blue-Green journal rebuilder wiring real `akka-persistence-jdbc`
-  * (`JdbcReadJournal`) → `akka-projection-eventsourced` (`EventSourcedProvider.eventsByTag`) → `akka-projection-jdbc`
+/** Sole production projection factory wiring real `akka-persistence-jdbc` (`JdbcReadJournal`) →
+  * `akka-projection-eventsourced` (`EventSourcedProvider.eventsByTag`) → `akka-projection-jdbc`
   * (`JdbcProjection.exactlyOnce`) → `JdbcReadSideStore` (`R-22` / `R-23`).
+  *
+  * Each Blue/Green slot runs as an independent standard Akka Projection identified by
+  * `projectionId(slot, tag, projectionName)` so Akka owns 100% of offset persistence, replay, and ACID transactions.
   */
 object MonarchJdbcProjection {
   val DefaultProjectionName: String = "monarch-readside-projection"
 
-  /** Builds the sole production `JdbcProjection.exactlyOnce` streaming tagged Protobuf events from `JdbcReadJournal`.
-    */
+  /** Slot-isolated `ProjectionId` so Blue and Green slots never share or race on `akka_projection_offset_store`. */
+  def projectionId(
+      slot: BlueGreenSlot,
+      tag: String = MonarchProjectionTags.ReadSide,
+      projectionName: String = DefaultProjectionName
+  ): ProjectionId =
+    ProjectionId(projectionName, s"$tag:${slot.name}")
+
+  /** Builds the sole production `JdbcProjection.exactlyOnce` targeting `targetSlot` with fail-closed recovery. */
   def exactlyOnce(
       system: ActorSystem[_],
       dataSource: DataSource,
       store: JdbcReadSideStore,
+      targetSlot: BlueGreenSlot = BlueGreenSlot.Blue,
       tag: String = MonarchProjectionTags.ReadSide,
       projectionName: String = DefaultProjectionName,
       configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
@@ -165,67 +250,14 @@ object MonarchJdbcProjection {
         readJournalPluginId = JdbcReadJournal.Identifier,
         tag = tag
       )
-    JdbcProjection.exactlyOnce(
-      projectionId = ProjectionId(projectionName, tag),
-      sourceProvider = sourceProvider,
-      sessionFactory = () => new MonarchJdbcSession(dataSource),
-      handler = () => new MonarchJdbcProjectionHandler(store, configuredAreaCapacities, afterSaveInTx)
-    )(system)
-  }
-
-  /** Audited Blue-Green rebuild directly from real `JdbcReadJournal.currentEventsByTag`:
-    *   1. Marks active slot `Rebuilding` (live readers continue reading the active slot uninterrupted with honest
-    *      `ReadSideServingStatus(servingSlot = oldSlot, rebuildTargetSlot = Some(shadowSlot))`),
-    *   2. Clears shadow slot tables BEFORE replay (`prepareShadowSlot`),
-    *   3. Streams all committed tagged events from `NoOffset` into shadow state using real Akka `Sequence(ordering)`
-    *      offsets and validates `I-1..I-10` on every event,
-    *   4. Persists & verifies shadow slot, then atomically flips `monarch_rs_active_slot` AND updates
-    *      `akka_projection_offset_store` in ONE ACID JDBC transaction.
-    */
-  def rebuildBlueGreenFromJournal(
-      system: ActorSystem[_],
-      store: JdbcReadSideStore,
-      operatorId: String,
-      reason: String,
-      nowMillis: Long,
-      tag: String = MonarchProjectionTags.ReadSide,
-      projectionName: String = DefaultProjectionName,
-      configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
-      onShadowPrepared: Option[ReadSideServingStatus => Unit] = None
-  ): Future[Either[RejectCode, ReadSideProjectionState]] = {
-    implicit val ec: ExecutionContext = system.executionContext
-    val startAttempt = for {
-      current <- store.loadState()
-      started <- extractOutcome(
-        ReadSideFold.rebuildBlueGreen(current, RebuildBlueGreenAction.Start(operatorId, reason))
-      )
-      _ <- store.saveState(started)
-      shadowSlot <- store.prepareShadowSlot()
-      status <- store.servingStatus()
-    } yield (current, started, shadowSlot, status)
-
-    startAttempt match {
-      case Left(err) => Future.successful(Left(err))
-      case Right((previous, started, shadowSlot, statusDuringRebuild)) =>
-        onShadowPrepared.foreach(_.apply(statusDuringRebuild))
-        val readJournal = PersistenceQuery(system).readJournalFor[JdbcReadJournal](JdbcReadJournal.Identifier)
-        val initialShadow = seedShadowBase(shadowSlot, previous.areas, configuredAreaCapacities, nowMillis)
-        readJournal
-          .currentEventsByTag(tag, NoOffset)
-          .runWith(Sink.seq)(akka.stream.SystemMaterializer(system).materializer)
-          .map { rawEnvelopes =>
-            val replayedEither = replayJournalEnvelopes(initialShadow, rawEnvelopes, nowMillis)
-            finishBlueGreenSwap(
-              store = store,
-              previous = previous,
-              started = started,
-              replayedEither = replayedEither,
-              projectionName = projectionName,
-              projectionKey = tag,
-              nowMillis = nowMillis
-            )
-          }
-    }
+    JdbcProjection
+      .exactlyOnce(
+        projectionId = projectionId(targetSlot, tag, projectionName),
+        sourceProvider = sourceProvider,
+        sessionFactory = () => new MonarchJdbcSession(dataSource),
+        handler = () => new MonarchJdbcProjectionHandler(store, targetSlot, configuredAreaCapacities, afterSaveInTx)
+      )(system)
+      .withRecoveryStrategy(HandlerRecoveryStrategy.fail)
   }
 
   /** Extracts the real Akka Persistence JDBC `Sequence(ordering)` offset (zero synthetic sequence counter). */
@@ -292,109 +324,6 @@ object MonarchJdbcProjection {
         reason = None,
         payload = JournalEventPayload.Unknown(other.getClass.getName, ReadSideConstants.SupportedSchemaVersion)
       )
-  }
-
-  private def replayJournalEnvelopes(
-      initial: ReadSideProjectionState,
-      rawEnvelopes: Seq[akka.persistence.query.EventEnvelope],
-      nowMillis: Long
-  ): Either[RejectCode, ReadSideProjectionState] =
-    rawEnvelopes.foldLeft[Either[RejectCode, ReadSideProjectionState]](Right(initial)) { (accEither, qEnv) =>
-      accEither.flatMap { st =>
-        st.lifecycle match {
-          case ProjectionLifecycle.Running =>
-            extractSequenceOffset(qEnv.offset).flatMap { ordering =>
-              val eventRef: AnyRef = qEnv.event match {
-                case r: AnyRef => r
-                case primitive => primitive.toString
-              }
-              val adapted =
-                adaptWithOrdering(st, ordering, qEnv.persistenceId, qEnv.sequenceNr, qEnv.timestamp, eventRef)
-              extractOutcome(ReadSideFold.ingestJournalOffsetEnvelope(st, adapted)).flatMap { folded =>
-                if (folded.lifecycle == ProjectionLifecycle.Running)
-                  extractOutcome(InvariantValidator.validate(folded, InvariantCheckWitness.Clean, nowMillis))
-                else Right(folded)
-              }
-            }
-          case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-            Right(st)
-        }
-      }
-    }
-
-  private def finishBlueGreenSwap(
-      store: JdbcReadSideStore,
-      previous: ReadSideProjectionState,
-      started: ReadSideProjectionState,
-      replayedEither: Either[RejectCode, ReadSideProjectionState],
-      projectionName: String,
-      projectionKey: String,
-      nowMillis: Long
-  ): Either[RejectCode, ReadSideProjectionState] = {
-    val swapAttempt = for {
-      replayed <- replayedEither
-      _ <- store.writeShadowState(replayed)
-      spiOk <- store.verifyShadowSlot()
-      healthy = spiOk && replayed.lifecycle == ProjectionLifecycle.Running && InvariantValidator
-        .findFirstBreach(replayed)
-        .isEmpty
-      marked <- extractOutcome(ReadSideFold.rebuildBlueGreen(started, RebuildBlueGreenAction.MarkShadowReady(healthy)))
-      _ <- store.commitBlueGreenSwapWithOffset(projectionName, projectionKey, replayed.lastGlobalSeq, nowMillis)
-      swapped <- extractOutcome(ReadSideFold.rebuildBlueGreen(marked, RebuildBlueGreenAction.CommitSwap))
-      finalState = replayed.copy(
-        lifecycle = swapped.lifecycle,
-        activeSlot = swapped.activeSlot,
-        journalCursor = swapped.journalCursor
-      )
-      _ <- store.saveState(finalState)
-    } yield finalState
-
-    swapAttempt match {
-      case ok @ Right(_) => ok
-      case Left(err) =>
-        if (store.activeSlot == previous.activeSlot) {
-          val _ = store.discardShadowSlot()
-          val _ = store.saveState(previous)
-        }
-        Left(err)
-    }
-  }
-
-  private def seedShadowBase(
-      shadowSlot: BlueGreenSlot,
-      previousAreas: Map[AreaId, EquipmentAreaView],
-      configuredAreaCapacities: Map[AreaId, Capacity],
-      nowMillis: Long
-  ): ReadSideProjectionState = {
-    val preserved = previousAreas.collect {
-      case (areaId, prev) if prev.maxItems > 0L && prev.maxBytes > 0L =>
-        areaId -> EquipmentAreaView(
-          areaId = areaId,
-          maxItems = prev.maxItems,
-          maxBytes = prev.maxBytes,
-          maxBatchItems = prev.maxBatchItems,
-          maxConcurrentBatches = prev.maxConcurrentBatches,
-          allocatedItems = 0L,
-          queuedItems = 0L,
-          inFlightItems = 0L,
-          usedBytes = 0L,
-          queuedBatches = Vector.empty,
-          units = Vector.empty,
-          updatedAtMillis = nowMillis,
-          lastGlobalSeq = 0L
-        )
-    }
-    configuredAreaCapacities.foldLeft(
-      ReadSideProjectionState(activeSlot = shadowSlot, journalCursor = JournalCursorStatus.Lagging, areas = preserved)
-    ) { case (acc, (areaId, cap)) =>
-      ReadSideFold.seedAreaCapacity(acc, areaId, cap, nowMillis)
-    }
-  }
-
-  private def extractOutcome(outcome: ProjectionOutcome): Either[RejectCode, ReadSideProjectionState] = outcome match {
-    case ProjectionOutcome.SucceededEmpty(next) => Right(next)
-    case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
-    case ProjectionOutcome.Rejected(code) => Left(code)
   }
 
   private def stripPrefix(persistenceId: String, prefix: String): String =

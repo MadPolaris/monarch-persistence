@@ -24,12 +24,6 @@ private[readside] object LotBranchReadSideHelper {
             .filter(b => b.originalLotId == origId && b.parentBranchId.isEmpty && b.forkId.isEmpty && b.isLiveStatus)
       }
 
-  def retireSideBranchesOnTerminal(
-      batches: Vector[ProcessBatchRow],
-      closesTerminal: Boolean
-  ): Vector[ProcessBatchRow] =
-    if (closesTerminal) batches.filter(_.countsTowardConservation) else batches
-
   def updateBranchOnSettlement(
       branches: Map[BranchId, BranchView],
       origId: OriginalLotId,

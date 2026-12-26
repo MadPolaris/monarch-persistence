@@ -143,6 +143,18 @@ private[readside] object LotReadSideValidator {
               row.amountMinor == ev.amountMinor
             case None => false
           }
+      case ev: LotEvent.BreakpointDispatchReleased =>
+        if (ev.releasedItems < 0L || ev.releasedAmountMinor < 0L) true
+        else
+          state.lots.get(origId) match {
+            case None => false
+            case Some(lot) =>
+              val releasedSet = ev.releasedPrimaryHoldIds.toSet
+              val matched = lot.pendingBreakpoints.filter(p => releasedSet.contains(p.primaryHoldId))
+              val conservedItems = matched.filter(_.countsTowardConservation).map(_.itemCount).sum
+              val conservedAmount = matched.filter(_.countsTowardConservation).map(_.amountMinor).sum
+              ev.releasedItems == conservedItems && ev.releasedAmountMinor == conservedAmount
+          }
       case ev: LotEvent.BreakpointDispatchParked =>
         state.lots.get(origId) match {
           case None => false
