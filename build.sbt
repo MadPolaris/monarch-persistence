@@ -51,6 +51,10 @@ ThisBuild / sonatypeCredentialHost := "central.sonatype.com"
 val akkaVersion = "2.6.20"
 val akkaPersistenceJdbcVersion = "5.1.0"
 val akkaProjectionVersion = "1.2.5"
+val postgresDriverVersion = "42.7.15"
+val hikariCpVersion = "5.1.0"
+val h2Version = "2.2.224"
+val testcontainersVersion = "1.19.8"
 
 mimaPreviousArtifacts := Set("net.imadz" %% "monarch-persistence" % "0.2")
 
@@ -90,14 +94,15 @@ libraryDependencies ++= Seq(
   "com.lightbend.akka" %% "akka-persistence-jdbc" % akkaPersistenceJdbcVersion,
   "com.lightbend.akka" %% "akka-projection-eventsourced" % akkaProjectionVersion,
   "com.lightbend.akka" %% "akka-projection-jdbc" % akkaProjectionVersion,
-  "com.h2database" % "h2" % "2.2.224",
-  "org.postgresql" % "postgresql" % "42.7.3",
-  "com.zaxxer" % "HikariCP" % "5.1.0",
+  "com.h2database" % "h2" % h2Version,
+  "org.postgresql" % "postgresql" % postgresDriverVersion,
+  "com.zaxxer" % "HikariCP" % hikariCpVersion,
   "com.typesafe.play" %% "play-json" % "2.9.4",
   "com.typesafe.akka" %% "akka-actor-testkit-typed" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-persistence-testkit" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-stream-testkit" % akkaVersion % Test,
   "com.lightbend.akka" %% "akka-projection-testkit" % akkaProjectionVersion % Test,
+  "org.testcontainers" % "postgresql" % testcontainersVersion % Test,
   "org.scalatest" %% "scalatest" % "3.2.18" % Test,
   "ch.qos.logback" % "logback-classic" % "1.2.13" % Test
 )

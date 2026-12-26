@@ -6,11 +6,13 @@
  *   - knowledge_base/monarch/slice_specs/wave_2b2/wave_2b2.runtime-binding.json
  *   - knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md
  *   - monarch-persistence/build.sbt
+ *   - monarch-persistence/src/main/resources/{reference.conf,jdbc-persistence-reference.conf,sql/*}
+ *   - monarch-persistence/db/migrations/001..004 (column-by-column parity with official Akka 5.1.0 & 1.2.5 DDL)
  *   - monarch-persistence/src/main/scala/net/imadz/monarch/persistence/readside/* (and monitor-ui/*)
  *
  * Usage:
- *   node scripts/verify-wave2b2-binding.mjs                           # strict fail-closed (fails if code targets missing)
- *   node scripts/verify-wave2b2-binding.mjs --allow-unimplemented-gaps # Stage 1 Spec Lock: passes schema/P0/build checks and reports unimplemented code gaps explicitly
+ *   node scripts/verify-wave2b2-binding.mjs                           # strict fail-closed (fails if any code target missing)
+ *   node scripts/verify-wave2b2-binding.mjs --allow-unimplemented-gaps # permits ONLY gaps explicitly registered in binding.registeredUnimplementedGaps
  */
 
 import fs from "node:fs";
@@ -28,6 +30,10 @@ const P0_PATH = path.resolve(
   "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md"
 );
 const BUILD_SBT_PATH = path.resolve(PERSISTENCE_ROOT, "build.sbt");
+const REFERENCE_CONF_PATH = path.resolve(PERSISTENCE_ROOT, "src/main/resources/reference.conf");
+const JDBC_REF_CONF_PATH = path.resolve(PERSISTENCE_ROOT, "src/main/resources/jdbc-persistence-reference.conf");
+const MIGRATIONS_DIR = path.resolve(PERSISTENCE_ROOT, "db/migrations");
+const SQL_RES_DIR = path.resolve(PERSISTENCE_ROOT, "src/main/resources/sql");
 const READSIDE_SRC_DIR = path.resolve(
   PERSISTENCE_ROOT,
   "src/main/scala/net/imadz/monarch/persistence/readside"
@@ -66,6 +72,71 @@ const REQUIRED_ENDPOINTS = [
   "/monitor/equipment/{id}/progress",
 ];
 
+// Official akka-persistence-jdbc 5.1.0 PostgreSQL columns (schema/postgres/postgres-create-schema.sql)
+const OFFICIAL_AKKA_PERSISTENCE_5_1_0_COLUMNS = {
+  event_journal: [
+    "ordering BIGSERIAL",
+    "persistence_id VARCHAR(255) NOT NULL",
+    "sequence_number BIGINT NOT NULL",
+    "deleted BOOLEAN DEFAULT FALSE NOT NULL",
+    "writer VARCHAR(255) NOT NULL",
+    "write_timestamp BIGINT",
+    "adapter_manifest VARCHAR(255)",
+    "event_ser_id INTEGER NOT NULL",
+    "event_ser_manifest VARCHAR(255) NOT NULL",
+    "event_payload BYTEA NOT NULL",
+    "meta_ser_id INTEGER",
+    "meta_ser_manifest VARCHAR(255)",
+    "meta_payload BYTEA",
+  ],
+  event_tag: [
+    "event_id BIGINT",
+    "tag VARCHAR(256)",
+  ],
+  snapshot: [
+    "persistence_id VARCHAR(255) NOT NULL",
+    "sequence_number BIGINT NOT NULL",
+    "created BIGINT NOT NULL",
+    "snapshot_ser_id INTEGER NOT NULL",
+    "snapshot_ser_manifest VARCHAR(255) NOT NULL",
+    "snapshot_payload BYTEA NOT NULL",
+    "meta_ser_id INTEGER",
+    "meta_ser_manifest VARCHAR(255)",
+    "meta_payload BYTEA",
+  ],
+};
+
+// Official akka-projection-jdbc 1.2.5 PostgresDialect columns
+const OFFICIAL_AKKA_PROJECTION_1_2_5_COLUMNS = {
+  akka_projection_offset_store: [
+    "projection_name VARCHAR(255) NOT NULL",
+    "projection_key VARCHAR(255) NOT NULL",
+    "current_offset VARCHAR(255) NOT NULL",
+    "manifest VARCHAR(4) NOT NULL",
+    "mergeable BOOLEAN NOT NULL",
+    "last_updated BIGINT NOT NULL",
+  ],
+  akka_projection_management: [
+    "projection_name VARCHAR(255) NOT NULL",
+    "projection_key VARCHAR(255) NOT NULL",
+    "paused BOOLEAN NOT NULL",
+    "last_updated BIGINT NOT NULL",
+  ],
+};
+
+const REQUIRED_READSIDE_TABLES = [
+  "monarch_rs_active_slot",
+  "monarch_rs_projection_meta",
+  "monarch_rs_work_order_view",
+  "monarch_rs_lot_view",
+  "monarch_rs_control_plane_view",
+  "monarch_rs_equipment_area_view",
+  "monarch_rs_timeline_view",
+  "monarch_rs_invariant_violation_view",
+  "monarch_rs_split_merge_edge",
+  "monarch_rs_branch_view",
+];
+
 const failures = [];
 const gaps = [];
 const passed = [];
@@ -95,6 +166,40 @@ function readAllScalaFiles(dir) {
   return out;
 }
 
+function normalizeSql(s) {
+  return s.replace(/--[^\n]*/g, "").replace(/\s+/g, " ").trim().toUpperCase();
+}
+
+function extractTableBody(sqlText, tableName) {
+  const cleaned = sqlText.replace(/--[^\n]*/g, "");
+  const re = new RegExp(
+    `CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:[a-zA-Z0-9_]+\\.)?${tableName}\\s*\\(([\\s\\S]*?)\\)\\s*;`,
+    "i"
+  );
+  const m = cleaned.match(re);
+  return m ? m[1] : null;
+}
+
+function verifyTableColumns(sqlText, sourceLabel, expectedTables) {
+  for (const [tableName, columns] of Object.entries(expectedTables)) {
+    const body = extractTableBody(sqlText, tableName);
+    if (!body) {
+      fail("BINDING_DDL_TABLE_MISSING", `${sourceLabel} missing CREATE TABLE definition for '${tableName}'`);
+      continue;
+    }
+    const normBody = normalizeSql(body);
+    for (const colDef of columns) {
+      const normCol = normalizeSql(colDef);
+      if (!normBody.includes(normCol)) {
+        fail(
+          "BINDING_DDL_COLUMN_DRIFT",
+          `${sourceLabel} table '${tableName}' missing exact official column definition '${colDef}'`
+        );
+      }
+    }
+  }
+}
+
 function checkBindingStructure(binding, rawText) {
   if (binding.schemaVersion !== "monarch.wave2b2-technical-binding/v1") {
     fail("BINDING_SCHEMA_VERSION_INVALID", `Expected schemaVersion 'monarch.wave2b2-technical-binding/v1', got ${JSON.stringify(binding.schemaVersion)}`);
@@ -102,6 +207,9 @@ function checkBindingStructure(binding, rawText) {
   const requiredSections = [
     "runtimeStack",
     "runtime",
+    "journal",
+    "referenceCheck",
+    "registeredUnimplementedGaps",
     "process",
     "readside",
     "api",
@@ -111,11 +219,23 @@ function checkBindingStructure(binding, rawText) {
   ];
   for (const sec of requiredSections) {
     if (!binding[sec]) {
-      fail("BINDING_MISSING_SECTION", `Missing required top-level section '${sec}'`);
+      fail("BINDING_MISSING_SECTION", `Missing required top-level section '${sec}' (fail-closed)`);
     }
   }
   if (!["single-node", "clustered"].includes(binding.runtime?.deploymentTopology)) {
     fail("BINDING_INVALID_TOPOLOGY", `Invalid deploymentTopology: ${JSON.stringify(binding.runtime?.deploymentTopology)}`);
+  }
+  if (binding.runtime?.sqlDialect !== "postgresql") {
+    fail("BINDING_PROD_DIALECT_NOT_POSTGRESQL", `runtime.sqlDialect MUST be 'postgresql' in production, got ${JSON.stringify(binding.runtime?.sqlDialect)}`);
+  }
+  if (binding.readside?.store?.dialect !== "postgresql") {
+    fail("BINDING_READSIDE_DIALECT_NOT_POSTGRESQL", `readside.store.dialect MUST be 'postgresql' in production, got ${JSON.stringify(binding.readside?.store?.dialect)}`);
+  }
+  if (binding.runtimeStack?.readSideStoreDefault !== "postgresql") {
+    fail("BINDING_STACK_DEFAULT_NOT_POSTGRESQL", `runtimeStack.readSideStoreDefault MUST be 'postgresql', got ${JSON.stringify(binding.runtimeStack?.readSideStoreDefault)}`);
+  }
+  if (/:5432\b/.test(rawText)) {
+    fail("BINDING_HARDCODED_PG_PORT", "Hardcoded PostgreSQL port ':5432' found in wave_2b2.runtime-binding.json; MUST be env-injected");
   }
   if (binding.process?.mainProcessRelationship?.writesToJournal !== false) {
     fail("BINDING_READSIDE_WRITE_FORBIDDEN", "process.mainProcessRelationship.writesToJournal MUST be false");
@@ -132,6 +252,137 @@ function checkBindingStructure(binding, rawText) {
   } else {
     ok("purity(0 forbidden business words)");
   }
+}
+
+function checkJournalAndReferenceCheck(binding) {
+  const j = binding.journal;
+  if (j) {
+    if (j.storageEngine !== "postgresql") {
+      fail("BINDING_JOURNAL_ENGINE", `journal.storageEngine MUST be 'postgresql', got ${JSON.stringify(j.storageEngine)}`);
+    }
+    if (j.plugin !== "akka-persistence-jdbc" || j.pluginVersion !== binding.runtimeStack?.akkaPersistenceJdbc) {
+      fail("BINDING_JOURNAL_PLUGIN", "journal.plugin must be akka-persistence-jdbc aligned with runtimeStack.akkaPersistenceJdbc");
+    }
+    if (j.serialization !== "protobuf-only") {
+      fail("BINDING_JOURNAL_SERIALIZATION", "journal.serialization MUST be 'protobuf-only' (R-22)");
+    }
+    if (j.connectionPool?.sharedDbName !== "slick" || !j.connectionPool?.isolatedFromProjectionPool) {
+      fail("BINDING_JOURNAL_POOL", "journal.connectionPool must use shared Slick pool isolated from projection pool");
+    }
+    if (j.ddlPolicy !== "pre-provisioned-migration-scripts-only") {
+      fail("BINDING_JOURNAL_DDL_POLICY", "journal.ddlPolicy MUST be 'pre-provisioned-migration-scripts-only'");
+    }
+    if (!j.backupPolicy?.mechanism || !j.backupPolicy?.runbookPath) {
+      fail("BINDING_JOURNAL_BACKUP_MISSING", "journal.backupPolicy must declare mechanism and runbookPath");
+    }
+    ok(`journal(postgresql, ${j.databaseTopology}, shared-slick-pool)`);
+  }
+
+  const rc = binding.referenceCheck;
+  if (!rc) {
+    fail("BINDING_REFERENCE_CHECK_MISSING", "Mandatory top-level 'referenceCheck' section is missing (fail-closed)");
+    return;
+  }
+  if (!Array.isArray(rc.pluginsInspected) || rc.pluginsInspected.length < 4) {
+    fail("BINDING_REFCHECK_PLUGINS", "referenceCheck.pluginsInspected must list inspected Akka/JDBC/driver plugins");
+  }
+  if (!Array.isArray(rc.supportedDialects) || !rc.supportedDialects.some((d) => /postgresql/i.test(d))) {
+    fail("BINDING_REFCHECK_DIALECTS", "referenceCheck.supportedDialects must include postgresql");
+  }
+  if (!Array.isArray(rc.exactlyOncePreconditions) || rc.exactlyOncePreconditions.length < 3) {
+    fail("BINDING_REFCHECK_EXACTLY_ONCE", "referenceCheck.exactlyOncePreconditions must document same-DB/same-TX, pool alignment, and single watermark");
+  }
+  if (!Array.isArray(rc.handwrittenScope) || rc.handwrittenScope.length < 3) {
+    fail("BINDING_REFCHECK_HANDWRITTEN_SCOPE", "referenceCheck.handwrittenScope must bound handwritten code to fold/validator/blue-green");
+  }
+  const hasBlueGreenCustom = Array.isArray(rc.customBuiltComponents) &&
+    rc.customBuiltComponents.some((c) => /BlueGreen/i.test(c.name) && typeof c.rationale === "string" && c.rationale.trim().length > 20);
+  if (!hasBlueGreenCustom) {
+    fail("BINDING_REFCHECK_BLUEGREEN_RATIONALE", "referenceCheck.customBuiltComponents must register BlueGreen rebuild with explicit rationale");
+  }
+  if (!rc.h2LocalFastProfile?.compileScopeRationale) {
+    fail("BINDING_REFCHECK_H2_RATIONALE", "referenceCheck.h2LocalFastProfile.compileScopeRationale is required");
+  }
+  ok(`referenceCheck(${rc.pluginsInspected.length} plugins, exactlyOnce preconditions, BlueGreen custom rationale)`);
+}
+
+function checkReferenceConfAndMigrations(binding) {
+  if (!fs.existsSync(REFERENCE_CONF_PATH)) {
+    fail("BINDING_REFERENCE_CONF_MISSING", "src/main/resources/reference.conf missing");
+  } else {
+    const refConf = fs.readFileSync(REFERENCE_CONF_PATH, "utf8");
+    if (!/include\s+"jdbc-persistence-reference\.conf"/.test(refConf)) {
+      fail("BINDING_JDBC_CONF_NOT_INCLUDED", 'reference.conf MUST directly include "jdbc-persistence-reference.conf"');
+    }
+  }
+  if (!fs.existsSync(JDBC_REF_CONF_PATH)) {
+    fail("BINDING_JDBC_CONF_MISSING", "src/main/resources/jdbc-persistence-reference.conf missing");
+  } else {
+    const jdbcConf = fs.readFileSync(JDBC_REF_CONF_PATH, "utf8");
+    if (/:5432\b/.test(jdbcConf) || /password\s*=\s*"[^"$]+"/i.test(jdbcConf)) {
+      fail("BINDING_JDBC_CONF_HARDCODED_SECRET_OR_PORT", "jdbc-persistence-reference.conf MUST NOT hardcode ':5432' or literal passwords");
+    }
+    for (const token of [
+      'use-shared-db = "slick"',
+      "${?MONARCH_PG_URL}",
+      "${?MONARCH_PG_USER}",
+      "${?MONARCH_PG_PASSWORD}",
+      "blocking-jdbc-dispatcher.thread-pool-executor.fixed-pool-size = ${monarch.readside.jdbc.projectionPoolMaxSize}",
+    ]) {
+      if (!jdbcConf.includes(token)) {
+        fail("BINDING_JDBC_CONF_TOKEN_MISSING", `jdbc-persistence-reference.conf missing required config token: ${token}`);
+      }
+    }
+    ok("jdbcConf(included, env-injected, shared-slick, dispatcher==projectionPool)");
+  }
+
+  // Verify pre-provision migration scripts & column-by-column parity with official 5.1.0 & 1.2.5 DDL
+  const requiredMigrations = [
+    "001_create_schemas.sql",
+    "002_akka_persistence_jdbc_5_1_0_pg.sql",
+    "003_akka_projection_jdbc_1_2_5_pg.sql",
+    "004_monarch_readside_tables_pg.sql",
+  ];
+  for (const f of requiredMigrations) {
+    const abs = path.join(MIGRATIONS_DIR, f);
+    if (!fs.existsSync(abs)) {
+      fail("BINDING_MIGRATION_MISSING", `Required pre-provision PostgreSQL migration missing: db/migrations/${f}`);
+    }
+  }
+  const mig002 = path.join(MIGRATIONS_DIR, "002_akka_persistence_jdbc_5_1_0_pg.sql");
+  if (fs.existsSync(mig002)) {
+    const sql002 = fs.readFileSync(mig002, "utf8");
+    verifyTableColumns(sql002, "db/migrations/002_akka_persistence_jdbc_5_1_0_pg.sql", OFFICIAL_AKKA_PERSISTENCE_5_1_0_COLUMNS);
+    if (!/event_journal_ordering_idx/i.test(sql002) || !/fk_event_journal/i.test(sql002)) {
+      fail("BINDING_DDL_INDEX_OR_FK_MISSING", "002_akka_persistence_jdbc_5_1_0_pg.sql missing event_journal_ordering_idx or fk_event_journal");
+    }
+  }
+  const resPg = path.join(SQL_RES_DIR, "akka_persistence_postgres.sql");
+  if (fs.existsSync(resPg)) {
+    verifyTableColumns(fs.readFileSync(resPg, "utf8"), "src/main/resources/sql/akka_persistence_postgres.sql", OFFICIAL_AKKA_PERSISTENCE_5_1_0_COLUMNS);
+  }
+  const mig003 = path.join(MIGRATIONS_DIR, "003_akka_projection_jdbc_1_2_5_pg.sql");
+  if (fs.existsSync(mig003)) {
+    const sql003 = fs.readFileSync(mig003, "utf8");
+    verifyTableColumns(sql003, "db/migrations/003_akka_projection_jdbc_1_2_5_pg.sql", OFFICIAL_AKKA_PROJECTION_1_2_5_COLUMNS);
+    if (!/projection_name_index/i.test(sql003)) {
+      fail("BINDING_DDL_PROJECTION_INDEX_MISSING", "003_akka_projection_jdbc_1_2_5_pg.sql missing projection_name_index");
+    }
+  }
+  const resProj = path.join(SQL_RES_DIR, "akka_projection_offset.sql");
+  if (fs.existsSync(resProj)) {
+    verifyTableColumns(fs.readFileSync(resProj, "utf8"), "src/main/resources/sql/akka_projection_offset.sql", OFFICIAL_AKKA_PROJECTION_1_2_5_COLUMNS);
+  }
+  const mig004 = path.join(MIGRATIONS_DIR, "004_monarch_readside_tables_pg.sql");
+  if (fs.existsSync(mig004)) {
+    const sql004 = fs.readFileSync(mig004, "utf8");
+    for (const t of REQUIRED_READSIDE_TABLES) {
+      if (!new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+monarch_readside\\.${t}\\b`, "i").test(sql004)) {
+        fail("BINDING_READSIDE_MIGRATION_TABLE_MISSING", `004_monarch_readside_tables_pg.sql missing monarch_readside.${t}`);
+      }
+    }
+  }
+  ok("migrations(001..004 present, official 5.1.0 & 1.2.5 column-by-column DDL parity verified)");
 }
 
 function checkConfigDefaults(binding) {
@@ -234,10 +485,7 @@ function checkBindingToEarsPaginationParity(binding) {
   const entityPaginated = paginatedRoutes.filter((r) => ["WorkOrderById", "AreaById", "LotBranches"].includes(r));
   for (const rk of entityPaginated) {
     if (!pagedEntityExpr.includes(`"${rk}"`)) {
-      fail(
-        "BINDING_EARS_PAGINATION_DRIFT",
-        `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedEntity omits "${rk}"`
-      );
+      fail("BINDING_EARS_PAGINATION_DRIFT", `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedEntity omits "${rk}"`);
     }
   }
   const pagedGlobalMatch = earsText.match(/^\s*isPaginatedGlobal\s*=\s*(.+?)\s+as\s+"/m);
@@ -245,26 +493,17 @@ function checkBindingToEarsPaginationParity(binding) {
   const globalPaginated = paginatedRoutes.filter((r) => ["Snapshot", "Violations"].includes(r));
   for (const rk of globalPaginated) {
     if (!pagedGlobalExpr.includes(`"${rk}"`)) {
-      fail(
-        "BINDING_EARS_PAGINATION_DRIFT",
-        `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedGlobal omits "${rk}"`
-      );
+      fail("BINDING_EARS_PAGINATION_DRIFT", `Binding endpoint routeKind '${rk}' declares queryParams 'limit', but readside_api_query_endpoint.ears isPaginatedGlobal omits "${rk}"`);
     }
   }
   const unpagedGlobalMatch = earsText.match(/^\s*isUnpaginatedGlobal\s*=\s*(.+?)\s+as\s+"/m);
   const unpagedGlobalExpr = unpagedGlobalMatch ? unpagedGlobalMatch[1] : "";
   for (const rk of unpaginatedGlobalRoutes) {
     if (!unpagedGlobalExpr.includes(`"${rk}"`)) {
-      fail(
-        "BINDING_EARS_UNPAGINATED_DRIFT",
-        `Binding endpoint routeKind '${rk}' has no 'limit' queryParam, but readside_api_query_endpoint.ears isUnpaginatedGlobal omits "${rk}"`
-      );
+      fail("BINDING_EARS_UNPAGINATED_DRIFT", `Binding endpoint routeKind '${rk}' has no 'limit' queryParam, but readside_api_query_endpoint.ears isUnpaginatedGlobal omits "${rk}"`);
     }
     if (pagedGlobalExpr.includes(`"${rk}"`)) {
-      fail(
-        "BINDING_EARS_UNPAGINATED_MISCLASSIFIED",
-        `Unpaginated binding routeKind '${rk}' must NOT appear in isPaginatedGlobal`
-      );
+      fail("BINDING_EARS_UNPAGINATED_MISCLASSIFIED", `Unpaginated binding routeKind '${rk}' must NOT appear in isPaginatedGlobal`);
     }
   }
   if (!/pageLimit\s*<=\s*0/.test(earsText)) {
@@ -283,115 +522,118 @@ function checkBuildSbtAlignment(binding) {
   }
   const sbt = fs.readFileSync(BUILD_SBT_PATH, "utf8");
   const stack = binding.runtimeStack ?? {};
-  const scalaMatch = sbt.match(/scalaVersion\s*:=\s*"([^"]+)"/);
-  if (!scalaMatch || scalaMatch[1] !== stack.scala) {
-    fail("BINDING_SCALA_VERSION_MISMATCH", `binding.runtimeStack.scala='${stack.scala}' != build.sbt '${scalaMatch?.[1]}'`);
-  }
-  const akkaMatch = sbt.match(/val\s+akkaVersion\s*=\s*"([^"]+)"/);
-  if (!akkaMatch || akkaMatch[1] !== stack.akka) {
-    fail("BINDING_AKKA_VERSION_MISMATCH", `binding.runtimeStack.akka='${stack.akka}' != build.sbt '${akkaMatch?.[1]}'`);
-  }
-  const pbMatch = sbt.match(/"scalapb-runtime"\s*%\s*"([^"]+)"/);
-  if (!pbMatch || pbMatch[1] !== stack.scalaPB) {
-    fail("BINDING_SCALAPB_VERSION_MISMATCH", `binding.runtimeStack.scalaPB='${stack.scalaPB}' != build.sbt '${pbMatch?.[1]}'`);
-  }
-  if (stack.akkaPersistenceJdbc) {
-    const jdbcMatch = sbt.match(/val\s+akkaPersistenceJdbcVersion\s*=\s*"([^"]+)"/);
-    if (!jdbcMatch || jdbcMatch[1] !== stack.akkaPersistenceJdbc || !sbt.includes('"akka-persistence-jdbc"')) {
-      fail("BINDING_AKKA_PERSISTENCE_JDBC_MISMATCH", `binding requires akka-persistence-jdbc ${stack.akkaPersistenceJdbc} in build.sbt`);
+  const checkVal = (regex, expected, code, label) => {
+    const m = sbt.match(regex);
+    if (!m || m[1] !== expected) {
+      fail(code, `binding.runtimeStack.${label}='${expected}' != build.sbt '${m?.[1]}'`);
     }
-  }
-  if (stack.akkaProjectionJdbc) {
-    const projMatch = sbt.match(/val\s+akkaProjectionVersion\s*=\s*"([^"]+)"/);
-    if (!projMatch || projMatch[1] !== stack.akkaProjectionJdbc || !sbt.includes('"akka-projection-jdbc"')) {
-      fail("BINDING_AKKA_PROJECTION_JDBC_MISMATCH", `binding requires akka-projection-jdbc ${stack.akkaProjectionJdbc} in build.sbt`);
-    }
-  }
+  };
+  checkVal(/scalaVersion\s*:=\s*"([^"]+)"/, stack.scala, "BINDING_SCALA_VERSION_MISMATCH", "scala");
+  checkVal(/val\s+akkaVersion\s*=\s*"([^"]+)"/, stack.akka, "BINDING_AKKA_VERSION_MISMATCH", "akka");
+  checkVal(/"scalapb-runtime"\s*%\s*"([^"]+)"/, stack.scalaPB, "BINDING_SCALAPB_VERSION_MISMATCH", "scalaPB");
+  checkVal(/val\s+akkaPersistenceJdbcVersion\s*=\s*"([^"]+)"/, stack.akkaPersistenceJdbc, "BINDING_AKKA_PERSISTENCE_JDBC_MISMATCH", "akkaPersistenceJdbc");
+  checkVal(/val\s+akkaProjectionVersion\s*=\s*"([^"]+)"/, stack.akkaProjectionJdbc, "BINDING_AKKA_PROJECTION_JDBC_MISMATCH", "akkaProjectionJdbc");
+  checkVal(/val\s+postgresDriverVersion\s*=\s*"([^"]+)"/, stack.postgresqlDriver, "BINDING_PG_DRIVER_VERSION_MISMATCH", "postgresqlDriver");
+  checkVal(/val\s+hikariCpVersion\s*=\s*"([^"]+)"/, stack.hikariCp, "BINDING_HIKARI_VERSION_MISMATCH", "hikariCp");
+  checkVal(/val\s+h2Version\s*=\s*"([^"]+)"/, stack.h2LocalFastProfile, "BINDING_H2_VERSION_MISMATCH", "h2LocalFastProfile");
+  checkVal(/val\s+testcontainersVersion\s*=\s*"([^"]+)"/, stack.testcontainersPostgres, "BINDING_TESTCONTAINERS_VERSION_MISMATCH", "testcontainersPostgres");
   if (/sqlite-jdbc/i.test(sbt)) {
-    fail("BINDING_RETIRED_SQLITE_DEPENDENCY", "sqlite-jdbc MUST be removed from build.sbt (replaced by Akka Persistence/Projection JDBC over H2/PostgreSQL)");
+    fail("BINDING_RETIRED_SQLITE_DEPENDENCY", "sqlite-jdbc MUST be removed from build.sbt (replaced by Akka Persistence/Projection JDBC over PostgreSQL/H2)");
   }
-  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, akkaPersistenceJdbc=${stack.akkaPersistenceJdbc}, akkaProjectionJdbc=${stack.akkaProjectionJdbc}, scalaPB=${stack.scalaPB})`);
+  ok(`build.sbt(scala=${stack.scala}, akka=${stack.akka}, pg=${stack.postgresqlDriver}, hikari=${stack.hikariCp}, testcontainers=${stack.testcontainersPostgres})`);
+}
+
+function isGapExplicitlyRegistered(binding, artifactRelPath) {
+  const registered = Array.isArray(binding.registeredUnimplementedGaps) ? binding.registeredUnimplementedGaps : [];
+  return registered.find((g) => g.artifact === artifactRelPath && g.targetSlice && g.reason);
 }
 
 function checkCodeAssemblyParity(binding) {
   const scalaFiles = readAllScalaFiles(READSIDE_SRC_DIR);
   if (scalaFiles.length === 0) {
-    const msg = `readside Scala sources not yet implemented at ${path.relative(PERSISTENCE_ROOT, READSIDE_SRC_DIR)} (scheduled for W2b2-01/W2b2-02)`;
-    if (ALLOW_GAPS) {
-      recordGap("READSIDE_CODE_UNIMPLEMENTED", msg);
-    } else {
-      fail("BINDING_READSIDE_CODE_MISSING", msg);
-    }
-  } else {
-    const combined = scalaFiles.map((f) => f.text).join("\n");
-    // 1. Akka Projection JDBC + H2/PostgreSQL wiring check (zero retired SQLite code)
-    if (/\bsqlite\b/i.test(combined)) {
-      fail(
-        "BINDING_RETIRED_SQLITE_CODE",
-        "Retired SQLite reference detected in readside Scala sources; use Akka Projection JDBC + JdbcReadSideStore (H2/PostgreSQL)"
-      );
-    }
-    const hasAkkaProjectionJdbc = /JdbcProjection\.exactlyOnce/.test(combined) && /EventSourcedProvider\.eventsByTag/.test(combined);
-    if ((binding.readside?.store?.dialect === "h2-jdbc" || binding.readside?.store?.dialect === "postgresql") && !hasAkkaProjectionJdbc) {
-      fail(
-        "BINDING_AKKA_PROJECTION_JDBC_MISSING",
-        "binding declares h2-jdbc/postgresql, but no JdbcProjection.exactlyOnce + EventSourcedProvider.eventsByTag found in readside Scala code"
-      );
-    }
-    // 2. SPI source files declared in spiSeamBindings exist
-    for (const seam of binding.spiSeamBindings ?? []) {
-      const abs = path.resolve(PERSISTENCE_ROOT, seam.sourceFile);
-      if (!fs.existsSync(abs)) {
-        if (ALLOW_GAPS && seam.sourceFile.endsWith("ReadSideHttpRoutes.scala")) {
-          recordGap("SPI_SOURCE_UNIMPLEMENTED", `SPI seam '${seam.id}' target '${seam.sourceFile}' not yet implemented (scheduled for W2b2-02)`);
-        } else {
-          fail("BINDING_SPI_SOURCE_MISSING", `SPI seam '${seam.id}' declares sourceFile '${seam.sourceFile}' which does not exist`);
-        }
-      }
-    }
-    // 3. Static route paths present in readside code when HTTP routes exist
-    const httpFile = path.resolve(READSIDE_SRC_DIR, "ReadSideHttpRoutes.scala");
-    if (fs.existsSync(httpFile)) {
-      const httpText = fs.readFileSync(httpFile, "utf8");
-      const staticPrefixes = [
-        "/monitor/health",
-        "/monitor/snapshot",
-        "/monitor/stream",
-        "/monitor/work-orders",
-        "/monitor/lots",
-        "/monitor/areas",
-        "/monitor/control-plane",
-        "/monitor/timeline",
-        "/monitor/violations",
-        "/monitor/equipment",
-      ];
-      for (const pfx of staticPrefixes) {
-        if (!httpText.includes(pfx)) {
-          fail("BINDING_HTTP_ROUTE_MISSING_IN_CODE", `Declared route prefix '${pfx}' not found in ReadSideHttpRoutes.scala`);
-        }
-      }
-      if (!httpText.includes("text/event-stream")) {
-        fail("BINDING_SSE_CONTENT_TYPE_MISSING", "ReadSideHttpRoutes.scala missing 'text/event-stream' SSE content type");
-      }
-      if (!httpText.includes("snapshot-required")) {
-        fail("BINDING_SSE_GAP_EVENT_MISSING", "ReadSideHttpRoutes.scala missing 'snapshot-required' SSE gap event");
-      }
-      ok("readsideHttpRoutes(10+1 route prefixes + SSE content-type/gap event)");
-    } else if (ALLOW_GAPS) {
-      recordGap("READSIDE_HTTP_UNIMPLEMENTED", "ReadSideHttpRoutes.scala not yet implemented (scheduled for W2b2-02)");
-    } else {
-      fail("BINDING_HTTP_ROUTES_MISSING", "ReadSideHttpRoutes.scala not found");
-    }
-    ok(`readsideScala(${scalaFiles.length} files checked)`);
+    fail("BINDING_READSIDE_CODE_MISSING", `readside Scala sources missing at ${path.relative(PERSISTENCE_ROOT, READSIDE_SRC_DIR)}`);
+    return;
   }
 
-  // Monitor UI static directory check
-  if (!fs.existsSync(path.join(MONITOR_UI_DIR, "package.json"))) {
-    const msg = "monitor-ui/package.json not yet implemented (scheduled for W2b2-04)";
-    if (ALLOW_GAPS) {
-      recordGap("MONITOR_UI_UNIMPLEMENTED", msg);
+  const combined = scalaFiles.map((f) => f.text).join("\n");
+  if (/\bsqlite\b/i.test(combined)) {
+    fail("BINDING_RETIRED_SQLITE_CODE", "Retired SQLite reference detected in readside Scala sources");
+  }
+  if (/class\s+ReadSideProjectionRunner\b/.test(combined)) {
+    fail("BINDING_DUAL_PRODUCTION_PATH", "Polling ReadSideProjectionRunner MUST NOT exist in src/main/scala (sole production path is MonarchJdbcProjection.exactlyOnce)");
+  }
+  const projFile = path.resolve(READSIDE_SRC_DIR, "MonarchJdbcProjection.scala");
+  if (fs.existsSync(projFile)) {
+    const projText = fs.readFileSync(projFile, "utf8");
+    if (/state\.lastGlobalSeq\s*\+\s*1L?/.test(projText)) {
+      fail("BINDING_SYNTHETIC_WATERMARK_FORBIDDEN", "MonarchJdbcProjection.scala MUST NOT fabricate state.lastGlobalSeq + 1; use real Akka Sequence(ordering) offset");
+    }
+  }
+  const hasAkkaProjectionJdbc = /JdbcProjection\.exactlyOnce/.test(combined) && /EventSourcedProvider\.eventsByTag/.test(combined);
+  if (!hasAkkaProjectionJdbc) {
+    fail("BINDING_AKKA_PROJECTION_JDBC_MISSING", "No JdbcProjection.exactlyOnce + EventSourcedProvider.eventsByTag found in readside Scala code");
+  }
+
+  // SPI source files declared in spiSeamBindings
+  for (const seam of binding.spiSeamBindings ?? []) {
+    const abs = path.resolve(PERSISTENCE_ROOT, seam.sourceFile);
+    if (!fs.existsSync(abs)) {
+      const reg = isGapExplicitlyRegistered(binding, seam.sourceFile);
+      if (ALLOW_GAPS && reg) {
+        recordGap(reg.id, `${seam.id} -> ${seam.sourceFile} [${reg.targetSlice}] (${reg.reason})`);
+      } else {
+        fail("BINDING_SPI_SOURCE_MISSING", `SPI seam '${seam.id}' declares unregistered missing sourceFile '${seam.sourceFile}'`);
+      }
+    }
+  }
+
+  // HTTP routes check
+  const httpRel = "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala";
+  const httpFile = path.resolve(PERSISTENCE_ROOT, httpRel);
+  if (fs.existsSync(httpFile)) {
+    const httpText = fs.readFileSync(httpFile, "utf8");
+    const staticPrefixes = [
+      "/monitor/health",
+      "/monitor/snapshot",
+      "/monitor/stream",
+      "/monitor/work-orders",
+      "/monitor/lots",
+      "/monitor/areas",
+      "/monitor/control-plane",
+      "/monitor/timeline",
+      "/monitor/violations",
+      "/monitor/equipment",
+    ];
+    for (const pfx of staticPrefixes) {
+      if (!httpText.includes(pfx)) {
+        fail("BINDING_HTTP_ROUTE_MISSING_IN_CODE", `Declared route prefix '${pfx}' not found in ReadSideHttpRoutes.scala`);
+      }
+    }
+    if (!httpText.includes("text/event-stream")) {
+      fail("BINDING_SSE_CONTENT_TYPE_MISSING", "ReadSideHttpRoutes.scala missing 'text/event-stream' SSE content type");
+    }
+    if (!httpText.includes("snapshot-required")) {
+      fail("BINDING_SSE_GAP_EVENT_MISSING", "ReadSideHttpRoutes.scala missing 'snapshot-required' SSE gap event");
+    }
+    ok("readsideHttpRoutes(10+1 route prefixes + SSE content-type/gap event)");
+  } else {
+    const reg = isGapExplicitlyRegistered(binding, httpRel);
+    if (ALLOW_GAPS && reg) {
+      recordGap(reg.id, `${httpRel} [${reg.targetSlice}]`);
     } else {
-      fail("BINDING_MONITOR_UI_MISSING", msg);
+      fail("BINDING_HTTP_ROUTES_MISSING", `${httpRel} not found (and not explicitly permitted)`);
+    }
+  }
+  ok(`readsideScala(${scalaFiles.length} files, single-path exactlyOnce, single Akka Sequence watermark)`);
+
+  // Monitor UI check
+  const uiRel = "monitor-ui/package.json";
+  if (!fs.existsSync(path.resolve(PERSISTENCE_ROOT, uiRel))) {
+    const reg = isGapExplicitlyRegistered(binding, uiRel);
+    if (ALLOW_GAPS && reg) {
+      recordGap(reg.id, `${uiRel} [${reg.targetSlice}]`);
+    } else {
+      fail("BINDING_MONITOR_UI_MISSING", `${uiRel} not found (and not explicitly permitted)`);
     }
   } else {
     ok("monitorUi(package.json present)");
@@ -415,6 +657,8 @@ function main() {
   }
 
   checkBindingStructure(binding, rawText);
+  checkJournalAndReferenceCheck(binding);
+  checkReferenceConfAndMigrations(binding);
   checkConfigDefaults(binding);
   checkP0AndApiContract(binding);
   checkBindingToEarsPaginationParity(binding);
@@ -431,7 +675,7 @@ function reportAndExit() {
     }
   }
   if (failures.length === 0) {
-    const gapNote = gaps.length > 0 ? ` (${gaps.length} registered unimplemented gap(s))` : "";
+    const gapNote = gaps.length > 0 ? ` (${gaps.length} explicitly registered gap(s))` : "";
     console.log(`PASS [wave2b2-binding]: ${passed.join(", ")}${gapNote}`);
     process.exit(0);
   }
