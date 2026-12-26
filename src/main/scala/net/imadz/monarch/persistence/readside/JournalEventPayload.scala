@@ -212,28 +212,46 @@ private[readside] object JournalEventMetadata {
   }
 
   def hostEquipmentAreaBatchId(event: EquipmentHostEvent): Option[EquipmentAreaBatchId] = event match {
-    case _: HostFencingEvent | _: EquipmentHostEvent.FeedbackAcked | _: EquipmentHostEvent.PassivationRecorded => None
+    case _: HostFencingEvent => None
+    case e: HostPrepareStartEvent => hostPrepareStartBatchId(e)
+    case e: HostPauseResumeEvent => hostPauseResumeBatchId(e)
+    case e: HostStopAndFaultEvent => hostStopAndFaultBatchId(e)
+    case e: HostCompletionAndOccupancyEvent => hostCompletionBatchId(e)
+  }
+
+  private def hostPrepareStartBatchId(event: HostPrepareStartEvent): Option[EquipmentAreaBatchId] = event match {
     case e: EquipmentHostEvent.PrepareRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.PrepareSucceeded => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.PrepareRejected => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.StartRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.Started => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.StartFailed => Some(e.equipmentAreaBatchId)
+  }
+
+  private def hostPauseResumeBatchId(event: HostPauseResumeEvent): Option[EquipmentAreaBatchId] = event match {
     case e: EquipmentHostEvent.PauseRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.Paused => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.PauseFailed => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.ResumeRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.Resumed => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.ResumeFailed => Some(e.equipmentAreaBatchId)
+  }
+
+  private def hostStopAndFaultBatchId(event: HostStopAndFaultEvent): Option[EquipmentAreaBatchId] = event match {
     case e: EquipmentHostEvent.GracefulStopRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.GracefulStopFailed => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.AbortRequested => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.AbortFailed => Some(e.equipmentAreaBatchId)
     case e: EquipmentHostEvent.TransitionTimedOutRecorded => Some(e.equipmentAreaBatchId)
-    case e: EquipmentHostEvent.ProcessingCompletedRecorded => Some(e.equipmentAreaBatchId)
-    case e: EquipmentHostEvent.HeartbeatLostRecorded => Some(e.equipmentAreaBatchId)
-    case e: EquipmentHostEvent.MaterialDepartedRecorded => Some(e.equipmentAreaBatchId)
-    case e: EquipmentHostEvent.PostConditioningCompletedRecorded => Some(e.equipmentAreaBatchId)
-    case e: EquipmentHostEvent.VerificationResolved => Some(e.equipmentAreaBatchId)
   }
+
+  private def hostCompletionBatchId(event: HostCompletionAndOccupancyEvent): Option[EquipmentAreaBatchId] =
+    event match {
+      case _: EquipmentHostEvent.FeedbackAcked | _: EquipmentHostEvent.PassivationRecorded => None
+      case e: EquipmentHostEvent.ProcessingCompletedRecorded => Some(e.equipmentAreaBatchId)
+      case e: EquipmentHostEvent.HeartbeatLostRecorded => Some(e.equipmentAreaBatchId)
+      case e: EquipmentHostEvent.MaterialDepartedRecorded => Some(e.equipmentAreaBatchId)
+      case e: EquipmentHostEvent.PostConditioningCompletedRecorded => Some(e.equipmentAreaBatchId)
+      case e: EquipmentHostEvent.VerificationResolved => Some(e.equipmentAreaBatchId)
+    }
 }

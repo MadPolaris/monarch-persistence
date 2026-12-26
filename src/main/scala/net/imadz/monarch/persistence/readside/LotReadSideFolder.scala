@@ -120,13 +120,7 @@ private[readside] object LotReadSideFolder {
           ev.isDecisionPoint,
           ev.countsTowardConservation
         )
-        val baseBatches =
-          if (ev.countsTowardConservation) lot.activeProcessBatches
-          else
-            lot.activeProcessBatches.filterNot(b =>
-              !b.countsTowardConservation && b.processBatchId == ev.processBatchId
-            )
-        val nextBatches = if (ev.itemCount > 0L) baseBatches :+ row else baseBatches
+        val nextBatches = if (ev.itemCount > 0L) lot.activeProcessBatches :+ row else lot.activeProcessBatches
         val updatedLot = lot.copy(
           inFlightItems = if (ev.countsTowardConservation) lot.inFlightItems + ev.itemCount else lot.inFlightItems,
           inFlightAmountMinor =
@@ -162,6 +156,14 @@ private[readside] object LotReadSideFolder {
         history.updated(nodeId, existing.copy(firstEnteredAtMillis = math.min(existing.firstEnteredAtMillis, atMillis)))
     }
 
+  private def settlementCounts(matchedRow: Option[ProcessBatchRow], fromManual: Boolean): Boolean =
+    if (fromManual) true else matchedRow.fold(false)(_.countsTowardConservation)
+
+  private def removeSettledBatch(lot: LotView, ev: LotEvent.FeedbackSettled): Vector[ProcessBatchRow] =
+    if (ev.fromManualDisposition) lot.activeProcessBatches
+    else
+      ev.processBatchId.fold(lot.activeProcessBatches)(id => lot.activeProcessBatches.filterNot(_.processBatchId == id))
+
   private def foldFeedbackSettled(
       state: ReadSideProjectionState,
       env: ProjectionEnvelope,
@@ -172,17 +174,8 @@ private[readside] object LotReadSideFolder {
       case None => state
       case Some(lot) =>
         val matchedRow = ev.processBatchId.flatMap(id => lot.activeProcessBatches.find(_.processBatchId == id))
-        val counts =
-          if (ev.fromManualDisposition) true
-          else matchedRow match { case Some(r) => r.countsTowardConservation; case None => false }
-        val fromInFlight = !ev.fromManualDisposition
-        val filteredPbs =
-          if (ev.fromManualDisposition) lot.activeProcessBatches
-          else
-            ev.processBatchId match {
-              case Some(id) => lot.activeProcessBatches.filterNot(_.processBatchId == id)
-              case None => lot.activeProcessBatches
-            }
+        val counts = settlementCounts(matchedRow, ev.fromManualDisposition)
+        val filteredPbs = removeSettledBatch(lot, ev)
         val nextHistory =
           if (ev.fromManualDisposition) lot.historySummary
           else updateNodeSummary(lot.historySummary, ev.nodeId, ev.settlementClass, ev.itemCount, env.occurredAtMillis)
@@ -200,7 +193,7 @@ private[readside] object LotReadSideFolder {
           ev.amountMinor,
           counts,
           ev.isTerminalSettlement,
-          fromInFlight
+          fromInFlight = !ev.fromManualDisposition
         )
         val nextBranches = LotBranchReadSideHelper.updateBranchOnSettlement(
           state.branches,

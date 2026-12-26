@@ -196,14 +196,8 @@ private[readside] object WorkOrderReadSideFolder {
       fp: String,
       extraBreach: Boolean
   ): InvariantWitnessState = {
-    val paramConflict = actKey.nonEmpty && (w.activationFingerprints.get(actKey) match {
-      case Some(existingFp) => existingFp != fp
-      case None => false
-    })
-    val woIdCollision = actKey.nonEmpty && (w.activationWorkOrderIds.get(actKey) match {
-      case Some(existingWo) => existingWo != woId
-      case None => false
-    })
+    val paramConflict = hasActivationKeyConflict(w.activationFingerprints, actKey, fp)
+    val woIdCollision = hasActivationKeyConflict(w.activationWorkOrderIds, actKey, woId)
     val breached = paramConflict || woIdCollision || w.terminalWorkOrderIds.contains(woId) || extraBreach
     w.copy(
       activationOrTombstoneBroken = w.activationOrTombstoneBroken || breached,
@@ -211,6 +205,12 @@ private[readside] object WorkOrderReadSideFolder {
       activationWorkOrderIds = putIfAbsentNonEmpty(w.activationWorkOrderIds, actKey, woId)
     )
   }
+
+  private def hasActivationKeyConflict(entries: Map[String, String], key: String, value: String): Boolean =
+    key.nonEmpty && (entries.get(key) match {
+      case Some(existing) => existing != value
+      case None => false
+    })
 
   private def putIfAbsentNonEmpty(entries: Map[String, String], key: String, value: String): Map[String, String] =
     if (key.nonEmpty && !entries.contains(key)) entries.updated(key, value)

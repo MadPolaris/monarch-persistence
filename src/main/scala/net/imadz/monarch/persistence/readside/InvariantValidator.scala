@@ -312,26 +312,7 @@ object InvariantValidator {
       state: ReadSideProjectionState,
       external: InvariantCheckWitness
   ): Option[BreachDetail] = {
-    val badUnit = state.areas.values.flatMap(_.units).find { u =>
-      val nonIdleAvailable =
-        u.executionState != ReadSideConstants.ExecIdle && u.occupancyPhase == ReadSideConstants.OccAvailable
-      val badAnchorOrder = u.lastProvenanceAnchor match {
-        case None => false
-        case Some(a) =>
-          val departedBeforeEntered = a.departedAtMillis match {
-            case Some(d) => d < a.enteredAtMillis
-            case None => false
-          }
-          a.enteredAtMillis <= 0L || a.equipmentAreaBatchId.value.trim.isEmpty || departedBeforeEntered
-      }
-      val badOccupied =
-        u.occupancyPhase != ReadSideConstants.OccAvailable && (u.taskRunEpoch <= 0L || (u.activeAreaBatchId match {
-          case Some(eab) => eab.value.trim.isEmpty
-          case None => true
-        }))
-      val negativeOutbox = u.pendingOutboxCount < 0
-      nonIdleAvailable || badAnchorOrder || badOccupied || negativeOutbox
-    }
+    val badUnit = state.areas.values.flatMap(_.units).find(isHostUnitInvalid)
     badUnit
       .map { u =>
         BreachDetail(
@@ -357,6 +338,28 @@ object InvariantValidator {
         } else None
       }
   }
+
+  private def isHostUnitInvalid(u: EquipmentUnitRow): Boolean = {
+    val nonIdleAvailable =
+      u.executionState != ReadSideConstants.ExecIdle && u.occupancyPhase == ReadSideConstants.OccAvailable
+    nonIdleAvailable || isAnchorInvalid(u.lastProvenanceAnchor) || isOccupiedUnitInvalid(u) || u.pendingOutboxCount < 0
+  }
+
+  private def isAnchorInvalid(anchorOpt: Option[ProvenanceAnchorDto]): Boolean = anchorOpt match {
+    case None => false
+    case Some(a) =>
+      val departedBeforeEntered = a.departedAtMillis match {
+        case Some(d) => d < a.enteredAtMillis
+        case None => false
+      }
+      a.enteredAtMillis <= 0L || a.equipmentAreaBatchId.value.trim.isEmpty || departedBeforeEntered
+  }
+
+  private def isOccupiedUnitInvalid(u: EquipmentUnitRow): Boolean =
+    u.occupancyPhase != ReadSideConstants.OccAvailable && (u.taskRunEpoch <= 0L || (u.activeAreaBatchId match {
+      case Some(eab) => eab.value.trim.isEmpty
+      case None => true
+    }))
 
   private def checkI9ActivationAndTombstone(
       state: ReadSideProjectionState,

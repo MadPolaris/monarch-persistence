@@ -190,24 +190,7 @@ private[readside] object HostCompletionReadSideFolder {
       ev: EquipmentHostEvent.MaterialDepartedRecorded
   ): ReadSideProjectionState = {
     val existingUnit = state.areas.get(ev.areaId).flatMap(_.units.find(_.equipmentId == ev.equipmentId))
-    val badOrder = existingUnit match {
-      case None => true
-      case Some(u) =>
-        val anchorBroken = u.lastProvenanceAnchor match {
-          case None => true
-          case Some(anchor) =>
-            val completedOrderBroken = state.invariantWitness.hostCompletedAtByUnit.get(ev.equipmentId) match {
-              case Some(completedAt) => ev.departedAtMillis < completedAt
-              case None => false
-            }
-            ev.departedAtMillis < anchor.enteredAtMillis || completedOrderBroken
-        }
-        u.executionState != ReadSideConstants.ExecIdle ||
-        u.occupancyPhase != ReadSideConstants.OccStoppedAwaitingUnload ||
-        !HostReadSideFolder.batchAndEpochMatch(u, ev.equipmentAreaBatchId, ev.taskRunEpoch, None) ||
-        anchorBroken
-    }
-    if (badOrder) {
+    if (isMaterialDepartedOrderBroken(state, existingUnit, ev)) {
       state.copy(invariantWitness = state.invariantWitness.copy(threeTimestampOrIdleBroken = true))
     } else {
       val next = HostReadSideFolder.upsertUnit(state, ev.areaId, ev.equipmentId, env) { row =>
@@ -244,6 +227,33 @@ private[readside] object HostCompletionReadSideFolder {
         )
       )
     }
+  }
+
+  private def isMaterialDepartedOrderBroken(
+      state: ReadSideProjectionState,
+      existingUnit: Option[EquipmentUnitRow],
+      ev: EquipmentHostEvent.MaterialDepartedRecorded
+  ): Boolean = existingUnit match {
+    case None => true
+    case Some(u) =>
+      u.executionState != ReadSideConstants.ExecIdle ||
+      u.occupancyPhase != ReadSideConstants.OccStoppedAwaitingUnload ||
+      !HostReadSideFolder.batchAndEpochMatch(u, ev.equipmentAreaBatchId, ev.taskRunEpoch, None) ||
+      isDepartedAnchorOrderBroken(state, ev, u.lastProvenanceAnchor)
+  }
+
+  private def isDepartedAnchorOrderBroken(
+      state: ReadSideProjectionState,
+      ev: EquipmentHostEvent.MaterialDepartedRecorded,
+      anchorOpt: Option[ProvenanceAnchorDto]
+  ): Boolean = anchorOpt match {
+    case None => true
+    case Some(anchor) =>
+      val completedOrderBroken = state.invariantWitness.hostCompletedAtByUnit.get(ev.equipmentId) match {
+        case Some(completedAt) => ev.departedAtMillis < completedAt
+        case None => false
+      }
+      ev.departedAtMillis < anchor.enteredAtMillis || completedOrderBroken
   }
 
   private def foldPostConditioningCompleted(

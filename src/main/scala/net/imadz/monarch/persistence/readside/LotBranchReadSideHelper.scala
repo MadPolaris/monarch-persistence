@@ -261,15 +261,71 @@ private[readside] object LotBranchReadSideHelper {
     val liveItems = directLiveSources.map(_.itemCount).sum
     val liveAmt = directLiveSources.map(_.amountMinor).sum
     val pruned = (sources ++ syntheticTermSources.map(_.branchId)).foldLeft(branches)((acc, bid) => acc.removed(bid))
-    val terminalStatus =
-      if (allTermSources.nonEmpty && allTermSources.forall(_.status == ReadSideConstants.BranchStatusFailed))
-        ReadSideConstants.BranchStatusFailed
-      else ReadSideConstants.BranchStatusCompleted
-    if (
-      closesTerminal || (allTermSources.nonEmpty && liveItems == 0L && liveAmt == 0L && termItems == items && termAmt == amount)
-    ) {
+    val terminalStatus = resolveJoinTerminalStatus(allTermSources)
+    val closesAllTerminal =
+      closesTerminal || isPureTerminalJoin(
+        allTermSources.nonEmpty,
+        liveItems,
+        liveAmt,
+        termItems,
+        termAmt,
+        items,
+        amount
+      )
+    applyJoinedTarget(
+      pruned,
+      woId,
+      origId,
+      target,
+      items,
+      amount,
+      liveItems,
+      liveAmt,
+      termItems,
+      termAmt,
+      terminalStatus,
+      closesAllTerminal,
+      atMillis,
+      globalSeq
+    )
+  }
+
+  private def resolveJoinTerminalStatus(allTermSources: Vector[BranchView]): String =
+    if (allTermSources.nonEmpty && allTermSources.forall(_.status == ReadSideConstants.BranchStatusFailed))
+      ReadSideConstants.BranchStatusFailed
+    else ReadSideConstants.BranchStatusCompleted
+
+  private def isPureTerminalJoin(
+      hasTermSources: Boolean,
+      liveItems: Long,
+      liveAmt: Long,
+      termItems: Long,
+      termAmt: Long,
+      items: Long,
+      amount: Long
+  ): Boolean =
+    hasTermSources && liveItems == 0L && liveAmt == 0L && termItems == items && termAmt == amount
+
+  private def applyJoinedTarget(
+      pruned: Map[BranchId, BranchView],
+      woId: WorkOrderId,
+      origId: OriginalLotId,
+      target: BranchId,
+      items: Long,
+      amount: Long,
+      liveItems: Long,
+      liveAmt: Long,
+      termItems: Long,
+      termAmt: Long,
+      terminalStatus: String,
+      closesAllTerminal: Boolean,
+      atMillis: Long,
+      globalSeq: Long
+  ): Map[BranchId, BranchView] = {
+    val hasTerm = termItems > 0L || termAmt > 0L
+    if (closesAllTerminal) {
       pruned.updated(target, makeJoinedBranch(woId, origId, target, None, terminalStatus, items, amount, atMillis))
-    } else if ((termItems > 0L || termAmt > 0L) && items == liveItems && amount == liveAmt) {
+    } else if (hasTerm && items == liveItems && amount == liveAmt) {
       attachJoinedTerminalSplit(
         pruned,
         woId,
@@ -283,7 +339,7 @@ private[readside] object LotBranchReadSideHelper {
         atMillis,
         globalSeq
       )
-    } else if ((termItems > 0L || termAmt > 0L) && termItems <= items && termAmt <= amount) {
+    } else if (hasTerm && termItems <= items && termAmt <= amount) {
       attachJoinedTerminalSplit(
         pruned,
         woId,

@@ -205,34 +205,54 @@ private[readside] object ReadSideTableFoldHelper {
           )
         )
       case None if deltaItems > 0L || deltaAmountMinor > 0L =>
-        val woId = lotOpt match { case Some(l) => l.workOrderId; case None => WorkOrderId(origId.value) }
-        val nodeId = lotOpt.flatMap(_.activeNodes.toVector.sortBy(_.value).headOption) match {
-          case Some(n) => n
-          case None => NodeId(ReadSideMessages.FoldNodeName)
-        }
-        val newIdStr = uniqueId(
-          branches.keySet.map(_.value),
-          s"${ReadSideMessages.RootBranchPrefix}${origId.value}${ReadSideMessages.FoldBranchInfix}$globalSeq-$timelineCount-$atMillis"
-        )
-        val newBranchId = BranchId(newIdStr)
-        val created = BranchView(
-          woId,
+        createFoldPrimaryBranch(
+          branches,
+          lotOpt,
           origId,
-          newBranchId,
-          ExecutionTokenId(s"${ReadSideMessages.RootExecTokenPrefix}$newIdStr"),
-          None,
-          None,
-          nodeId,
-          ReadSideConstants.BranchStatusActive,
           deltaItems,
           deltaAmountMinor,
-          countsTowardConservation = true,
-          atMillis
+          atMillis,
+          globalSeq,
+          timelineCount
         )
-        branches.updated(newBranchId, created)
       case None =>
         branches
     }
+  }
+
+  private def createFoldPrimaryBranch(
+      branches: Map[BranchId, BranchView],
+      lotOpt: Option[LotView],
+      origId: OriginalLotId,
+      deltaItems: Long,
+      deltaAmountMinor: Long,
+      atMillis: Long,
+      globalSeq: Long,
+      timelineCount: Long
+  ): Map[BranchId, BranchView] = {
+    val woId = lotOpt.fold(WorkOrderId(origId.value))(_.workOrderId)
+    val nodeId =
+      lotOpt.flatMap(_.activeNodes.toVector.sortBy(_.value).headOption).getOrElse(NodeId(ReadSideMessages.FoldNodeName))
+    val newIdStr = uniqueId(
+      branches.keySet.map(_.value),
+      s"${ReadSideMessages.RootBranchPrefix}${origId.value}${ReadSideMessages.FoldBranchInfix}$globalSeq-$timelineCount-$atMillis"
+    )
+    val newBranchId = BranchId(newIdStr)
+    val created = BranchView(
+      woId,
+      origId,
+      newBranchId,
+      ExecutionTokenId(s"${ReadSideMessages.RootExecTokenPrefix}$newIdStr"),
+      None,
+      None,
+      nodeId,
+      ReadSideConstants.BranchStatusActive,
+      deltaItems,
+      deltaAmountMinor,
+      countsTowardConservation = true,
+      atMillis
+    )
+    branches.updated(newBranchId, created)
   }
 
   private def foldAreaDelta(state: ReadSideProjectionState, cmd: FoldReadTableCommand): ReadSideProjectionState = {

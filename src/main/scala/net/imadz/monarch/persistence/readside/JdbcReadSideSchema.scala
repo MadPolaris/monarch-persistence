@@ -537,18 +537,35 @@ object JdbcReadSideSchema {
       opId: String,
       reason: String
   ): Either[RejectCode, ProjectionLifecycle] =
-    HaltCause.parseOptional(haltReasonName) match {
-      case None => Left(StoreErr)
-      case Some(causeOpt) =>
-        phaseName match {
-          case ProjectionLifecycle.RunningPhaseName if causeOpt.isEmpty && !shadowReady =>
-            Right(ProjectionLifecycle.Running)
-          case ProjectionLifecycle.HaltedPhaseName if !shadowReady =>
-            causeOpt.toRight(StoreErr).map(ProjectionLifecycle.Halted.apply)
-          case ProjectionLifecycle.RebuildingPhaseName if opId.trim.nonEmpty && reason.trim.nonEmpty =>
-            val status = if (shadowReady) ShadowBuildStatus.Ready else ShadowBuildStatus.Building
-            Right(ProjectionLifecycle.Rebuilding(causeOpt, status, opId, reason))
-          case _ => Left(StoreErr)
-        }
-    }
+    HaltCause
+      .parseOptional(haltReasonName)
+      .toRight(StoreErr)
+      .flatMap(decodeLifecyclePhase(phaseName, _, shadowReady, opId, reason))
+
+  private def decodeLifecyclePhase(
+      phaseName: String,
+      causeOpt: Option[HaltCause],
+      shadowReady: Boolean,
+      opId: String,
+      reason: String
+  ): Either[RejectCode, ProjectionLifecycle] = phaseName match {
+    case ProjectionLifecycle.RunningPhaseName =>
+      if (causeOpt.isEmpty && !shadowReady) Right(ProjectionLifecycle.Running) else Left(StoreErr)
+    case ProjectionLifecycle.HaltedPhaseName =>
+      if (shadowReady) Left(StoreErr) else causeOpt.toRight(StoreErr).map(ProjectionLifecycle.Halted.apply)
+    case ProjectionLifecycle.RebuildingPhaseName =>
+      decodeRebuildingLifecycle(causeOpt, shadowReady, opId, reason)
+    case _ => Left(StoreErr)
+  }
+
+  private def decodeRebuildingLifecycle(
+      causeOpt: Option[HaltCause],
+      shadowReady: Boolean,
+      opId: String,
+      reason: String
+  ): Either[RejectCode, ProjectionLifecycle] =
+    if (opId.trim.nonEmpty && reason.trim.nonEmpty) {
+      val status = if (shadowReady) ShadowBuildStatus.Ready else ShadowBuildStatus.Building
+      Right(ProjectionLifecycle.Rebuilding(causeOpt, status, opId, reason))
+    } else Left(StoreErr)
 }

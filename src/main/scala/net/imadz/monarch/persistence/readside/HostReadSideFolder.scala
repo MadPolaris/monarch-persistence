@@ -274,26 +274,8 @@ private[readside] object HostReadSideFolder {
   ): ReadSideProjectionState = {
     val anchor = ProvenanceAnchorDto(ev.equipmentId, ev.areaId, ev.equipmentAreaBatchId, ev.enteredAtMillis, None)
     val existingUnit = state.areas.get(ev.areaId).flatMap(_.units.find(_.equipmentId == ev.equipmentId))
-    val staleEpoch =
-      isTaskEpochInvalidated(state.invariantWitness.invalidatedTaskEpochs, ev.equipmentId, ev.taskRunEpoch)
-    val maxInvalidatedEpoch = state.invariantWitness.invalidatedTaskEpochs.get(ev.equipmentId) match {
-      case Some(epochs) => epochs.foldLeft(0L)(math.max)
-      case None => 0L
-    }
-    val nonMonotonicEpoch = ev.taskRunEpoch <= maxInvalidatedEpoch || (existingUnit match {
-      case Some(u) => ev.taskRunEpoch <= u.taskRunEpoch
-      case None => false
-    })
-    val invalidFields =
-      ev.enteredAtMillis <= 0L || ev.taskRunEpoch <= 0L || ev.transitionEpoch < 0L || ev.equipmentAreaBatchId.value.trim.isEmpty
-    val notIdleAvailable = existingUnit match {
-      case Some(u) =>
-        u.executionState != ReadSideConstants.ExecIdle || u.occupancyPhase != ReadSideConstants.OccAvailable
-      case None => false
-    }
-    val precondBroken = staleEpoch || nonMonotonicEpoch || invalidFields || notIdleAvailable
-    val negStartGen =
-      ev.startGen.system < 0L || ev.startGen.workOrder < 0L || ev.startGen.lot < 0L || ev.startGen.area < 0L
+    val precondBroken = isPreparePrecondBroken(state, existingUnit, ev)
+    val negStartGen = hasNegativeStartGen(ev.startGen)
     val next = upsertUnit(state, ev.areaId, ev.equipmentId, env) { row =>
       row.copy(
         executionState = ReadSideConstants.ExecPreparing,
@@ -319,6 +301,43 @@ private[readside] object HostReadSideFolder {
       )
     )
   }
+
+  private def isPreparePrecondBroken(
+      state: ReadSideProjectionState,
+      existingUnit: Option[EquipmentUnitRow],
+      ev: EquipmentHostEvent.PrepareRequested
+  ): Boolean =
+    isPrepareEpochBroken(state, existingUnit, ev) ||
+      isPrepareFieldsInvalid(ev) ||
+      isUnitNotIdleAvailable(existingUnit)
+
+  private def isPrepareEpochBroken(
+      state: ReadSideProjectionState,
+      existingUnit: Option[EquipmentUnitRow],
+      ev: EquipmentHostEvent.PrepareRequested
+  ): Boolean = {
+    val staleEpoch =
+      isTaskEpochInvalidated(state.invariantWitness.invalidatedTaskEpochs, ev.equipmentId, ev.taskRunEpoch)
+    val maxInvalidatedEpoch =
+      state.invariantWitness.invalidatedTaskEpochs.getOrElse(ev.equipmentId, Set.empty).foldLeft(0L)(math.max)
+    val belowCurrentUnit = existingUnit match {
+      case Some(u) => ev.taskRunEpoch <= u.taskRunEpoch
+      case None => false
+    }
+    staleEpoch || ev.taskRunEpoch <= maxInvalidatedEpoch || belowCurrentUnit
+  }
+
+  private def isPrepareFieldsInvalid(ev: EquipmentHostEvent.PrepareRequested): Boolean =
+    ev.enteredAtMillis <= 0L || ev.taskRunEpoch <= 0L || ev.transitionEpoch < 0L || ev.equipmentAreaBatchId.value.trim.isEmpty
+
+  private def isUnitNotIdleAvailable(existingUnit: Option[EquipmentUnitRow]): Boolean = existingUnit match {
+    case Some(u) =>
+      u.executionState != ReadSideConstants.ExecIdle || u.occupancyPhase != ReadSideConstants.OccAvailable
+    case None => false
+  }
+
+  private def hasNegativeStartGen(g: TokenGenerations): Boolean =
+    g.system < 0L || g.workOrder < 0L || g.lot < 0L || g.area < 0L
 
   private def recordHostStartGens(
       current: Map[EquipmentId, Map[String, Long]],

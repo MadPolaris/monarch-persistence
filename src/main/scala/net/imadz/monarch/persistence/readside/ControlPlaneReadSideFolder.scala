@@ -85,12 +85,9 @@ private[readside] object ControlPlaneReadSideFolder {
 
   private def currentGenerationForScope(cp: ControlPlaneView, scope: RotationScope): Long = scope match {
     case RotationScope.SystemScope => cp.systemGeneration
-    case RotationScope.WorkOrderScope(id) =>
-      cp.workOrderGenerations.get(id) match { case Some(g) => g; case None => 0L }
-    case RotationScope.LotScope(_, id) =>
-      cp.lotGenerations.get(id) match { case Some(g) => g; case None => 0L }
-    case RotationScope.AreaScope(id) =>
-      cp.areaGenerations.get(id) match { case Some(g) => g; case None => 0L }
+    case RotationScope.WorkOrderScope(id) => cp.workOrderGenerations.getOrElse(id, 0L)
+    case RotationScope.LotScope(_, id) => cp.lotGenerations.getOrElse(id, 0L)
+    case RotationScope.AreaScope(id) => cp.areaGenerations.getOrElse(id, 0L)
   }
 
   private def foldRotationInitiated(
@@ -225,24 +222,7 @@ private[readside] object ControlPlaneReadSideFolder {
       operatorId = resolveAuditText(env.operatorId, ev.operatorId),
       reason = resolveAuditText(env.reason, ev.reason)
     )
-    val currentGen = currentGenerationForScope(state.controlPlane, ev.newScope)
-    val prevSameScopeRegressed =
-      ev.previousScope == ev.newScope && ev.newTargetGeneration <= ev.previousTargetGeneration
-    val barrierInvalid = state.controlPlane.activeBarrier match {
-      case None => true
-      case Some(b) =>
-        val prevMatches =
-          b.scope == AreaReadSideFolder.formatScope(ev.previousScope) &&
-            b.targetGeneration == ev.previousTargetGeneration
-        val sameScopeRegressed = b.scope == barrier.scope && ev.newTargetGeneration <= b.targetGeneration
-        !prevMatches || sameScopeRegressed
-    }
-    val targetInvalid =
-      ev.newTargetGeneration < 0L ||
-        ev.newTargetGeneration <= currentGen ||
-        prevSameScopeRegressed ||
-        barrierInvalid ||
-        ev.expectedAreas.isEmpty
+    val targetInvalid = isSupersedeInvalid(state.controlPlane, ev, barrier.scope)
     state.copy(
       controlPlane = state.controlPlane
         .copy(activeBarrier = Some(barrier), updatedAtMillis = env.occurredAtMillis, lastGlobalSeq = env.globalSeq),
@@ -250,6 +230,35 @@ private[readside] object ControlPlaneReadSideFolder {
         authGenIsolationBroken = state.invariantWitness.authGenIsolationBroken || targetInvalid
       )
     )
+  }
+
+  private def isSupersedeInvalid(
+      cp: ControlPlaneView,
+      ev: ControlPlaneEvent.RotationSuperseded,
+      newScopeLabel: String
+  ): Boolean = {
+    val currentGen = currentGenerationForScope(cp, ev.newScope)
+    val prevSameScopeRegressed =
+      ev.previousScope == ev.newScope && ev.newTargetGeneration <= ev.previousTargetGeneration
+    ev.newTargetGeneration < 0L ||
+    ev.newTargetGeneration <= currentGen ||
+    prevSameScopeRegressed ||
+    isSupersedeBarrierInvalid(cp.activeBarrier, ev, newScopeLabel) ||
+    ev.expectedAreas.isEmpty
+  }
+
+  private def isSupersedeBarrierInvalid(
+      barrierOpt: Option[RotationBarrierDto],
+      ev: ControlPlaneEvent.RotationSuperseded,
+      newScopeLabel: String
+  ): Boolean = barrierOpt match {
+    case None => true
+    case Some(b) =>
+      val prevMatches =
+        b.scope == AreaReadSideFolder.formatScope(ev.previousScope) &&
+          b.targetGeneration == ev.previousTargetGeneration
+      val sameScopeRegressed = b.scope == newScopeLabel && ev.newTargetGeneration <= b.targetGeneration
+      !prevMatches || sameScopeRegressed
   }
 
   private def isUnlockBarrierInvalid(
@@ -287,7 +296,7 @@ private[readside] object ControlPlaneReadSideFolder {
       env: ProjectionEnvelope
   ): (ControlPlaneView, Boolean) = scope match {
     case RotationScope.WorkOrderScope(id) =>
-      val prev = cp.workOrderGenerations.get(id) match { case Some(g) => g; case None => 0L }
+      val prev = cp.workOrderGenerations.getOrElse(id, 0L)
       (
         cp.copy(
           workOrderGenerations = cp.workOrderGenerations.updated(id, math.max(prev, targetGen)),
@@ -297,7 +306,7 @@ private[readside] object ControlPlaneReadSideFolder {
         targetGen < prev
       )
     case RotationScope.LotScope(_, id) =>
-      val prev = cp.lotGenerations.get(id) match { case Some(g) => g; case None => 0L }
+      val prev = cp.lotGenerations.getOrElse(id, 0L)
       (
         cp.copy(
           lotGenerations = cp.lotGenerations.updated(id, math.max(prev, targetGen)),
@@ -307,7 +316,7 @@ private[readside] object ControlPlaneReadSideFolder {
         targetGen < prev
       )
     case RotationScope.AreaScope(id) =>
-      val prev = cp.areaGenerations.get(id) match { case Some(g) => g; case None => 0L }
+      val prev = cp.areaGenerations.getOrElse(id, 0L)
       (
         cp.copy(
           areaGenerations = cp.areaGenerations.updated(id, math.max(prev, targetGen)),
@@ -360,23 +369,28 @@ private[readside] object ControlPlaneReadSideFolder {
     case None => 1L
   }
 
+  private def isNegativeTokenGen(g: TokenGenerations): Boolean =
+    g.system < 0L || g.workOrder < 0L || g.lot < 0L || g.area < 0L
+
+  private def isLotTokenScopeGenInvalid(cp: ControlPlaneView, s: LotTokenScope, g: TokenGenerations): Boolean = {
+    val woAuth = effectiveAuthGen(cp.workOrderGenerations.get(s.workOrderId))
+    val lotAuth = effectiveAuthGen(cp.lotGenerations.get(s.lotId))
+    val areaExceeds = s.areaId match {
+      case Some(aId) => g.area > effectiveAuthGen(cp.areaGenerations.get(aId))
+      case None => g.area > 1L
+    }
+    g.workOrder > woAuth || g.lot > lotAuth || areaExceeds
+  }
+
   private def isTokenAuditGenerationInvalid(cp: ControlPlaneView, scope: TokenScope, g: TokenGenerations): Boolean = {
-    val neg = g.system < 0L || g.workOrder < 0L || g.lot < 0L || g.area < 0L
     val sysExceeds = g.system > math.max(1L, cp.systemGeneration)
     val scopeExceeds = scope match {
-      case s: LotTokenScope =>
-        val woAuth = effectiveAuthGen(cp.workOrderGenerations.get(s.workOrderId))
-        val lotAuth = effectiveAuthGen(cp.lotGenerations.get(s.lotId))
-        val areaExceeds = s.areaId match {
-          case Some(aId) => g.area > effectiveAuthGen(cp.areaGenerations.get(aId))
-          case None => g.area > 1L
-        }
-        g.workOrder > woAuth || g.lot > lotAuth || areaExceeds
+      case s: LotTokenScope => isLotTokenScopeGenInvalid(cp, s, g)
       case s: AreaOpsTokenScope =>
         val areaAuth = effectiveAuthGen(cp.areaGenerations.get(s.areaId))
         g.workOrder > 1L || g.lot > 1L || g.area > areaAuth
     }
-    neg || sysExceeds || scopeExceeds
+    isNegativeTokenGen(g) || sysExceeds || scopeExceeds
   }
 
   private def foldTokenIssuedAudit(

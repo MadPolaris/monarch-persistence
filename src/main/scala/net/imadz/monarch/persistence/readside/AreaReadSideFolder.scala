@@ -86,173 +86,7 @@ private[readside] object AreaReadSideFolder {
       areaId: AreaId,
       event: EquipmentManagerEvent
   ): Either[RejectCode, Unit] =
-    if (areaId.value != envelope.aggregateId) {
-      Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidEnvelopeIdentity))
-    } else if (!targetExists(state, areaId, event)) {
-      Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionTargetEntryNotFound))
-    } else if (!storedFlagsConsistent(state, areaId, event)) {
-      Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionStoredFlagConflict))
-    } else if (!validateNoDuplicate(state, areaId, event)) {
-      Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionDuplicateEntry))
-    } else {
-      validateQuantities(event)
-    }
-
-  private def targetExists(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      event: EquipmentManagerEvent
-  ): Boolean = event match {
-    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced =>
-      true
-    case other =>
-      state.areas.get(areaId) match {
-        case None => false
-        case Some(area) => subEntryExists(state, area, other)
-      }
-  }
-
-  private def subEntryExists(
-      state: ReadSideProjectionState,
-      area: EquipmentAreaView,
-      event: EquipmentManagerEvent
-  ): Boolean = event match {
-    case ev: EquipmentManagerEvent.AreaBatchUnregistered =>
-      area.queuedBatches.exists(_.processBatchId == ev.processBatchId)
-    case ev: EquipmentManagerEvent.AreaBatchPulled =>
-      area.queuedBatches.exists(_.processBatchId == ev.processBatchId)
-    case ev: EquipmentManagerEvent.AreaGroupingLoaded =>
-      ev.processBatchIds.nonEmpty &&
-      ev.processBatchIds.distinct.size == ev.processBatchIds.size &&
-      ev.processBatchIds.forall(pb => area.queuedBatches.exists(_.processBatchId == pb))
-    case ev: EquipmentManagerEvent.AreaPrepareFailedAccounted =>
-      getActiveBatch(state, area.areaId, ev.equipmentAreaBatchId).isDefined
-    case ev: EquipmentManagerEvent.AreaCapacityReleased =>
-      getActiveBatch(state, area.areaId, ev.equipmentAreaBatchId).isDefined
-    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced =>
-      true
-  }
-
-  private def storedFlagsConsistent(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      event: EquipmentManagerEvent
-  ): Boolean = event match {
-    case ev: EquipmentManagerEvent.AreaBatchUnregistered =>
-      if (ev.refundedItems < 0L || ev.refundedBytes < 0L) true
-      else matchQueuedBatch(state, areaId, ev.processBatchId, ev.refundedItems, ev.refundedBytes)
-    case ev: EquipmentManagerEvent.AreaBatchPulled =>
-      if (ev.itemCount < 0L || ev.byteSize < 0L) true
-      else matchQueuedBatch(state, areaId, ev.processBatchId, ev.itemCount, ev.byteSize)
-    case ev: EquipmentManagerEvent.AreaPrepareFailedAccounted =>
-      checkPrepareFailedConsistency(state, areaId, ev)
-    case ev: EquipmentManagerEvent.AreaCapacityReleased =>
-      if (ev.releasedItems < 0L || ev.releasedBytes < 0L) true
-      else checkActiveAreaBatch(state, areaId, ev.equipmentAreaBatchId, ev.releasedItems, ev.releasedBytes)
-    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGroupingLoaded |
-        _: EquipmentManagerEvent.AreaGenerationSynced =>
-      true
-  }
-
-  private def matchQueuedBatch(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      pbId: ProcessBatchId,
-      items: Long,
-      bytes: Long
-  ): Boolean =
-    state.areas.get(areaId).flatMap(_.queuedBatches.find(_.processBatchId == pbId)) match {
-      case None => false
-      case Some(row) => row.itemCount == items && row.byteSize == bytes
-    }
-
-  private def checkPrepareFailedConsistency(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      ev: EquipmentManagerEvent.AreaPrepareFailedAccounted
-  ): Boolean =
-    getActiveBatch(state, areaId, ev.equipmentAreaBatchId) match {
-      case None => false
-      case Some(batch) =>
-        ev.action match {
-          case PrepareFailureAction.ReleaseAndReturnSameStep(relItems, relBytes, _) =>
-            if (relItems < 0L || relBytes < 0L) true
-            else !batch.heldForVerification && relItems == batch.itemCount && relBytes == batch.byteSize
-          case PrepareFailureAction.HoldForVerification(_, heldItems, heldBytes) =>
-            if (heldItems < 0L || heldBytes < 0L) true
-            else !batch.heldForVerification && heldItems == batch.itemCount && heldBytes == batch.byteSize
-          case PrepareFailureAction.RedispatchInArea(_, _) =>
-            !batch.heldForVerification
-        }
-    }
-
-  private def checkActiveAreaBatch(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      eabId: EquipmentAreaBatchId,
-      items: Long,
-      bytes: Long
-  ): Boolean =
-    getActiveBatch(state, areaId, eabId) match {
-      case None => false
-      case Some(batch) => batch.itemCount == items && batch.byteSize == bytes
-    }
-
-  private def isProcessBatchInFlight(state: ReadSideProjectionState, areaId: AreaId, pbId: ProcessBatchId): Boolean =
-    state.invariantWitness.activeAreaBatches.get(areaId) match {
-      case None => false
-      case Some(batches) => batches.values.exists(_.processBatchIds.contains(pbId))
-    }
-
-  private def validateNoDuplicate(
-      state: ReadSideProjectionState,
-      areaId: AreaId,
-      event: EquipmentManagerEvent
-  ): Boolean = event match {
-    case ev: EquipmentManagerEvent.AreaBatchRegistered =>
-      val pbId = ev.entry.processBatchId
-      val notQueued = state.areas.get(areaId) match {
-        case None => true
-        case Some(area) => !area.queuedBatches.exists(_.processBatchId == pbId)
-      }
-      pbId.value.trim.nonEmpty && notQueued && !isProcessBatchInFlight(state, areaId, pbId)
-    case ev: EquipmentManagerEvent.AreaBatchPulled =>
-      ev.equipmentAreaBatchId.value.trim.nonEmpty &&
-      getActiveBatch(state, areaId, ev.equipmentAreaBatchId).isEmpty
-    case ev: EquipmentManagerEvent.AreaGroupingLoaded =>
-      ev.equipmentAreaBatchId.value.trim.nonEmpty &&
-      getActiveBatch(state, areaId, ev.equipmentAreaBatchId).isEmpty
-    case _: EquipmentManagerEvent.AreaBatchUnregistered | _: EquipmentManagerEvent.AreaPrepareFailedAccounted |
-        _: EquipmentManagerEvent.AreaCapacityReleased | _: EquipmentManagerEvent.AreaGenerationSynced =>
-      true
-  }
-
-  private def validateQuantities(event: EquipmentManagerEvent): Either[RejectCode, Unit] = event match {
-    case ev: EquipmentManagerEvent.AreaBatchRegistered =>
-      checkDims(ev.entry.itemCount < 0L, ev.entry.amountMinor < 0L, ev.entry.byteSize < 0L)
-    case ev: EquipmentManagerEvent.AreaBatchUnregistered =>
-      checkDims(ev.refundedItems < 0L, negAmt = false, ev.refundedBytes < 0L)
-    case ev: EquipmentManagerEvent.AreaGroupingLoaded =>
-      checkDims(ev.totalItems < 0L, negAmt = false, ev.totalBytes < 0L)
-    case ev: EquipmentManagerEvent.AreaBatchPulled =>
-      checkDims(ev.itemCount < 0L, negAmt = false, ev.byteSize < 0L)
-    case ev: EquipmentManagerEvent.AreaPrepareFailedAccounted =>
-      ev.action match {
-        case PrepareFailureAction.ReleaseAndReturnSameStep(ri, rb, _) => checkDims(ri < 0L, negAmt = false, rb < 0L)
-        case PrepareFailureAction.HoldForVerification(_, hi, hb) => checkDims(hi < 0L, negAmt = false, hb < 0L)
-        case PrepareFailureAction.RedispatchInArea(_, _) => Right(())
-      }
-    case ev: EquipmentManagerEvent.AreaCapacityReleased =>
-      checkDims(ev.releasedItems < 0L, negAmt = false, ev.releasedBytes < 0L)
-    case _: EquipmentManagerEvent.AreaGenerationSynced =>
-      Right(())
-  }
-
-  private def checkDims(negItems: Boolean, negAmt: Boolean, negBytes: Boolean): Either[RejectCode, Unit] =
-    if (negItems) Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNegativeItems))
-    else if (negAmt) Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNegativeAmount))
-    else if (negBytes) Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNegativeBytes))
-    else Right(())
+    AreaReadSideValidator.validate(state, envelope, areaId, event)
 
   def fold(
       state: ReadSideProjectionState,
@@ -353,21 +187,7 @@ private[readside] object AreaReadSideFolder {
   ): ReadSideProjectionState = {
     val area = getOrUnseededArea(state, areaId, env)
     val pbSet = ev.processBatchIds.toSet
-    val queuedLotByPb = area.queuedBatches.map(q => q.processBatchId.value -> q.lotId.value).toMap
-    val queuedWoByPb = area.queuedBatches.map(q => q.processBatchId.value -> q.workOrderId.value).toMap
-    val lotIdMutated = ev.processBatchIds.isEmpty || ev.lotIds.size != ev.processBatchIds.size ||
-      ev.processBatchIds.zip(ev.lotIds).exists { case (pb, lid) =>
-        isGroupingLotIdMismatch(pb.value, lid.value, queuedLotByPb, state.invariantWitness.pbLotIdMap)
-      }
-    val expectedQueuedWos = ev.processBatchIds.flatMap(pb => queuedWoByPb.get(pb.value)).filter(_.trim.nonEmpty)
-    val allPbsHaveWo = expectedQueuedWos.size == ev.processBatchIds.size
-    val incomingWos = ev.workOrderIds.map(_.value)
-    val woIdMutated =
-      !allPbsHaveWo ||
-        incomingWos.isEmpty ||
-        incomingWos.exists(_.trim.isEmpty) ||
-        incomingWos.distinct.size != incomingWos.size ||
-        incomingWos.toSet != expectedQueuedWos.toSet
+    val identityBroken = hasGroupingIdentityBreach(area, state.invariantWitness, ev)
     val updatedArea = area.copy(
       queuedItems = area.queuedItems - ev.totalItems,
       inFlightItems = area.inFlightItems + ev.totalItems,
@@ -375,21 +195,7 @@ private[readside] object AreaReadSideFolder {
       updatedAtMillis = env.occurredAtMillis,
       lastGlobalSeq = env.globalSeq
     )
-    val woId = ev.workOrderIds.headOption match {
-      case Some(w) => w
-      case None => WorkOrderId(env.correlationId)
-    }
-    val matchedQueued = area.queuedBatches.filter(q => pbSet.contains(q.processBatchId))
-    val origLotId = matchedQueued
-      .flatMap(_.originalLotId)
-      .headOption
-      .orElse(ev.lotIds.headOption.flatMap(l => state.lots.values.find(_.lotId == l).map(_.originalLotId)))
-      .getOrElse(
-        ev.lotIds.headOption match {
-          case Some(l) => OriginalLotId(l.value)
-          case None => OriginalLotId(env.correlationId)
-        }
-      )
+    val (woId, origLotId) = resolveGroupingOrigin(state, area, pbSet, env, ev)
     val edge = SplitMergeEdge(
       edgeId = s"${ReadSideMessages.EdgeIdPrefix}${env.globalSeq}",
       workOrderId = woId,
@@ -417,10 +223,49 @@ private[readside] object AreaReadSideFolder {
       splitMergeEdges = state.splitMergeEdges :+ edge,
       groupingLoadCount = state.groupingLoadCount + 1L,
       invariantWitness = state.invariantWitness.copy(
-        pbSumOrLotIdBroken = state.invariantWitness.pbSumOrLotIdBroken || lotIdMutated || woIdMutated,
+        pbSumOrLotIdBroken = state.invariantWitness.pbSumOrLotIdBroken || identityBroken,
         activeAreaBatches = nextActive
       )
     )
+  }
+
+  private def hasGroupingIdentityBreach(
+      area: EquipmentAreaView,
+      witness: InvariantWitnessState,
+      ev: EquipmentManagerEvent.AreaGroupingLoaded
+  ): Boolean = {
+    val queuedLotByPb = area.queuedBatches.map(q => q.processBatchId.value -> q.lotId.value).toMap
+    val queuedWoByPb = area.queuedBatches.map(q => q.processBatchId.value -> q.workOrderId.value).toMap
+    val lotIdMutated = ev.processBatchIds.isEmpty || ev.lotIds.size != ev.processBatchIds.size ||
+      ev.processBatchIds.zip(ev.lotIds).exists { case (pb, lid) =>
+        isGroupingLotIdMismatch(pb.value, lid.value, queuedLotByPb, witness.pbLotIdMap)
+      }
+    val expectedQueuedWos = ev.processBatchIds.flatMap(pb => queuedWoByPb.get(pb.value)).filter(_.trim.nonEmpty)
+    val incomingWos = ev.workOrderIds.map(_.value)
+    val woIdMutated =
+      expectedQueuedWos.size != ev.processBatchIds.size ||
+        incomingWos.isEmpty ||
+        incomingWos.exists(_.trim.isEmpty) ||
+        incomingWos.distinct.size != incomingWos.size ||
+        incomingWos.toSet != expectedQueuedWos.toSet
+    lotIdMutated || woIdMutated
+  }
+
+  private def resolveGroupingOrigin(
+      state: ReadSideProjectionState,
+      area: EquipmentAreaView,
+      pbSet: Set[ProcessBatchId],
+      env: ProjectionEnvelope,
+      ev: EquipmentManagerEvent.AreaGroupingLoaded
+  ): (WorkOrderId, OriginalLotId) = {
+    val woId = ev.workOrderIds.headOption.getOrElse(WorkOrderId(env.correlationId))
+    val matchedQueued = area.queuedBatches.filter(q => pbSet.contains(q.processBatchId))
+    val origLotId = matchedQueued
+      .flatMap(_.originalLotId)
+      .headOption
+      .orElse(ev.lotIds.headOption.flatMap(l => state.lots.values.find(_.lotId == l).map(_.originalLotId)))
+      .getOrElse(ev.lotIds.headOption.fold(OriginalLotId(env.correlationId))(l => OriginalLotId(l.value)))
+    (woId, origLotId)
   }
 
   private def isGroupingLotIdMismatch(
@@ -539,17 +384,9 @@ private[readside] object AreaReadSideFolder {
     state.areas.get(areaId) match {
       case None => state
       case Some(area) =>
-        val unitStillHoldingBatch = area.units.exists { u =>
-          u.occupancyPhase != ReadSideConstants.OccAvailable && (u.activeAreaBatchId match {
-            case Some(activeEab) => activeEab == ev.equipmentAreaBatchId
-            case None => false
-          })
-        }
-        val heldBypassedWithoutReconcile = getActiveBatch(state, areaId, ev.equipmentAreaBatchId) match {
-          case Some(batch) => batch.heldForVerification && !ev.reconciledUnstarted
-          case None => false
-        }
-        val prematureRelease = unitStillHoldingBatch || heldBypassedWithoutReconcile
+        val prematureRelease =
+          isUnitHoldingBatch(area, ev.equipmentAreaBatchId) ||
+            isHeldBypassed(state, areaId, ev.equipmentAreaBatchId, ev.reconciledUnstarted)
         val updated = area.copy(
           allocatedItems = area.allocatedItems - ev.releasedItems,
           inFlightItems = area.inFlightItems - ev.releasedItems,
@@ -565,6 +402,22 @@ private[readside] object AreaReadSideFolder {
               removeActiveBatch(state.invariantWitness.activeAreaBatches, areaId, ev.equipmentAreaBatchId)
           )
         )
+    }
+
+  private def isUnitHoldingBatch(area: EquipmentAreaView, eabId: EquipmentAreaBatchId): Boolean =
+    area.units.exists { u =>
+      u.occupancyPhase != ReadSideConstants.OccAvailable && u.activeAreaBatchId.contains(eabId)
+    }
+
+  private def isHeldBypassed(
+      state: ReadSideProjectionState,
+      areaId: AreaId,
+      eabId: EquipmentAreaBatchId,
+      reconciledUnstarted: Boolean
+  ): Boolean =
+    getActiveBatch(state, areaId, eabId) match {
+      case Some(batch) => batch.heldForVerification && !reconciledUnstarted
+      case None => false
     }
 
   private def foldGenerationSynced(
