@@ -1,7 +1,8 @@
 package net.imadz.monarch.persistence.readside
 
 import akka.{Done, NotUsed}
-import akka.actor.typed.ActorSystem
+import akka.actor.typed.{ActorSystem, Behavior, Terminated}
+import akka.actor.typed.scaladsl.Behaviors
 import akka.japi.function
 import akka.persistence.jdbc.query.scaladsl.JdbcReadJournal
 import akka.persistence.query.{NoOffset, Offset, Sequence}
@@ -22,7 +23,8 @@ import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import javax.sql.DataSource
-import scala.concurrent.Future
+import scala.concurrent.{Future, Promise}
+import scala.util.Try
 import scala.util.control.NoStackTrace
 
 /** Typed framework-boundary abort exception passed to `akka-projection-jdbc`'s `JdbcSessionUtil` so the framework
@@ -335,12 +337,31 @@ object MonarchJdbcProjection {
       sessionFactory = () => new MonarchJdbcSession(dataSource),
       handler = () => noopHandler
     )(system)
+    val donePromise = Promise[Done]()
     val actorName = s"monarch-offset-clear-${slot.name.toLowerCase}-${UUID.randomUUID().toString}"
-    val mgmtActor = system.systemActorOf(ProjectionBehavior(mgmtProj), actorName)
-    implicit val ec: scala.concurrent.ExecutionContext = system.executionContext
-    ProjectionManagement(system).clearOffset(pid).andThen { case _ =>
-      mgmtActor ! ProjectionBehavior.Stop
+    val clearBehavior: Behavior[Try[Done]] = Behaviors.setup[Try[Done]] { ctx =>
+      val child = ctx.spawn(ProjectionBehavior(mgmtProj), "mgmt-projection")
+      ctx.watch(child)
+      ctx.pipeToSelf(ProjectionManagement(system).clearOffset(pid))(identity)
+      Behaviors
+        .receiveMessage[Try[Done]] { result =>
+          child ! ProjectionBehavior.Stop
+          Behaviors.receiveSignal[Try[Done]] {
+            case (_, Terminated(ref)) if ref == child =>
+              val _ = donePromise.tryComplete(result)
+              Behaviors.stopped
+          }
+        }
+        .receiveSignal {
+          case (_, Terminated(ref)) if ref == child =>
+            val _ = donePromise.tryFailure(
+              MonarchProjectionAbortException(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+            )
+            Behaviors.stopped
+        }
     }
+    val _ = system.systemActorOf(clearBehavior, actorName)
+    donePromise.future
   }
 
   /** Extracts the real Akka Persistence JDBC `Sequence(ordering)` offset (zero synthetic sequence counter). */

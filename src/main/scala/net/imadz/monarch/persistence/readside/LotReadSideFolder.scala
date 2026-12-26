@@ -358,7 +358,7 @@ private[readside] object LotReadSideFolder {
       case None => state
       case Some(lot) =>
         val violatedI6 = lot.activeHolds.find(_.holdId == ev.holdId) match {
-          case Some(h) => ev.isBreakpointRelease && !h.isBreakpoint
+          case Some(h) => ev.isBreakpointRelease != h.isBreakpoint
           case None => false
         }
         val updatedLot = lot.copy(

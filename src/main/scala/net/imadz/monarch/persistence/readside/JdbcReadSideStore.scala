@@ -476,7 +476,7 @@ object JdbcReadSideStore {
       password: String,
       settings: ReadSideProjectionSettings,
       schema: Option[String] = None,
-      autoCreateTables: Boolean = true
+      autoCreateTables: Boolean = false
   ): Either[RejectCode, JdbcReadSideStore] =
     if (jdbcUrl.trim.isEmpty) {
       Left(CoreRejectCodes.harmless(s"${ReadSideRejectCodes.InvalidReadSideSettings}:jdbcUrl"))
@@ -506,7 +506,7 @@ object JdbcReadSideStore {
   def open(
       dataSource: DataSource,
       settings: ReadSideProjectionSettings,
-      autoCreateTables: Boolean = true
+      autoCreateTables: Boolean = false
   ): Either[RejectCode, JdbcReadSideStore] =
     openDataSource(dataSource, None, settings, autoCreateTables)
 

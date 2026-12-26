@@ -472,7 +472,7 @@ object ReadSideProjectionSettings {
       jdbcConnectionTimeoutMillis: Int,
       maxTokenAuditRetained: Int,
       jdbcPoolMaxSize: Int = DefaultJdbcPoolMaxSize,
-      jdbcDialect: JdbcSqlDialect = JdbcSqlDialect.H2
+      jdbcDialect: JdbcSqlDialect = JdbcSqlDialect.Postgres
   ): Either[RejectCode, ReadSideProjectionSettings] =
     for {
       _ <- requirePositive("timelineRetentionDays", timelineRetentionDays)

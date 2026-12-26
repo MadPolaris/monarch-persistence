@@ -111,7 +111,11 @@ private[readside] object ControlPlaneReadSideFolder {
       reason = resolveAuditText(env.reason, ev.reason)
     )
     val currentGen = currentGenerationForScope(state.controlPlane, ev.scope)
-    val targetInvalid = ev.targetGeneration < 0L || ev.targetGeneration <= currentGen
+    val targetInvalid =
+      state.controlPlane.activeBarrier.isDefined ||
+        ev.expectedAreas.isEmpty ||
+        ev.targetGeneration < 0L ||
+        ev.targetGeneration <= currentGen
     state.copy(
       controlPlane = state.controlPlane
         .copy(activeBarrier = Some(barrier), updatedAtMillis = env.occurredAtMillis, lastGlobalSeq = env.globalSeq),

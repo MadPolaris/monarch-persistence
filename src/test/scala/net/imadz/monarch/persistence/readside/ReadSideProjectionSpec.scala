@@ -37,7 +37,17 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
   private def openH2Store(dir: Path, settings: ReadSideProjectionSettings): JdbcReadSideStore = {
     val url =
       s"jdbc:h2:file:${dir.resolve("monarch_test").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH"
-    JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val h2Settings = ReadSideProjectionSettings
+      .create(
+        timelineRetentionDays = settings.timelineRetentionDays,
+        batchCommitSize = settings.batchCommitSize,
+        jdbcConnectionTimeoutMillis = settings.jdbcConnectionTimeoutMillis,
+        maxTokenAuditRetained = settings.maxTokenAuditRetained,
+        jdbcPoolMaxSize = settings.jdbcPoolMaxSize,
+        jdbcDialect = JdbcSqlDialect.H2
+      )
+      .fold(e => fail(s"$e"), identity)
+    JdbcReadSideStore.openJdbc(url, "sa", "", h2Settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
   }
 
   private val SampleProof: IssuerProof =
@@ -1067,7 +1077,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           ControlPlaneEvent.RotationInitiated(
             RotationScope.SystemScope,
             1L,
-            Set.empty,
+            Set(AreaIdVal),
             oldTs + 1000L,
             "op-cp",
             "rot-1",
@@ -1079,22 +1089,29 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           "cp-1",
           2L,
           CpId,
-          ControlPlaneEvent.RotationCommitted(
-            RotationScope.SystemScope,
-            1L,
-            Set.empty,
-            oldTs + 1L
-          )
+          ControlPlaneEvent.AreaRotationAckRecorded(AreaIdVal, 1L, oldTs + 1L)
         ),
         JournalEnvelopeAdapter.fromControlPlaneEvent(
           3L,
           "cp-1",
           3L,
           CpId,
+          ControlPlaneEvent.RotationCommitted(
+            RotationScope.SystemScope,
+            1L,
+            Set(AreaIdVal),
+            oldTs + 2L
+          )
+        ),
+        JournalEnvelopeAdapter.fromControlPlaneEvent(
+          4L,
+          "cp-1",
+          4L,
+          CpId,
           ControlPlaneEvent.RotationInitiated(
             RotationScope.SystemScope,
             2L,
-            Set.empty,
+            Set(AreaIdVal),
             recentTs + 1000L,
             "op-cp",
             "rot-2",
@@ -1102,15 +1119,22 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           )
         ),
         JournalEnvelopeAdapter.fromControlPlaneEvent(
-          4L,
+          5L,
           "cp-1",
-          4L,
+          5L,
+          CpId,
+          ControlPlaneEvent.AreaRotationAckRecorded(AreaIdVal, 2L, recentTs + 1L)
+        ),
+        JournalEnvelopeAdapter.fromControlPlaneEvent(
+          6L,
+          "cp-1",
+          6L,
           CpId,
           ControlPlaneEvent.RotationCommitted(
             RotationScope.SystemScope,
             2L,
-            Set.empty,
-            recentTs + 1L
+            Set(AreaIdVal),
+            recentTs + 2L
           )
         )
       )
@@ -1130,26 +1154,26 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       assert(rec0.journalCursor == JournalCursorStatus.Lagging)
 
       val caughtUp = runner.catchUpOnce(BaseTs).fold(e => fail(s"$e"), identity)
-      assert(caughtUp.lastGlobalSeq == 4L)
+      assert(caughtUp.lastGlobalSeq == 6L)
       assert(caughtUp.controlPlane.systemGeneration == 2L)
       assert(caughtUp.journalCursor == JournalCursorStatus.CaughtUp)
 
       // Prune 40-day-old timeline rows while keeping 5-day-old rows (30-day retention)
       val pruned = runner.pruneExpiredTimeline(BaseTs).fold(e => fail(s"$e"), identity)
-      assert(pruned == 2)
+      assert(pruned == 3)
       val remainingTl = store.queryTimelineByCorrelation(CpId, 0L, 10).fold(e => fail(s"$e"), identity)
-      assert(remainingTl.map(_.globalSeq) == Vector(3L, 4L))
+      assert(remainingTl.map(_.globalSeq) == Vector(4L, 5L, 6L))
 
       // Inject sequence gap -> runner halts fail-closed
       feed = cleanEnvelopes :+ JournalEnvelopeAdapter.fromControlPlaneEvent(
-        6L,
+        8L,
         "cp-1",
-        5L,
+        7L,
         CpId,
         ControlPlaneEvent.RotationInitiated(
           RotationScope.SystemScope,
           3L,
-          Set.empty,
+          Set(AreaIdVal),
           BaseTs + 1000L,
           "op-cp",
           "rot-3",
@@ -1163,14 +1187,14 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       // Repair feed and run audited blue-green rebuild -> atomically flips Blue -> Green and returns Running
       feed = cleanEnvelopes ++ Vector(
         JournalEnvelopeAdapter.fromControlPlaneEvent(
-          5L,
+          7L,
           "cp-1",
-          5L,
+          7L,
           CpId,
           ControlPlaneEvent.RotationInitiated(
             RotationScope.SystemScope,
             3L,
-            Set.empty,
+            Set(AreaIdVal),
             BaseTs + 1000L,
             "op-cp",
             "rot-3",
@@ -1178,11 +1202,18 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           )
         ),
         JournalEnvelopeAdapter.fromControlPlaneEvent(
-          6L,
+          8L,
           "cp-1",
-          6L,
+          8L,
           CpId,
-          ControlPlaneEvent.RotationCommitted(RotationScope.SystemScope, 3L, Set.empty, BaseTs + 1L)
+          ControlPlaneEvent.AreaRotationAckRecorded(AreaIdVal, 3L, BaseTs + 1L)
+        ),
+        JournalEnvelopeAdapter.fromControlPlaneEvent(
+          9L,
+          "cp-1",
+          9L,
+          CpId,
+          ControlPlaneEvent.RotationCommitted(RotationScope.SystemScope, 3L, Set(AreaIdVal), BaseTs + 2L)
         )
       )
       val rebuilt =
@@ -1190,7 +1221,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       assert(rebuilt.lifecycle == ProjectionLifecycle.Running)
       assert(rebuilt.activeSlot == BlueGreenSlot.Green)
       assert(store.activeSlot() == Right(BlueGreenSlot.Green))
-      assert(rebuilt.lastGlobalSeq == 6L)
+      assert(rebuilt.lastGlobalSeq == 9L)
       assert(rebuilt.controlPlane.systemGeneration == 3L)
     } finally {
       store.close()
@@ -1212,7 +1243,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         ControlPlaneEvent.RotationInitiated(
           RotationScope.SystemScope,
           1L,
-          Set.empty,
+          Set(AreaIdVal),
           BaseTs + 1000L,
           "op-cp",
           "rot-1",
@@ -1224,14 +1255,14 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         "cp-1",
         2L,
         CpId,
-        ControlPlaneEvent.RotationCommitted(RotationScope.SystemScope, 1L, Set.empty, BaseTs + 2L)
+        ControlPlaneEvent.AreaRotationAckRecorded(AreaIdVal, 1L, BaseTs + 2L)
       )
       val repairedEnv = JournalEnvelopeAdapter.fromControlPlaneEvent(
         2L,
         "cp-1",
         2L,
         CpId,
-        ControlPlaneEvent.RotationCommitted(RotationScope.SystemScope, 1L, Set.empty, BaseTs + 2L)
+        ControlPlaneEvent.AreaRotationAckRecorded(AreaIdVal, 1L, BaseTs + 2L)
       )
       var feed: Vector[ProjectionEnvelope] = Vector(env1, brokenGapEnv)
       val adapter = new JournalEnvelopeAdapter(
@@ -2129,21 +2160,39 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         BaseTs + 1L
       )
     )
-    val cleanAck = JournalEnvelopeAdapter.fromEquipmentHostEvent(
+    val hCompletedOk = JournalEnvelopeAdapter.fromEquipmentHostEvent(
       2L,
       "h-i3",
       2L,
       AreaIdVal,
       EqId,
       WoId.value,
-      EquipmentHostEvent.FeedbackAcked(PbId, FeedbackId("fb-i3"), BaseTs + 2L)
-    )
-    val sI3Ack = Vector(hPrepOk, cleanAck).foldLeft(seededHostBase)(foldMustSucceed(_, _))
-    assert(
-      sI3Ack.areas(AreaIdVal).units.find(_.equipmentId == EqId).map(_.occupancyPhase) == Some(
-        ReadSideConstants.OccOccupied
+      EquipmentHostEvent.ProcessingCompletedRecorded(
+        EqId,
+        AreaIdVal,
+        EabId,
+        1L,
+        2L,
+        feedbackEnvelope("fb-i3", HostCompletionKind.TerminalReport, BaseTs + 2L),
+        BaseTs + 2L
       )
     )
+    val cleanAck = JournalEnvelopeAdapter.fromEquipmentHostEvent(
+      3L,
+      "h-i3",
+      3L,
+      AreaIdVal,
+      EqId,
+      WoId.value,
+      EquipmentHostEvent.FeedbackAcked(PbId, FeedbackId("fb-i3"), BaseTs + 3L)
+    )
+    val sI3Ack = Vector(hPrepOk, hCompletedOk, cleanAck).foldLeft(seededHostBase)(foldMustSucceed(_, _))
+    assert(
+      sI3Ack.areas(AreaIdVal).units.find(_.equipmentId == EqId).map(_.occupancyPhase) == Some(
+        ReadSideConstants.OccStoppedAwaitingUnload
+      )
+    )
+    assert(sI3Ack.areas(AreaIdVal).units.find(_.equipmentId == EqId).map(_.pendingOutboxCount) == Some(0))
     assert(InvariantValidator.findFirstBreach(sI3Ack).isEmpty)
   }
 
@@ -10476,5 +10525,183 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       InvariantValidator.findFirstBreach(foldMustSucceed(sHostBase, prepUnrotated2)).map(_.invariantCode) ==
         Some(ReadSideConstants.InvariantI5)
     )
+  }
+
+  test(
+    "Adversarial Regression 19 (Final Review Defects 1-4): symmetric I-6 breakpoint hold orthogonality, pendingOutboxCount underflow I-8, active-barrier/empty-areas RotationInitiated I-5, and Postgres default dialect"
+  ) {
+    // 1. Symmetric I-6: LotHoldReleased(isBreakpointRelease = false) against an active breakpoint hold MUST halt I-6
+    val hBp = HoldId("hold-bp-sym-1")
+    val stLotBp = Vector(
+      JournalEnvelopeAdapter.fromLotEvent(
+        1L,
+        s"lot-${OrigLotId.value}",
+        1L,
+        WoId,
+        OrigLotId,
+        LotEvent.LotInitialized(
+          OrigLotId,
+          LotIdVal,
+          WoId,
+          10L,
+          1000L,
+          NodeA,
+          ExecTok,
+          SampleToken,
+          65536L,
+          64,
+          BaseTs + 1L
+        )
+      ),
+      JournalEnvelopeAdapter.fromLotEvent(
+        2L,
+        s"lot-${OrigLotId.value}",
+        2L,
+        WoId,
+        OrigLotId,
+        LotEvent.LotHeld(
+          LotHoldEntry(hBp, ReasonCode.Breakpoint, SampleBpAttribution, BaseTs + 2L),
+          marksDecisionTimedOut = false,
+          heldAtMillis = BaseTs + 2L
+        )
+      )
+    ).foldLeft(ReadSideProjectionState())(foldMustSucceed(_, _))
+    assert(InvariantValidator.findFirstBreach(stLotBp) == None)
+
+    val bizReleaseOnBpHold = JournalEnvelopeAdapter.fromLotEvent(
+      3L,
+      s"lot-${OrigLotId.value}",
+      3L,
+      WoId,
+      OrigLotId,
+      LotEvent.LotHoldReleased(
+        holdId = hBp,
+        isBreakpointRelease = false,
+        armStepToNextOutcome = false,
+        closesLotTerminal = false,
+        releasedAtMillis = BaseTs + 3L
+      )
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(stLotBp, bizReleaseOnBpHold)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI6)
+    )
+
+    // 2. R-17 / I-8: spurious FeedbackAcked at pendingOutboxCount == 0 MUST decrement to -1 (zero underflow clamp) and halt I-8
+    val areaCap = Capacity.create(100L, 16384L, 50L, 10).fold(e => fail(s"$e"), identity)
+    val sHostSeeded = ReadSideFold.seedAreaCapacity(ReadSideProjectionState(), AreaIdVal, areaCap, BaseTs)
+    val hostPrep = JournalEnvelopeAdapter.fromEquipmentHostEvent(
+      1L,
+      "host-ack-underflow",
+      1L,
+      AreaIdVal,
+      EqId,
+      WoId.value,
+      EquipmentHostEvent.PrepareRequested(
+        EqId,
+        AreaIdVal,
+        EabId,
+        WoId,
+        LotIdVal,
+        PbId,
+        NodeA,
+        1L,
+        1L,
+        TokenGenerations(1L, 1L, 1L, 1L),
+        SamplePayload,
+        BaseTs + 1L
+      )
+    )
+    val spuriousAck = JournalEnvelopeAdapter.fromEquipmentHostEvent(
+      2L,
+      "host-ack-underflow",
+      2L,
+      AreaIdVal,
+      EqId,
+      WoId.value,
+      EquipmentHostEvent.FeedbackAcked(PbId, FeedbackId("fb-spurious-1"), BaseTs + 2L)
+    )
+    val sAfterUnderflow = Vector(hostPrep, spuriousAck).foldLeft(sHostSeeded)(foldMustSucceed(_, _))
+    assert(sAfterUnderflow.areas(AreaIdVal).units.find(_.equipmentId == EqId).map(_.pendingOutboxCount) == Some(-1))
+    assert(
+      InvariantValidator.findFirstBreach(sAfterUnderflow).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI8)
+    )
+
+    // 3a. I-5: RotationInitiated while an active barrier already exists MUST halt I-5 (no silent overwrite)
+    val area1 = AreaId("area-r19-1")
+    val area2 = AreaId("area-r19-2")
+    val sActiveBarrier = Vector(
+      JournalEnvelopeAdapter.fromControlPlaneEvent(
+        1L,
+        "cp-r19-dup",
+        1L,
+        CpId,
+        ControlPlaneEvent.RotationInitiated(
+          RotationScope.SystemScope,
+          2L,
+          Set(area1, area2),
+          BaseTs + 60000L,
+          "op-1",
+          "rot-1",
+          BaseTs + 1L
+        )
+      ),
+      JournalEnvelopeAdapter.fromControlPlaneEvent(
+        2L,
+        "cp-r19-dup",
+        2L,
+        CpId,
+        ControlPlaneEvent.AreaRotationAckRecorded(area1, 2L, BaseTs + 2L)
+      )
+    ).foldLeft(ReadSideProjectionState())(foldMustSucceed(_, _))
+    assert(InvariantValidator.findFirstBreach(sActiveBarrier) == None)
+
+    val overwriteBarrier = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      3L,
+      "cp-r19-dup",
+      3L,
+      CpId,
+      ControlPlaneEvent.RotationInitiated(
+        RotationScope.SystemScope,
+        3L,
+        Set(area1),
+        BaseTs + 90000L,
+        "op-1",
+        "overwrite-active-barrier",
+        BaseTs + 3L
+      )
+    )
+    assert(
+      InvariantValidator.findFirstBreach(foldMustSucceed(sActiveBarrier, overwriteBarrier)).map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 3b. I-5: RotationInitiated with empty expectedAreas MUST halt I-5
+    val emptyAreasInit = JournalEnvelopeAdapter.fromControlPlaneEvent(
+      1L,
+      "cp-r19-empty",
+      1L,
+      CpId,
+      ControlPlaneEvent.RotationInitiated(
+        RotationScope.SystemScope,
+        2L,
+        Set.empty,
+        BaseTs + 60000L,
+        "op-1",
+        "empty-areas",
+        BaseTs + 1L
+      )
+    )
+    assert(
+      InvariantValidator
+        .findFirstBreach(foldMustSucceed(ReadSideProjectionState(), emptyAreasInit))
+        .map(_.invariantCode) ==
+        Some(ReadSideConstants.InvariantI5)
+    )
+
+    // 4. R-23: ReadSideProjectionSettings.create defaults to production PostgreSQL dialect
+    val defaultSettings = ReadSideProjectionSettings.create(30, 100, 5000, 50).fold(e => fail(s"$e"), identity)
+    assert(defaultSettings.jdbcDialect == JdbcSqlDialect.Postgres)
   }
 }

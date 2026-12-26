@@ -329,7 +329,8 @@ object InvariantValidator {
           case Some(eab) => eab.value.trim.isEmpty
           case None => true
         }))
-      nonIdleAvailable || badAnchorOrder || badOccupied
+      val negativeOutbox = u.pendingOutboxCount < 0
+      nonIdleAvailable || badAnchorOrder || badOccupied || negativeOutbox
     }
     badUnit
       .map { u =>
@@ -339,7 +340,7 @@ object InvariantValidator {
           u.equipmentId.value,
           ReadSideMessages.FormulaI8UnitIdleAvailable,
           s"""{"executionState":${ReadSideJsonCodecs.jsonEscape(u.executionState)},"occupancyPhase":${ReadSideJsonCodecs
-              .jsonEscape(u.occupancyPhase)}}"""
+              .jsonEscape(u.occupancyPhase)},"pendingOutboxCount":${u.pendingOutboxCount}}"""
         )
       }
       .orElse {

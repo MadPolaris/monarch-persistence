@@ -442,7 +442,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val settings = defaultSettings()
     val expected = buildRichSentinelState()
 
-    val store1 = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store1 =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       assert(store1.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(store1.dialect == JdbcSqlDialect.H2)
@@ -499,7 +500,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-bluegreen-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       val blueState = buildRichSentinelState(witnessBreachFlags = false)
       assert(store.saveState(blueState) == Right(()))
@@ -575,7 +577,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-timeline-dupseq-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
       val woId = base.workOrders.keys.head
@@ -616,7 +619,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-corrupt-meta-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
       val storeFailure = Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
@@ -671,7 +675,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-concurrent-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     val pool = Executors.newFixedThreadPool(4)
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
@@ -710,7 +715,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-multistore-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val storeA = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val storeA =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     val storeB = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
@@ -747,7 +753,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-recovery-")
     val url = h2FileUrl(tmpDir)
     val settings = defaultSettings()
-    val store = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       val base = buildRichSentinelState(witnessBreachFlags = false)
       assert(store.saveState(base) == Right(()))
@@ -795,7 +802,8 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     val settings = defaultSettings()
     val base = buildRichSentinelState(witnessBreachFlags = false)
 
-    val store1 = JdbcReadSideStore.openJdbc(url, "sa", "", settings).fold(e => fail(s"$e"), identity)
+    val store1 =
+      JdbcReadSideStore.openJdbc(url, "sa", "", settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
     try {
       val haltedState = base.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.SequenceGap))
       assert(store1.saveState(haltedState) == Right(()))
@@ -860,12 +868,21 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
     assert(JdbcSqlDialect.Postgres.slickProfile == "slick.jdbc.PostgresProfile$")
 
     assert(
+      ReadSideProjectionSettings.create(30, 10, 5000, 50).map(_.jdbcDialect) == Right(JdbcSqlDialect.Postgres)
+    )
+    assert(
       ReadSideProjectionSettings.create(30, 10, 5000, 50, jdbcPoolMaxSize = 0) ==
         Left(CoreRejectCodes.harmless(s"${ReadSideRejectCodes.InvalidReadSideSettings}:jdbcPoolMaxSize"))
     )
     assert(
       JdbcReadSideStore.openJdbc("   ", "sa", "", defaultSettings()) ==
         Left(CoreRejectCodes.harmless(s"${ReadSideRejectCodes.InvalidReadSideSettings}:jdbcUrl"))
+    )
+    // Production-safe default (R-23): autoCreateTables defaults to false and fails closed on an uninitialized empty DB
+    val emptyDir = Files.createTempDirectory("monarch-jdbc-no-autoddls-")
+    assert(
+      JdbcReadSideStore.openJdbc(h2FileUrl(emptyDir), "sa", "", defaultSettings()) ==
+        Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
     )
   }
 }

@@ -292,9 +292,10 @@ private[readside] object HostCompletionReadSideFolder {
       areaId: AreaId,
       eqId: EquipmentId
   ): ReadSideProjectionState =
-    // R-01 / I-3: FeedbackAck ONLY decrements pendingOutboxCount; NEVER changes occupancyPhase or releases capacity!
+    // R-01 / I-3 / R-17: FeedbackAck ONLY decrements pendingOutboxCount (no underflow clamp; < 0 trips I-8);
+    // NEVER changes occupancyPhase or releases capacity!
     HostReadSideFolder.upsertUnit(state, areaId, eqId, env) { row =>
-      row.copy(pendingOutboxCount = if (row.pendingOutboxCount > 0) row.pendingOutboxCount - 1 else 0)
+      row.copy(pendingOutboxCount = row.pendingOutboxCount - 1)
     }
 
   private def foldPassivationRecorded(
