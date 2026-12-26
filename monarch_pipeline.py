@@ -1990,6 +1990,51 @@ def assemble_prompt(
     return assembled_path, full_text
 
 
+def load_prior_audit_cumulative_usage(conv_id: str) -> Optional[dict[str, int]]:
+    """Recover highest prior cumulative usage for `conv_id` from `AUDIT_LOG_FILE` across process restarts."""
+    if not conv_id or not AUDIT_LOG_FILE.exists():
+        return None
+    best: dict[str, int] = {}
+    try:
+        for raw_ln in AUDIT_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = raw_ln.strip()
+            if not ln or conv_id not in ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if rec.get("conversation_id") != conv_id:
+                continue
+            src = rec.get("cumulative_usage") if isinstance(rec.get("cumulative_usage"), dict) else rec.get("usage")
+            if not isinstance(src, dict):
+                continue
+            for k, v in src.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    iv = int(v)
+                    if iv > best.get(k, 0):
+                        best[k] = iv
+    except Exception:
+        return None
+    return best if best else None
+
+
+def merge_usage_watermarks(
+    mem_prev: Optional[dict[str, Any]],
+    disk_prev: Optional[dict[str, int]],
+) -> Optional[dict[str, int]]:
+    if not mem_prev and not disk_prev:
+        return None
+    merged: dict[str, int] = {}
+    for src in (mem_prev or {}, disk_prev or {}):
+        for k, v in src.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                iv = int(v)
+                if iv > merged.get(k, 0):
+                    merged[k] = iv
+    return merged if merged else None
+
+
 def compute_delta_usage(
     raw_usage: dict[str, Any],
     prev_cumulative: Optional[dict[str, Any]],
@@ -2288,11 +2333,14 @@ def parse_verdict(output: str) -> tuple[bool, str]:
 
 
 _FINDINGS_SECTION_RE = re.compile(
-    r"^#{2,4}\s+(?:\d+\.\s*)?(?:Concrete\s+Defects|Blocking\s+Defects|Defects\s+Found|Findings|Review\s+Findings)\b.*$",
+    r"^(#{2,4})\s+(?:\d+\.\s*)?(?:Concrete\s+Defects|Blocking\s+Defects|Defects\s+Found|Findings|Review\s+Findings)\b.*$",
     re.IGNORECASE,
 )
+_HEADING_LEVEL_RE = re.compile(r"^(#{1,6})\s+\S")
 _NEXT_HEADING_RE = re.compile(r"^#{1,4}\s+\S")
-_NUMBERED_ITEM_RE = re.compile(r"^\s*(\d+)\.\s+\S")
+_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:#{3,6}\s+)?(?:(?:Defect|Finding)\s+)?(\d+)[\.\):]\s+\S", re.IGNORECASE)
+_HEADING_NUMBERED_DEFECT_RE = re.compile(r"^\s*#{3,5}\s+(?:(?:Defect|Finding)\s+)?(\d+)[\.\):]\s+\S", re.IGNORECASE)
+_EXPLICIT_FINDINGS_COUNT_RE = re.compile(r"^\s*FINDINGS_COUNT\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _BULLET_FINDING_TAG_RE = re.compile(r"^\s*[-*]\s+\*\*`?\[?(?:F|D|B|ISSUE)[-_]?\d+\]?`?\*\*")
 _INLINE_FINDING_ID_RE = re.compile(r"^\s*(?:\d+\.\s+|[-*]\s+)(?:\*\*)?`?\[((?:F|D|B)[-_]?\d+)\]`?(?:\*\*)?")
 _ORIGIN_TAG_RE = re.compile(r"\borigin\s*:\s*`?(spec-gap|code-defect|test-gap)`?", re.IGNORECASE)
@@ -2330,20 +2378,31 @@ def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
         }
 
     lines = text.splitlines()
+    explicit_count: Optional[int] = None
+    for ln in reversed(lines):
+        m_cnt = _EXPLICIT_FINDINGS_COUNT_RE.match(ln.strip())
+        if m_cnt:
+            explicit_count = int(m_cnt.group(1))
+            break
+
     in_section = False
+    section_level = 0
     section_lines: list[str] = []
     section_heading = ""
     for ln in lines:
         stripped = ln.strip()
-        if _FINDINGS_SECTION_RE.match(stripped):
+        m_sec = _FINDINGS_SECTION_RE.match(stripped)
+        if m_sec:
             in_section = True
+            section_level = len(m_sec.group(1))
             section_heading = stripped
             section_lines = []
             continue
         if in_section:
-            if _NEXT_HEADING_RE.match(stripped) and not _FINDINGS_SECTION_RE.match(stripped):
+            m_hdr = _HEADING_LEVEL_RE.match(stripped)
+            if m_hdr and len(m_hdr.group(1)) <= section_level and not _FINDINGS_SECTION_RE.match(stripped):
                 break
-            if VERDICT_RE.match(stripped):
+            if VERDICT_RE.match(stripped) or _EXPLICIT_FINDINGS_COUNT_RE.match(stripped):
                 break
             section_lines.append(ln)
 
@@ -2358,7 +2417,7 @@ def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
                 "findings_by_severity": {},
             }
 
-    # Group items inside the findings section (or full text if [F-xx] tags exist without standard heading)
+    # Group items inside the findings section (or full text if [F-xx] tags / #### N. headings exist)
     item_blocks: list[list[str]] = []
     if section_lines:
         cur_block: list[str] = []
@@ -2373,15 +2432,15 @@ def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
             item_blocks.append(cur_block)
 
     if not item_blocks:
-        # Fallback: scan full text for top-level `[F-01]` style tagged findings
+        # Fallback 1: scan full text for top-level `[F-01]` style tagged findings or `#### 1. Defect` headings
         cur_block = []
         for ln in lines:
-            if _INLINE_FINDING_ID_RE.match(ln):
+            if _INLINE_FINDING_ID_RE.match(ln) or _HEADING_NUMBERED_DEFECT_RE.match(ln):
                 if cur_block:
                     item_blocks.append(cur_block)
                 cur_block = [ln]
             elif cur_block:
-                if _NEXT_HEADING_RE.match(ln.strip()) or VERDICT_RE.match(ln.strip()):
+                if VERDICT_RE.match(ln.strip()) or _EXPLICIT_FINDINGS_COUNT_RE.match(ln.strip()):
                     item_blocks.append(cur_block)
                     cur_block = []
                 else:
@@ -2391,7 +2450,7 @@ def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
 
     if not item_blocks:
         return {
-            "findings_count": None,
+            "findings_count": explicit_count,
             "findings_by_origin": None,
             "findings_by_severity": None,
         }
@@ -2663,7 +2722,9 @@ def run_stage(
             }
             if w_meta.get("usage"):
                 conv_id = w_meta.get("conversation_id")
-                prev_cum = worker_session_usage.get(conv_id) if conv_id else None
+                mem_prev = worker_session_usage.get(conv_id) if conv_id else None
+                disk_prev = load_prior_audit_cumulative_usage(conv_id) if conv_id else None
+                prev_cum = merge_usage_watermarks(mem_prev, disk_prev)
                 delta_usage, next_cum = compute_delta_usage(w_meta["usage"], prev_cum)
                 if conv_id:
                     worker_session_usage[conv_id] = next_cum

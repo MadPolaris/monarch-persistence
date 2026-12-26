@@ -233,14 +233,14 @@ class TestMonarchPipelineHardening(unittest.TestCase):
                     return 0, "VERDICT: APPROVE\n", 12.5, {"conversation_id": "rev-1"}
                 return 0, "worker done", 34.5, {"conversation_id": "wrk-1"}
 
-            def fake_run_gate(gate_spec, slice_obj, stage_name, timeout_sec, dry_run):
+            def fake_run_gate(*args, **kwargs):
                 rows = read_audit_rows()
                 observed_before_finish.append((rows[-1]["phase"], rows))
                 self.assertEqual(rows[-1]["event"], "start")
                 self.assertNotIn("elapsed_sec", rows[-1])
                 if rows[-1]["phase"] == "pre_gate_baseline":
-                    return False, "baseline gap", 5.2, "echo gate"
-                return True, "ok", 8.3, "echo gate"
+                    return False, "baseline gap", 5.2, "echo gate", {"rc": 1, "findings_count": 1}
+                return True, "ok", 8.3, "echo gate", {"rc": 0, "findings_count": 0}
 
             slice_obj = {"id": "W-TEST-01", "title": "Probe", "slice_spec": "ProbeSpec"}
             profile_cfg = {
@@ -359,7 +359,7 @@ class TestMonarchPipelineHardening(unittest.TestCase):
 
             def fake_run_gate(*args, **kwargs):
                 gate_calls["n"] += 1
-                return True, "ok", 3.0, "echo gate"
+                return True, "ok", 3.0, "echo gate", {"rc": 0, "findings_count": 0}
 
             slice_obj = {"id": "W-TO-01", "title": "Timeout Probe", "slice_spec": "ProbeSpec"}
             profile_cfg = {
@@ -587,7 +587,7 @@ class TestMonarchPipelineHardening(unittest.TestCase):
                 mock.patch.object(mp, "snapshot_protected_files", return_value={}),
                 mock.patch.object(mp, "collect_cross_repo_diff", return_value="diff"),
                 mock.patch.object(mp, "run_agent", side_effect=fake_run_agent),
-                mock.patch.object(mp, "run_gate", return_value=(True, "ok", 1.0, "echo gate")),
+                mock.patch.object(mp, "run_gate", return_value=(True, "ok", 1.0, "echo gate", {"rc": 0, "findings_count": 0})),
             ):
                 status, _, err = mp.run_stage(
                     slice_obj=slice_obj,
@@ -615,6 +615,53 @@ class TestMonarchPipelineHardening(unittest.TestCase):
             r_done = [r for r in rows if r.get("phase") == "reviewer" and r.get("event") == "done"]
             self.assertEqual(len(r_done), 1)
             self.assertTrue(r_done[0]["usage_is_delta"])
+
+    def test_parse_reviewer_findings_handles_level4_numbered_defect_headings(self):
+        sample = """### Concrete Defects Found
+
+#### 1. Cross-Entity Identity Check Bypass (CRITICAL)
+- **Origin**: `origin: code-defect`
+- Counterexample details.
+
+#### 2. Inactive Slot Projection Race (HIGH)
+- **Origin**: `origin: code-defect`
+
+#### 3. Missing Negative Probe (MEDIUM)
+- **Origin**: `origin: test-gap`
+
+FINDINGS_COUNT: 3
+VERDICT: REJECT
+"""
+        parsed = mp.parse_reviewer_findings(sample, "REJECT")
+        self.assertEqual(parsed["findings_count"], 3)
+        self.assertEqual(parsed["findings_by_origin"], {"code-defect": 2, "test-gap": 1})
+
+    def test_parse_reviewer_findings_honors_explicit_findings_count_trailer(self):
+        sample = "Summary of issues without standard numbering.\nFINDINGS_COUNT: 4\nVERDICT: REJECT\n"
+        parsed = mp.parse_reviewer_findings(sample, "REJECT")
+        self.assertEqual(parsed["findings_count"], 4)
+
+    def test_load_prior_audit_cumulative_usage_prevents_restart_double_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            audit_file = pathlib.Path(td) / "audit.jsonl"
+            audit_file.write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "conv-restarted",
+                        "usage": {"input_tokens": 600, "output_tokens": 100},
+                        "cumulative_usage": {"input_tokens": 1500, "output_tokens": 300},
+                        "usage_is_delta": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file):
+                prior = mp.load_prior_audit_cumulative_usage("conv-restarted")
+                merged = mp.merge_usage_watermarks(None, prior)
+                delta, next_cum = mp.compute_delta_usage({"input_tokens": 1900, "output_tokens": 380}, merged)
+                self.assertEqual(delta, {"input_tokens": 400, "output_tokens": 80})
+                self.assertEqual(next_cum, {"input_tokens": 1900, "output_tokens": 380})
 
 
 if __name__ == "__main__":

@@ -29,7 +29,11 @@ const P0_PATH = path.resolve(
   WORKSPACE_ROOT,
   "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md"
 );
-const BUILD_SBT_PATH = path.resolve(PERSISTENCE_ROOT, "build.sbt");
+const buildSbtFlagIdx = process.argv.indexOf("--build-sbt");
+const BUILD_SBT_PATH =
+  buildSbtFlagIdx >= 0 && process.argv[buildSbtFlagIdx + 1]
+    ? path.resolve(process.argv[buildSbtFlagIdx + 1])
+    : path.resolve(PERSISTENCE_ROOT, "build.sbt");
 const REFERENCE_CONF_PATH = path.resolve(PERSISTENCE_ROOT, "src/main/resources/reference.conf");
 const JDBC_REF_CONF_PATH = path.resolve(PERSISTENCE_ROOT, "src/main/resources/jdbc-persistence-reference.conf");
 const MIGRATIONS_DIR = path.resolve(PERSISTENCE_ROOT, "db/migrations");
@@ -643,8 +647,25 @@ function checkCodeAssemblyParity(binding) {
       continue;
     }
     enforcedCount++;
+    let targetCode = combinedCode;
+    if (dec.targetArtifact) {
+      const targetAbs = path.resolve(PERSISTENCE_ROOT, dec.targetArtifact);
+      if (!fs.existsSync(targetAbs)) {
+        const reg = isGapExplicitlyRegistered(binding, dec.targetArtifact);
+        if (ALLOW_GAPS && reg) {
+          recordGap(reg.id, `${dec.id} -> ${dec.targetArtifact} [${reg.targetSlice}] (${reg.reason})`);
+          continue;
+        }
+        fail(
+          "BINDING_REQUIRED_ARTIFACT_MISSING",
+          `enforcedDecision '${dec.id}' requires artifact '${dec.targetArtifact}' (not present and no allowed gap)`
+        );
+        continue;
+      }
+      targetCode = stripScalaComments(fs.readFileSync(targetAbs, "utf8"));
+    }
     for (const reqSym of dec.requiredSymbols ?? []) {
-      if (!combinedCode.includes(reqSym)) {
+      if (!targetCode.includes(reqSym)) {
         fail(
           "BINDING_REQUIRED_SYMBOL_MISSING",
           `enforcedDecision '${dec.id}' requires symbol '${reqSym}' in non-comment readside/ src/main/scala code (checker=${dec.checkerId})`
@@ -652,7 +673,7 @@ function checkCodeAssemblyParity(binding) {
       }
     }
     for (const banSym of dec.bannedSymbols ?? []) {
-      if (combinedCode.includes(banSym)) {
+      if (targetCode.includes(banSym)) {
         fail(
           "BINDING_BANNED_SYMBOL_PRESENT",
           `enforcedDecision '${dec.id}' forbids symbol '${banSym}' in readside/ src/main/scala code (checker=${dec.checkerId})`

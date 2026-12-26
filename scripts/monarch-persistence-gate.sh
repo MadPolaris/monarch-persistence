@@ -405,7 +405,7 @@ run_grep_redlines() {
         *State.scala|*Protocol.scala|*Serializer.scala) v4_pure_files+=("${pf}") ;;
       esac
       case "${pf}" in
-        *Actor.scala|*Entity.scala|*State.scala) v4_sealed_files+=("${pf}") ;;
+        *Actor.scala|*Entity.scala|*State.scala|*Folder.scala|*Validator.scala) v4_sealed_files+=("${pf}") ;;
       esac
     done
     if [[ ${#v4_pure_files[@]} -gt 0 ]]; then
@@ -417,10 +417,10 @@ run_grep_redlines() {
     fi
     if [[ ${#v4_sealed_files[@]} -gt 0 ]]; then
       fail_if_grep_matches "v4-no-sealed-silent-wildcard" \
-        -nE "case\s+_\s*=>\s*(Effect\.none|this)\b" \
+        -nE "case\s+_\s*=>\s*(Effect\.none|this|state)\s*$" \
         "${v4_sealed_files[@]}"
     else
-      echo "PASS [v4-no-sealed-silent-wildcard]: 0 hits (0 v0.4 actor/entity/state files yet)"
+      echo "PASS [v4-no-sealed-silent-wildcard]: 0 hits (0 v0.4 actor/entity/state/folder/validator files yet)"
     fi
   else
     echo "PASS [v4-forbidden-business-words]: 0 hits (0 v0.4 production files yet)"
@@ -441,7 +441,7 @@ run_grep_redlines() {
 
   if [[ ${#v4_test_dirs[@]} -gt 0 ]]; then
     fail_if_grep_matches "v4-weak-assertions" \
-      -rn "isRight\|isLeft\|include(\|startWith\|\.asInstanceOf" \
+      -rnE "isRight|isLeft|include\(|startWith|\.asInstanceOf|\.fold\(\s*_\s*=>\s*(false|true)\s*,\s*_\s*=>\s*(true|false)\s*\)" \
       "${v4_test_dirs[@]}"
   else
     echo "PASS [v4-weak-assertions]: 0 hits (0 v0.4 test suites yet)"
@@ -449,8 +449,45 @@ run_grep_redlines() {
 }
 
 run_scala_hygiene() {
-  echo "=== Tier 0: Scala Hygiene Gate (21-Point Plain FP + R-21 + R-22) ==="
+  echo "=== Tier 0: Scala Hygiene Gate (21-Point Plain FP + R-21 + R-22 + P1 Layer Boundary) ==="
   node scripts/scala-hygiene-gate.mjs
+}
+
+run_scala_check_probes() {
+  echo "=== Tier 0: Gate Self-Test Negative Probes (G1 Fence-Verifies-Fence) ==="
+  node scripts/verify-scala-checks-probes.mjs
+}
+
+run_guardrail_ssot_check() {
+  echo "=== Tier 0: Guardrail R-NN Single-Source Consistency Check (G4) ==="
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const agents = fs.readFileSync("AGENTS.md", "utf8");
+    const maxR = (txt) => Math.max(0, ...Array.from(txt.matchAll(/\bR-(\d+)\b/g), (m) => Number(m[1])));
+    const agentsMax = maxR(agents);
+    const catalogPath = path.resolve("../.agents/skills/ub-mode-workflow/references/monarch_guardrails_catalog.md");
+    if (fs.existsSync(catalogPath)) {
+      const catMax = maxR(fs.readFileSync(catalogPath, "utf8"));
+      if (catMax !== agentsMax) {
+        console.error(`FAIL [guardrail-ssot]: AGENTS.md max=R-${agentsMax} != catalog max=R-${catMax}`);
+        process.exit(1);
+      }
+    }
+    const promptDir = ".pipeline/prompts";
+    if (fs.existsSync(promptDir)) {
+      for (const f of fs.readdirSync(promptDir).filter((n) => n.endsWith(".md"))) {
+        const txt = fs.readFileSync(path.join(promptDir, f), "utf8");
+        for (const m of txt.matchAll(/\bR-01\.\.R-(\d+)\b/g)) {
+          if (Number(m[1]) < agentsMax) {
+            console.error(`FAIL [guardrail-ssot]: ${promptDir}/${f} hardcodes stale range ${m[0]} (current max R-${agentsMax}); use AGENTS.md §4 reference instead`);
+            process.exit(1);
+          }
+        }
+      }
+    }
+    console.log(`PASS [guardrail-ssot]: AGENTS.md & catalog aligned at R-01..R-${agentsMax}; 0 stale prompt ranges`);
+  '
 }
 
 run_journal_protobuf_gate() {
@@ -467,6 +504,8 @@ run_tier0() {
   record_step "grep_redlines" run_grep_redlines
   record_step "journal_protobuf_gate" run_journal_protobuf_gate
   record_step "scala_hygiene" run_scala_hygiene
+  record_step "scala_check_probes" run_scala_check_probes
+  record_step "guardrail_ssot_check" run_guardrail_ssot_check
   if [[ "${SPEC_LOCK}" != "true" ]]; then
     record_step "scala_static_suite" run_scala_static_suite
   fi

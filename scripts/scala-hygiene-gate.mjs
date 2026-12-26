@@ -12,6 +12,9 @@
  *     6. HYGIENE_PROJECTION_FRAMEWORK_FIGHT        - Fighting Akka Projection JDBC ownership (R-24): manual DML on akka_projection_offset_store/management, manual session.commit/rollback/close inside JdbcHandler, hand-rolled currentEventsByTag replay in readside/, or JVM ReentrantLock / AtomicReference[BlueGreenSlot] crutches in readside/
  *     7. HYGIENE_DISCARDED_SIDE_EFFECT_RESULT      - Silently discarding Either/store write results via `val _ = store.(save|discard|persist|abort|clear)...` in readside/ (Rule 8)
  *     8. HYGIENE_SILENT_SLOT_FALLBACK              - Silently masking DB/closed/corrupt active_slot errors via `.getOrElse(BlueGreenSlot.` in readside/ (Rule 8 / R-21)
+ *     9. HYGIENE_LAYER_BOUNDARY_VIOLATION          - Domain/fold/validator/envelope files in readside/ importing JDBC/SQL/Hikari/Akka Projection APIs or embedding SQL DML (P1 / G2 ArchUnit-lite)
+ *    10. HYGIENE_UNSAFE_PRODUCTION_DEFAULT         - Unsafe test defaults (`= JdbcSqlDialect.H2` or `autoCreateTables: Boolean = true`) in readside/ production code (R-23)
+ *    11. HYGIENE_META_WATERMARK_AS_CURSOR          - Driving journal stream consumption from `lastGlobalSeq` in readside/ production code (`DEC-META-VS-AKKA-OFFSET-DIVISION`)
  *
  *   Brownfield-ratcheted rules (0 new violations above baseline; 0 tolerance in readside/ & new files):
  *     6. HYGIENE_MAGIC_NUMBER                      - Bare numeric literals (excluding 0, 1, -1) outside val constant declarations (Rule 21)
@@ -39,6 +42,9 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
   "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT",
   "HYGIENE_SILENT_SLOT_FALLBACK",
+  "HYGIENE_LAYER_BOUNDARY_VIOLATION",
+  "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
+  "HYGIENE_META_WATERMARK_AS_CURSOR",
 ]);
 
 const RULES = [
@@ -53,6 +59,9 @@ const RULES = [
   "HYGIENE_PROJECTION_FRAMEWORK_FIGHT",
   "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT",
   "HYGIENE_SILENT_SLOT_FALLBACK",
+  "HYGIENE_LAYER_BOUNDARY_VIOLATION",
+  "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
+  "HYGIENE_META_WATERMARK_AS_CURSOR",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_SWALLOWED_ERROR",
   "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
@@ -163,6 +172,11 @@ const HAND_ROLLED_REPLAY_RE = /\.currentEventsByTag\s*\(/;
 const READSIDE_JVM_CONCURRENCY_CRUTCH_RE = /\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/;
 const DISCARDED_SIDE_EFFECT_RE = /\bval\s+_\s*=\s*[A-Za-z0-9_.]+\.(?:save|discard|persist|abort|clear|commit|write)[A-Za-z0-9_]*\s*\(/;
 const SILENT_SLOT_FALLBACK_RE = /\.getOrElse\s*\(\s*BlueGreenSlot\./;
+const READSIDE_DOMAIN_FILE_RE = /(?:Folder|Validator|Helper|ReadSideFold|ReadSideViews|InvariantValidator|InvariantCheckRules|ProjectionEnvelope|JournalEnvelopeAdapter|JournalEventPayload)\.scala$/;
+const INFRA_IMPORT_RE = /^import\s+(?:java\.sql\.|javax\.sql\.|com\.zaxxer\.hikari\.|akka\.projection\.|akka\.persistence\.jdbc\.)/;
+const EMBEDDED_SQL_DML_RE = /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+[a-zA-Z0-9_.]+\s+SET|DELETE\s+FROM)\b/i;
+const UNSAFE_PROD_DEFAULT_RE = /\bjdbcDialect\s*:\s*JdbcSqlDialect\s*=\s*JdbcSqlDialect\.H2\b|\bautoCreateTables\s*:\s*Boolean\s*=\s*true\b/;
+const META_WATERMARK_CURSOR_RE = /\b(?:pollAfter|eventsByTag|currentEventsByTag)\s*\([^)]*[A-Za-z0-9_]+\.lastGlobalSeq\b/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -173,6 +187,7 @@ function scanFile(filePath, repoRoot) {
   const isJsonCodecFile = JSON_CODEC_FILE_RE.test(rel);
   const isSerializerFile = SERIALIZER_FILE_RE.test(rel);
   const isReadSideFile = rel.includes("/readside/");
+  const isReadSideDomainFile = isReadSideFile && READSIDE_DOMAIN_FILE_RE.test(rel);
 
   // Rule 15: Single file LOC <= 600
   if (lines.length > MAX_FILE_LOC) {
@@ -212,7 +227,46 @@ function scanFile(filePath, repoRoot) {
     }
 
     if (trimmed.startsWith("import ")) {
+      // P1 / G2 (ZERO TOLERANCE): pure domain/fold/validator/envelope files MUST NOT import JDBC/Hikari/Akka Projection APIs
+      if (isReadSideDomainFile && INFRA_IMPORT_RE.test(trimmed)) {
+        findings.push({
+          file: rel,
+          line: lineNo,
+          rule: "HYGIENE_LAYER_BOUNDARY_VIOLATION",
+          excerpt: raw.trim().slice(0, 120),
+        });
+      }
       continue;
+    }
+
+    // P1 / G2 (ZERO TOLERANCE): pure domain/fold/validator/envelope files MUST NOT embed SQL DML statements
+    if (isReadSideDomainFile && strings.some((s) => EMBEDDED_SQL_DML_RE.test(s.value))) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_LAYER_BOUNDARY_VIOLATION",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // R-23 (ZERO TOLERANCE): fail-closed production defaults in readside/ (no H2 or autoCreateTables=true defaults)
+    if (isReadSideFile && UNSAFE_PROD_DEFAULT_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // G7 / DEC-META-VS-AKKA-OFFSET-DIVISION (ZERO TOLERANCE): never drive journal consumption from meta.lastGlobalSeq
+    if (isReadSideFile && META_WATERMARK_CURSOR_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_META_WATERMARK_AS_CURSOR",
+        excerpt: raw.trim().slice(0, 120),
+      });
     }
 
     // R-22: ban mirror *ProjectionEvent / *ReadSideEvent ADTs in readside/

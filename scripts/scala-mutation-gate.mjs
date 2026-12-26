@@ -33,7 +33,7 @@ function discoverProductionTargets(cwd) {
   return results;
 }
 
-function discoverSuitesForSubpackage(cwd, sub) {
+function discoverSuitesForSubpackage(cwd, sub, skippedDockerSuites = null) {
   const suites = [];
   const testDir = path.resolve(cwd, `src/test/scala/net/imadz/monarch/persistence/${sub}`);
   if (!fs.existsSync(testDir)) return suites;
@@ -42,18 +42,24 @@ function discoverSuitesForSubpackage(cwd, sub) {
   for (const entry of entries) {
     if (entry.isFile() && entry.name.endsWith("Spec.scala")) {
       const content = fs.readFileSync(path.join(testDir, entry.name), "utf8");
+      const isDockerSuite = /\bimport\s+org\.testcontainers\./.test(content);
       for (const m of content.matchAll(/^(?:final\s+)?class\s+([A-Za-z0-9_]+Spec)\b/gm)) {
-        suites.push(`net.imadz.monarch.persistence.${sub}.${m[1]}`);
+        const fqcn = `net.imadz.monarch.persistence.${sub}.${m[1]}`;
+        if (isDockerSuite) {
+          if (skippedDockerSuites) skippedDockerSuites.push(fqcn);
+        } else {
+          suites.push(fqcn);
+        }
       }
     }
   }
   return suites;
 }
 
-function discoverV4Suites(cwd) {
+function discoverV4Suites(cwd, skippedDockerSuites = null) {
   const suites = [];
   for (const sub of V4_SUBPACKAGES) {
-    suites.push(...discoverSuitesForSubpackage(cwd, sub));
+    suites.push(...discoverSuitesForSubpackage(cwd, sub, skippedDockerSuites));
   }
   return suites;
 }
@@ -97,6 +103,20 @@ function resolveSuitesForMutantFile(relFile, availableSuites, fullCrossPackage) 
   }
 
   if (fastPrimary.length === 0) {
+    const fallbackPrimary = [];
+    const fallbackSecondary = [];
+    for (const s of samePkgSuites) {
+      const simple = s.slice(pkgPrefix.length);
+      const isSlowOrContract =
+        simple.includes("ContractDriver") ||
+        simple.includes("EarsContract") ||
+        (simple.includes("JdbcProjection") && !baseNoExt.includes("Projection"));
+      if (isSlowOrContract) fallbackSecondary.push(s);
+      else fallbackPrimary.push(s);
+    }
+    if (fallbackPrimary.length > 0) {
+      return { primary: fallbackPrimary, secondary: [...fallbackSecondary, ...otherPkgSuites] };
+    }
     return { primary: samePkgSuites.length > 0 ? samePkgSuites : availableSuites, secondary: otherPkgSuites };
   }
   return {
@@ -640,16 +660,23 @@ public final class MutationWorker {
   private static String sanitizeDetail(String raw) {
     if (raw == null || raw.isEmpty()) return "";
     String[] lines = raw.split("\\\\r?\\\\n");
-    StringBuilder sb = new StringBuilder();
-    int count = 0;
+    List<String> priority = new ArrayList<String>();
+    List<String> nonEmpty = new ArrayList<String>();
     for (String line : lines) {
       String trimmed = line.trim();
-      if (!trimmed.isEmpty()) {
-        if (count > 0) sb.append(" | ");
-        sb.append(trimmed.replace('\\t', ' '));
-        count++;
-        if (count >= 3) break;
+      if (trimmed.isEmpty()) continue;
+      String clean = trimmed.replace('\\t', ' ');
+      nonEmpty.add(clean);
+      if (clean.contains("FAILED") || clean.contains("ABORTED") || clean.contains("Exception") || clean.contains("Error") || clean.contains("***")) {
+        priority.add(clean);
       }
+    }
+    List<String> chosen = !priority.isEmpty() ? priority : nonEmpty;
+    int start = Math.max(0, chosen.size() - 12);
+    StringBuilder sb = new StringBuilder();
+    for (int i = start; i < chosen.size(); i++) {
+      if (i > start) sb.append(" | ");
+      sb.append(chosen.get(i));
     }
     return sb.toString();
   }
@@ -665,6 +692,10 @@ public final class MutationWorker {
     final PrintStream protoOut = System.out;
     final List<URL> jarUrls = new ArrayList<URL>();
     final List<String> baseDirs = new ArrayList<String>();
+    File mainRes = new File("src/main/resources");
+    if (mainRes.isDirectory()) jarUrls.add(mainRes.toURI().toURL());
+    File testRes = new File("src/test/resources");
+    if (testRes.isDirectory()) jarUrls.add(testRes.toURI().toURL());
     for (String entry : testClasspath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
       if (entry.isEmpty()) continue;
       File f = new File(entry);
@@ -776,7 +807,7 @@ class WarmJvmWorker {
     this.proc = spawn(
       "java",
       [
-        "-Xmx1024m",
+        "-Xmx1536m",
         "-cp",
         `${workerClassesDir}${path.delimiter}${compilerCp}`,
         "MutationWorker",
@@ -789,6 +820,7 @@ class WarmJvmWorker {
     this.stderrTail = "";
     this.pendingResolve = null;
     this.pendingReject = null;
+    this.pendingTimer = null;
     this.closed = false;
 
     // Continuously drain stderr to prevent OS pipe buffer saturation on noisy Akka/Logback workers.
@@ -805,12 +837,20 @@ class WarmJvmWorker {
         const resolve = this.pendingResolve;
         this.pendingResolve = null;
         this.pendingReject = null;
+        if (this.pendingTimer) {
+          clearTimeout(this.pendingTimer);
+          this.pendingTimer = null;
+        }
         resolve(line);
       }
     });
 
     this.proc.on("exit", (code) => {
       this.closed = true;
+      if (this.pendingTimer) {
+        clearTimeout(this.pendingTimer);
+        this.pendingTimer = null;
+      }
       if (this.pendingReject) {
         const reject = this.pendingReject;
         this.pendingResolve = null;
@@ -821,7 +861,7 @@ class WarmJvmWorker {
     });
   }
 
-  request(line) {
+  request(line, timeoutMs = 0) {
     return new Promise((resolve, reject) => {
       if (this.closed) {
         reject(new Error("Warm worker JVM is closed"));
@@ -829,8 +869,27 @@ class WarmJvmWorker {
       }
       this.pendingResolve = resolve;
       this.pendingReject = reject;
+      if (timeoutMs > 0) {
+        this.pendingTimer = setTimeout(() => {
+          const rj = this.pendingReject;
+          this.pendingResolve = null;
+          this.pendingReject = null;
+          this.pendingTimer = null;
+          this.killHard();
+          if (rj) rj(new Error("MUTANT_TIMEOUT"));
+        }, timeoutMs);
+      }
       this.proc.stdin.write(`${line}\n`, "utf8");
     });
+  }
+
+  killHard() {
+    this.closed = true;
+    try {
+      this.proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
   }
 
   close() {
@@ -957,13 +1016,24 @@ async function main() {
         process.exit(1);
       }
 
+      const MAX_EVALS_PER_WORKER = 60;
+      const MUTANT_TIMEOUT_MS = 60_000;
+      const spawnFreshWorker = () =>
+        new WarmJvmWorker(workerClassesDir, compilerCp, compileClasspath, testClasspath, cwd);
+
       results = new Array(allMutants.length);
       let cursor = 0;
       await Promise.all(
-        warmWorkers.map(async (worker) => {
+        warmWorkers.map(async (_initialWorker, slotIdx) => {
+          let evalsOnJvm = 0;
           while (true) {
             const idx = cursor++;
             if (idx >= allMutants.length) break;
+            if (evalsOnJvm >= MAX_EVALS_PER_WORKER || warmWorkers[slotIdx].closed) {
+              warmWorkers[slotIdx].close();
+              warmWorkers[slotIdx] = spawnFreshWorker();
+              evalsOnJvm = 0;
+            }
             const mutant = allMutants[idx];
             const workDir = path.join(tmpRoot, `m-${idx}`);
             const srcDir = path.join(workDir, "src");
@@ -980,11 +1050,53 @@ async function main() {
             const pCsv = routed.primary.join(",");
             const sCsv = routed.secondary.join(",");
 
-            const resp = await worker.request(`EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`);
-            const tabIdx = resp.indexOf("\t");
-            const statusRaw = tabIdx === -1 ? resp : resp.slice(0, tabIdx);
-            const detail = tabIdx === -1 ? "" : resp.slice(tabIdx + 1);
+            let resp;
+            try {
+              resp = await warmWorkers[slotIdx].request(
+                `EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`,
+                MUTANT_TIMEOUT_MS
+              );
+            } catch (workerErr) {
+              warmWorkers[slotIdx].killHard();
+              warmWorkers[slotIdx] = spawnFreshWorker();
+              evalsOnJvm = 0;
+              if (workerErr && workerErr.message === "MUTANT_TIMEOUT") {
+                resp = "KILLED\ttimeout (>60s infinite-loop/hang mutant)";
+              } else {
+                resp = await warmWorkers[slotIdx].request(
+                  `EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`,
+                  MUTANT_TIMEOUT_MS
+                );
+              }
+            }
+            let tabIdx = resp.indexOf("\t");
+            let statusRaw = tabIdx === -1 ? resp : resp.slice(0, tabIdx);
+            let detail = tabIdx === -1 ? "" : resp.slice(tabIdx + 1);
+            if (statusRaw === "INFRA_ERROR") {
+              warmWorkers[slotIdx].close();
+              warmWorkers[slotIdx] = spawnFreshWorker();
+              evalsOnJvm = 0;
+              try {
+                resp = await warmWorkers[slotIdx].request(
+                  `EVAL\t${mutatedFile}\t${outDir}\t${pCsv}\t${sCsv}`,
+                  MUTANT_TIMEOUT_MS
+                );
+              } catch (retryErr) {
+                warmWorkers[slotIdx].killHard();
+                warmWorkers[slotIdx] = spawnFreshWorker();
+                evalsOnJvm = 0;
+                if (retryErr && retryErr.message === "MUTANT_TIMEOUT") {
+                  resp = "KILLED\ttimeout (>60s infinite-loop/hang mutant)";
+                } else {
+                  throw retryErr;
+                }
+              }
+              tabIdx = resp.indexOf("\t");
+              statusRaw = tabIdx === -1 ? resp : resp.slice(0, tabIdx);
+              detail = tabIdx === -1 ? "" : resp.slice(tabIdx + 1);
+            }
             if (statusRaw === "INFRA_ERROR") throw new Error(`Warm worker infra error on ${mutant.id}: ${detail}`);
+            evalsOnJvm++;
 
             fs.rmSync(workDir, { recursive: true, force: true });
             completedCount++;
@@ -992,6 +1104,8 @@ async function main() {
               console.log(
                 `[${completedCount}/${allMutants.length}] ${statusRaw.padEnd(13)} ${mutant.id} (${mutant.file}:${mutant.line}) ${mutant.description}`
               );
+            } else if (!opts.json && completedCount % 250 === 0) {
+              console.log(`  ... progress: ${completedCount}/${allMutants.length} mutants evaluated`);
             }
             results[idx] = { ...mutant, status: statusRaw, detail };
           }

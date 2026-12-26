@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 const repoRoot = process.cwd();
 const hygieneScript = path.resolve(repoRoot, "scripts/scala-hygiene-gate.mjs");
 const protobufScript = path.resolve(repoRoot, "scripts/verify-journal-protobuf-gate.mjs");
+const bindingScript = path.resolve(repoRoot, "scripts/verify-wave2b2-binding.mjs");
 
 function mkTmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -314,6 +315,127 @@ results.push(
   )
 );
 
+// 11. R-24 Akka Projection Framework Ownership & Rule 8 silent-drop probes
+results.push(
+  runHygieneProbe(
+    "probe-R24-manual-offset-store-dml-rejected",
+    "src/readside/BadOffsetDml.scala",
+    `package demo\nobject BadOffsetDml { val sql = "DELETE FROM akka_projection_offset_store WHERE projection_key = ?" }\n`,
+    "HYGIENE_PROJECTION_FRAMEWORK_FIGHT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R24-handler-manual-commit-rejected",
+    "src/readside/BadHandlerCommit.scala",
+    `package demo\nobject BadHandlerCommit { def p(session: { def commit(): Unit }): Unit = session.commit() }\n`,
+    "HYGIENE_PROJECTION_FRAMEWORK_FIGHT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R24-jvm-reentrant-lock-crutch-rejected",
+    "src/readside/BadLock.scala",
+    `package demo\nobject BadLock { val lk = new ReentrantLock() }\n`,
+    "HYGIENE_PROJECTION_FRAMEWORK_FIGHT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-Rule8-discarded-store-save-result-rejected",
+    "src/readside/BadDiscard.scala",
+    `package demo\nobject BadDiscard { def f(store: { def saveState(x: Int): Int }): Unit = { val _ = store.saveState(1) } }\n`,
+    "HYGIENE_DISCARDED_SIDE_EFFECT_RESULT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-Rule8-silent-slot-fallback-rejected",
+    "src/readside/BadSlotFallback.scala",
+    `package demo\nobject BadSlotFallback { def f(opt: Option[Int]): Any = opt.getOrElse(BlueGreenSlot.Blue) }\n`,
+    "HYGIENE_SILENT_SLOT_FALLBACK"
+  )
+);
+
+// 12. P1 / G2 Layer Boundary (ArchUnit-lite) positive control + negative probes
+results.push(
+  runHygieneProbe(
+    "probe-P1-infra-jdbc-import-allowed",
+    "src/readside/JdbcReadSideStore.scala",
+    `package demo\nimport java.sql.Connection\nobject JdbcReadSideStore { def ok(c: Connection): Boolean = c != null }\n`,
+    null
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-P1-domain-folder-jdbc-import-rejected",
+    "src/readside/LotReadSideFolder.scala",
+    `package demo\nimport java.sql.Connection\nobject LotReadSideFolder { def bad(c: Connection): Unit = () }\n`,
+    "HYGIENE_LAYER_BOUNDARY_VIOLATION"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-P1-domain-validator-sql-dml-rejected",
+    "src/readside/LotReadSideValidator.scala",
+    `package demo\nobject LotReadSideValidator { val q = "SELECT payload_json FROM monarch_rs_lot_view" }\n`,
+    "HYGIENE_LAYER_BOUNDARY_VIOLATION"
+  )
+);
+
+// 13. R-23 Production-Safe Defaults & G7 Meta Watermark Cursor Ban probes
+results.push(
+  runHygieneProbe(
+    "probe-R23-h2-default-dialect-rejected",
+    "src/readside/BadSettings.scala",
+    `package demo\nobject BadSettings { def create(jdbcDialect: JdbcSqlDialect = JdbcSqlDialect.H2): Int = 0 }\n`,
+    "HYGIENE_UNSAFE_PRODUCTION_DEFAULT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R23-autocreatetables-true-default-rejected",
+    "src/readside/BadStoreOpen.scala",
+    `package demo\nobject BadStoreOpen { def open(autoCreateTables: Boolean = true): Int = 0 }\n`,
+    "HYGIENE_UNSAFE_PRODUCTION_DEFAULT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-G7-meta-lastGlobalSeq-as-cursor-rejected",
+    "src/readside/BadCursor.scala",
+    `package demo\nobject BadCursor { def run(src: { def pollAfter(s: Long, l: Int): Unit }, state: { def lastGlobalSeq: Long }): Unit = src.pollAfter(state.lastGlobalSeq, 1) }\n`,
+    "HYGIENE_META_WATERMARK_AS_CURSOR"
+  )
+);
+
+// 14. R-25 Unregistered build.sbt Compile dependency negative probe (when KB binding exists)
+if (fs.existsSync(bindingScript) && fs.existsSync(path.resolve(repoRoot, "../knowledge_base/monarch/slice_specs/wave_2b2/wave_2b2.runtime-binding.json"))) {
+  const dir = mkTmp("monarch-probe-r25-");
+  try {
+    const origBuild = fs.readFileSync(path.resolve(repoRoot, "build.sbt"), "utf8");
+    const badBuild = `${origBuild}\nlibraryDependencies += "io.circe" %% "circe-core" % "0.14.6"\n`;
+    const badBuildPath = path.join(dir, "build.sbt");
+    fs.writeFileSync(badBuildPath, badBuild, "utf8");
+    const res = spawnSync(
+      process.execPath,
+      [bindingScript, "--allow-unimplemented-gaps", "--build-sbt", badBuildPath],
+      { cwd: repoRoot, encoding: "utf8" }
+    );
+    const out = `${res.stdout}\n${res.stderr}`;
+    const ok = res.status !== 0 && out.includes("BINDING_UNREGISTERED_COMPILE_DEPENDENCY");
+    results.push({
+      name: "probe-R25-unregistered-compile-dep-rejected",
+      ok,
+      detail: ok
+        ? "RED-AS-REQUIRED (BINDING_UNREGISTERED_COMPILE_DEPENDENCY)"
+        : `expected RED with BINDING_UNREGISTERED_COMPILE_DEPENDENCY, got rc=${res.status}: ${out.trim().slice(0, 200)}`,
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {
   console.log(`${r.ok ? "PASS" : "FAIL"} [${r.name}]: ${r.detail}`);
@@ -322,4 +444,5 @@ if (failed.length > 0) {
   console.error(`\nFAILED: ${failed.length}/${results.length} probes did not behave as expected.`);
   process.exit(1);
 }
-console.log(`\nALL ${results.length}/${results.length} SCALA CHECK PROBES PASSED (2 positive controls + ${results.length - 2} negative probes RED-AS-REQUIRED).`);
+const positiveCount = results.filter((r) => r.detail.startsWith("PASS-CONTROL")).length;
+console.log(`\nALL ${results.length}/${results.length} SCALA CHECK PROBES PASSED (${positiveCount} positive controls + ${results.length - positiveCount} negative probes RED-AS-REQUIRED).`);

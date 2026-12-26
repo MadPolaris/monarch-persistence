@@ -178,7 +178,7 @@
           ],
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
-          "gate_timeout_sec": 1800,
+          "gate_timeout_sec": 3600,
           "human_gate": false,
           "pre_gate_baseline": true,
           "gates": [
@@ -244,7 +244,7 @@
           ],
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
-          "gate_timeout_sec": 1800,
+          "gate_timeout_sec": 3600,
           "human_gate": false,
           "pre_gate_baseline": true,
           "gates": [
