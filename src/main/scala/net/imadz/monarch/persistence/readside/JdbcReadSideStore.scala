@@ -75,34 +75,31 @@ final class JdbcReadSideStore private (
     }
 
   override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =
-    withReadConnection { conn =>
-      val slot = activeSlotRef.get().name
+    withActiveSlotRead { (conn, slot) =>
       queryOptionalJson[WorkOrderView](
         conn,
         "SELECT payload_json FROM monarch_rs_work_order_view WHERE slot_name = ? AND work_order_id = ?",
-        Vector(SqlParam.Str(slot), SqlParam.Str(workOrderId.value))
+        Vector(SqlParam.Str(slot.name), SqlParam.Str(workOrderId.value))
       )
     }
 
   override def listWorkOrders(limit: Int, offset: Int): Either[RejectCode, Vector[WorkOrderView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         queryJsonList[WorkOrderView](
           conn,
           "SELECT payload_json FROM monarch_rs_work_order_view WHERE slot_name = ? ORDER BY work_order_id ASC LIMIT ? OFFSET ?",
-          Vector(SqlParam.Str(slot), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
+          Vector(SqlParam.Str(slot.name), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
         )
       }
     }
 
   override def getLot(originalLotId: OriginalLotId): Either[RejectCode, Option[LotView]] =
-    withReadConnection { conn =>
-      val slot = activeSlotRef.get().name
+    withActiveSlotRead { (conn, slot) =>
       queryOptionalJson[LotView](
         conn,
         "SELECT payload_json FROM monarch_rs_lot_view WHERE slot_name = ? AND original_lot_id = ?",
-        Vector(SqlParam.Str(slot), SqlParam.Str(originalLotId.value))
+        Vector(SqlParam.Str(slot.name), SqlParam.Str(originalLotId.value))
       )
     }
 
@@ -112,23 +109,26 @@ final class JdbcReadSideStore private (
       offset: Int
   ): Either[RejectCode, Vector[LotView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         queryJsonList[LotView](
           conn,
           "SELECT payload_json FROM monarch_rs_lot_view WHERE slot_name = ? AND work_order_id = ? ORDER BY original_lot_id ASC LIMIT ? OFFSET ?",
-          Vector(SqlParam.Str(slot), SqlParam.Str(workOrderId.value), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
+          Vector(
+            SqlParam.Str(slot.name),
+            SqlParam.Str(workOrderId.value),
+            SqlParam.IntVal(limit),
+            SqlParam.IntVal(offset)
+          )
         )
       }
     }
 
   override def getControlPlane(): Either[RejectCode, ControlPlaneView] =
-    withReadConnection { conn =>
-      val slot = activeSlotRef.get().name
+    withActiveSlotRead { (conn, slot) =>
       queryOptionalJson[ControlPlaneView](
         conn,
         "SELECT payload_json FROM monarch_rs_control_plane_view WHERE slot_name = ? AND singleton_id = ?",
-        Vector(SqlParam.Str(slot), SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId))
+        Vector(SqlParam.Str(slot.name), SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId))
       ).map {
         case Some(cp) => cp
         case None => ControlPlaneView.Empty
@@ -136,22 +136,20 @@ final class JdbcReadSideStore private (
     }
 
   override def getEquipmentArea(areaId: AreaId): Either[RejectCode, Option[EquipmentAreaView]] =
-    withReadConnection { conn =>
-      val slot = activeSlotRef.get().name
+    withActiveSlotRead { (conn, slot) =>
       queryOptionalJson[EquipmentAreaView](
         conn,
         "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE slot_name = ? AND area_id = ?",
-        Vector(SqlParam.Str(slot), SqlParam.Str(areaId.value))
+        Vector(SqlParam.Str(slot.name), SqlParam.Str(areaId.value))
       )
     }
 
   override def listEquipmentAreas(): Either[RejectCode, Vector[EquipmentAreaView]] =
-    withReadConnection { conn =>
-      val slot = activeSlotRef.get().name
+    withActiveSlotRead { (conn, slot) =>
       queryJsonList[EquipmentAreaView](
         conn,
         "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE slot_name = ? ORDER BY area_id ASC",
-        Vector(SqlParam.Str(slot))
+        Vector(SqlParam.Str(slot.name))
       )
     }
 
@@ -161,12 +159,11 @@ final class JdbcReadSideStore private (
       limit: Int
   ): Either[RejectCode, Vector[TimelineView]] =
     validateTimelineParams(fromSeq, limit).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         queryJsonList[TimelineView](
           conn,
           "SELECT payload_json FROM monarch_rs_timeline_view WHERE slot_name = ? AND correlation_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
-          Vector(SqlParam.Str(slot), SqlParam.Str(correlationId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
+          Vector(SqlParam.Str(slot.name), SqlParam.Str(correlationId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
         )
       }
     }
@@ -177,34 +174,34 @@ final class JdbcReadSideStore private (
       limit: Int
   ): Either[RejectCode, Vector[TimelineView]] =
     validateTimelineParams(fromSeq, limit).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         queryJsonList[TimelineView](
           conn,
           "SELECT payload_json FROM monarch_rs_timeline_view WHERE slot_name = ? AND aggregate_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
-          Vector(SqlParam.Str(slot), SqlParam.Str(aggregateId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
+          Vector(SqlParam.Str(slot.name), SqlParam.Str(aggregateId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
         )
       }
     }
 
   override def pruneTimelineOlderThan(cutoffMillis: Long): Either[RejectCode, Int] =
     withWriteTransaction { conn =>
-      val slot = activeSlotRef.get().name
-      execUpdate(
-        conn,
-        "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ? AND occurred_at_millis < ?",
-        Vector(SqlParam.Str(slot), SqlParam.Lng(cutoffMillis))
-      )
+      loadOrInitializeActiveSlot(conn).flatMap { slot =>
+        activeSlotRef.set(slot)
+        execUpdate(
+          conn,
+          "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ? AND occurred_at_millis < ?",
+          Vector(SqlParam.Str(slot.name), SqlParam.Lng(cutoffMillis))
+        )
+      }
     }
 
   override def listViolations(limit: Int, offset: Int): Either[RejectCode, Vector[InvariantViolationView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         queryJsonList[InvariantViolationView](
           conn,
           "SELECT payload_json FROM monarch_rs_invariant_violation_view WHERE slot_name = ? ORDER BY global_seq DESC, violation_id DESC LIMIT ? OFFSET ?",
-          Vector(SqlParam.Str(slot), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
+          Vector(SqlParam.Str(slot.name), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
         )
       }
     }
@@ -215,14 +212,13 @@ final class JdbcReadSideStore private (
       offset: Int
   ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withReadConnection { conn =>
-        val slot = activeSlotRef.get().name
+      withActiveSlotRead { (conn, slot) =>
         for {
           edges <- queryJsonList[SplitMergeEdge](
             conn,
             "SELECT payload_json FROM monarch_rs_split_merge_edge WHERE slot_name = ? AND original_lot_id = ? ORDER BY global_seq ASC LIMIT ? OFFSET ?",
             Vector(
-              SqlParam.Str(slot),
+              SqlParam.Str(slot.name),
               SqlParam.Str(originalLotId.value),
               SqlParam.IntVal(limit),
               SqlParam.IntVal(offset)
@@ -232,7 +228,7 @@ final class JdbcReadSideStore private (
             conn,
             "SELECT payload_json FROM monarch_rs_branch_view WHERE slot_name = ? AND original_lot_id = ? ORDER BY branch_id ASC LIMIT ? OFFSET ?",
             Vector(
-              SqlParam.Str(slot),
+              SqlParam.Str(slot.name),
               SqlParam.Str(originalLotId.value),
               SqlParam.IntVal(limit),
               SqlParam.IntVal(offset)
@@ -317,6 +313,14 @@ final class JdbcReadSideStore private (
     }
 
   // --- Internal JDBC connection & decoding helpers ---
+
+  private def withActiveSlotRead[A](fn: (Connection, BlueGreenSlot) => Either[RejectCode, A]): Either[RejectCode, A] =
+    withReadConnection { conn =>
+      loadOrInitializeActiveSlot(conn).flatMap { slot =>
+        activeSlotRef.set(slot)
+        fn(conn, slot)
+      }
+    }
 
   private def withReadConnection[A](fn: Connection => Either[RejectCode, A]): Either[RejectCode, A] =
     if (closedFlag.get()) Left(StoreErr)
