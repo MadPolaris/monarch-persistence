@@ -799,7 +799,7 @@
       "specify"
     ],
     "title": "Wave 2b3 Stage 1 Spec Lock (EquipmentHost Start/Pause/Resume/GracefulStop, Area Planned Maintenance Drain/Resume, MonitorUi Equipment Control EARS + P0 65 Events + 8 Locked TCKs)",
-    "status": "awaiting_spec_review",
+    "status": "done",
     "depends_on": [
       "W2b2-04"
     ],
@@ -848,13 +848,21 @@
     "completed_stages": [
       "specify"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "specify",
+    "approved_gates": [
+      "specify"
+    ],
+    "pending_human_gate": null,
     "retro_report": null,
     "round_feedback_count": 3,
-    "last_commit": null,
+    "last_commit": "90a4839",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-27T23:41:07+00:00",
+        "gate": "specify",
+        "note": "W2b3-00 Ring 0 Spec Lock (25d0c11 / 90a4839: 7 wave_2b3 EARS + RegisterBatch update + P0 65 events + 8 locked TCKs / 90 realizable witnesses, 8/8 strict-reject, 8/8 statechart & coverage-matrix PASS, R3 Fresh Spec Review APPROVE/0) approved by Barry"
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   },
