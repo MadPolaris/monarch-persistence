@@ -790,5 +790,239 @@
     ],
     "worker_sessions": {},
     "worker_session_usage": {}
+  },
+  {
+    "id": "W2b3-00",
+    "slice_kind": "spec",
+    "profile": "scala-persistence",
+    "stages": [
+      "specify"
+    ],
+    "title": "Wave 2b3 Stage 1 Spec Lock (EquipmentHost Start/Pause/Resume/GracefulStop, Area Planned Maintenance Drain/Resume, MonitorUi Equipment Control EARS + P0 65 Events + 8 Locked TCKs)",
+    "status": "awaiting_spec_review",
+    "depends_on": [
+      "W2b2-04"
+    ],
+    "slice_spec": "*EarsContractSpec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-5.1",
+      "REQ-5.2",
+      "REQ-5.5",
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-02",
+      "R-10",
+      "R-12",
+      "R-13",
+      "R-14",
+      "R-16",
+      "R-20"
+    ],
+    "ears_files": [
+      "wave_2b3/equipment_host_start.ears",
+      "wave_2b3/equipment_host_pause.ears",
+      "wave_2b3/equipment_host_resume.ears",
+      "wave_2b3/equipment_host_graceful_stop.ears",
+      "wave_2b3/equipment_manager_drain_area.ears",
+      "wave_2b3/equipment_manager_resume_area.ears",
+      "wave_2b3/monitor_ui_equipment_control_action.ears",
+      "wave_1_5/equipment_manager_register_batch.ears"
+    ],
+    "target_files": [
+      "../knowledge_base/monarch/slice_specs/monarch_types.json",
+      "../knowledge_base/monarch/slice_specs/monarch_statecharts.json",
+      "../knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md",
+      "../knowledge_base/monarch/slice_specs/wave_2b3/*.ears",
+      "../knowledge_base/monarch/slice_specs/wave_1_5/equipment_manager_register_batch.ears",
+      "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentHost*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentManager*EarsContractSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/MonitorUiSubmitEquipmentControlActionEarsContractSpec.scala"
+    ],
+    "ears_focus": "Orthogonal durable EquipmentManager.maintenanceMode (Normal|Draining) decoupled from rotation admissionMode; RegisterBatch rejects AREA_MAINTENANCE_DRAINING while PullBatch drains queued/in-flight batches to Empty/SAFE_FOR_PATCH; EquipmentHost Start/Pause/Resume/GracefulStop full EARS closure (Start & Resume require LotTokenScope; Pause & GracefulStop accept AreaOpsTokenScope); MonitorUi.SubmitEquipmentControlAction forbidding manual EquipmentStart bypass; P0 65-event contract + 8 locked 4-step Contract TCKs.",
+    "slice_start_sha": "1a08ef4",
+    "completed_stages": [
+      "specify"
+    ],
+    "approved_gates": [],
+    "pending_human_gate": "specify",
+    "retro_report": null,
+    "round_feedback_count": 3,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b3-01",
+    "slice_kind": "domain",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Write-Side Area Planned Maintenance (DrainArea/ResumeArea + Protobuf) & ControlPlane Equipment Gateway (/control/areas/* + 7 Equipment TCK Drivers)",
+    "status": "pending",
+    "depends_on": [
+      "W2b3-00"
+    ],
+    "slice_spec": "Equipment*Spec ControlPlane*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment",
+    "reqs": [
+      "REQ-5.1",
+      "REQ-5.2",
+      "REQ-5.5",
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-02",
+      "R-10",
+      "R-11",
+      "R-14",
+      "R-19",
+      "R-21",
+      "R-22",
+      "R-27"
+    ],
+    "ears_files": [
+      "wave_2b3/equipment_host_start.ears",
+      "wave_2b3/equipment_host_pause.ears",
+      "wave_2b3/equipment_host_resume.ears",
+      "wave_2b3/equipment_host_graceful_stop.ears",
+      "wave_2b3/equipment_manager_drain_area.ears",
+      "wave_2b3/equipment_manager_resume_area.ears",
+      "wave_1_5/equipment_manager_register_batch.ears"
+    ],
+    "target_files": [
+      "src/main/protobuf/equipment_manager.proto",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerState.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManager.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerSerializer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpJsonCodecs.scala",
+      "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentWave2b3ContractTckDriversSpec.scala"
+    ],
+    "ears_focus": "Persist AreaMaintenanceDrainStarted & AreaMaintenanceResumed in Protobuf; enforce AREA_MAINTENANCE_DRAINING in RegisterBatch while allowing PullBatch drain; wire ControlPlane EquipmentControlGateway (/control/areas/{id}/{drain|resume} and /control/areas/{id}/equipment/{id}/{pause|resume|graceful-stop|abort|resolve-verification}) issuing short-TTL AreaOpsTokenScope (or task-scoped LotTokenScope for Resume) internally with zero raw token exposure; wire all 7 EquipmentHost/EquipmentManager locked TCK drivers.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b3-02",
+    "slice_kind": "infra",
+    "profile": "readside-backend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Read-Side Projection & REST/SSE Exposure for Area Maintenance State & safeForPatch",
+    "status": "pending",
+    "depends_on": [
+      "W2b3-01"
+    ],
+    "slice_spec": "ReadSide*Spec PostgresJdbcProjectionSpec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-5.1",
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "R-10",
+      "R-21",
+      "R-22",
+      "R-24",
+      "R-26",
+      "R-28",
+      "R-29"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideJsonCodecs.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala"
+    ],
+    "ears_focus": "Fold AreaMaintenanceDrainStarted & AreaMaintenanceResumed into EquipmentAreaView (maintenanceMode, maintenanceOperatorId, maintenanceReason, maintenanceUpdatedAtMillis, safeForPatch) and TimelineView (CONTROL lane); expose cleanly in GET /monitor/areas, /monitor/snapshot, and SSE patches; verify on H2 + real PostgreSQL 16.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b3-03",
+    "slice_kind": "ui",
+    "profile": "monitor-frontend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Monitor UI Area Maintenance & Single-Equipment Lifecycle Control Panel + Playwright & Live Walkthrough",
+    "status": "pending",
+    "depends_on": [
+      "W2b3-02"
+    ],
+    "slice_spec": "monitor-ui MonitorUiContractTckDriversSpec",
+    "tier2_extra_args": "--allow-empty",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-5.1",
+      "REQ-5.2",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-13",
+      "R-10",
+      "R-25",
+      "R-27",
+      "R-30"
+    ],
+    "ears_files": [
+      "wave_2b3/monitor_ui_equipment_control_action.ears"
+    ],
+    "target_files": [
+      "monitor-ui/src/protocol/readSideSchemas.ts",
+      "monitor-ui/src/state/monitorStateMachine.ts",
+      "monitor-ui/src/streams/controlPlaneClient.ts",
+      "monitor-ui/src/components/EquipmentAreasPanel.tsx",
+      "monitor-ui/src/bridge/earsContractCli.ts",
+      "src/test/scala/net/imadz/monarch/persistence/readside/MonitorUiContractTckDriversSpec.scala"
+    ],
+    "ears_focus": "Wire MonitorUi.SubmitEquipmentControlAction locked TCK driver; extend EquipmentAreasPanel in CONTROL ARMED mode with per-area DRAIN/RESUME + DRAINED SAFE_FOR_PATCH badge and per-unit capability/state-gated Pause/Resume/GracefulStop/Abort/ResolveVerification actions (zero EquipmentStart); full R-30 + Vitest + Playwright + live Play/ControlPlane/Chromium walkthrough.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
   }
 ]

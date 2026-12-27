@@ -22,8 +22,12 @@ const TYPES_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/slice_sp
 const V4_PERSISTENCE_ROOT = path.resolve(PERSISTENCE_ROOT, "src/main/scala/net/imadz/monarch/persistence");
 const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
 
-// Events explicitly scheduled for Wave 2b1 in P0 §2 (auto-cleared once implemented in ControlPlaneState.scala).
+// Events explicitly scheduled for Wave 2b1 / Wave 2b3 in P0 §2 (auto-cleared once implemented in *State.scala).
 const OPTIONAL_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
+const OPTIONAL_2B3_EM_EVENTS = new Set([
+  "area.AreaMaintenanceDrainStarted.v1",
+  "area.AreaMaintenanceResumed.v1",
+]);
 
 const AGGREGATE_PREFIX = {
   WorkOrder: "wo",
@@ -52,7 +56,12 @@ function discoverImplementedStateFiles() {
         traitRegex: isHost ? "Host[A-Za-z0-9_]*Event" : `${aggName}Event`,
         prefix,
         toCanonical: isHost ? canonicalHostEventName : (n) => `${prefix}.${n}.v1`,
-        optionalEvents: aggName === "ControlPlane" ? OPTIONAL_2B1_CP_EVENTS : new Set(),
+        optionalEvents:
+          aggName === "ControlPlane"
+            ? OPTIONAL_2B1_CP_EVENTS
+            : aggName === "EquipmentManager"
+              ? OPTIONAL_2B3_EM_EVENTS
+              : new Set(),
       });
     }
   }
@@ -290,7 +299,7 @@ function main() {
       regSet,
       agg.optionalEvents
     );
-    const optNote = res.optionalMissing > 0 ? ` + ${res.optionalMissing} deferred 2b1` : "";
+    const optNote = res.optionalMissing > 0 ? ` + ${res.optionalMissing} deferred` : "";
     aggSummaries.push(`${agg.aggName}(${res.count}/${res.total - res.optionalMissing}${optNote})`);
   }
 
