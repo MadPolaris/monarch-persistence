@@ -663,6 +663,93 @@ VERDICT: REJECT
                 self.assertEqual(delta, {"input_tokens": 400, "output_tokens": 80})
                 self.assertEqual(next_cum, {"input_tokens": 1900, "output_tokens": 380})
 
+    def test_worker_cache_ceiling_resets_session_and_zero_turn_crash_zeros_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            prompt_file = td / "prompt.md"
+            prompt_file.write_text("# Role\n", encoding="utf-8")
+            audit_file = td / "audit.jsonl"
+            fb_file = td / "feedback.md"
+            rf_dir = td / "round_feedback"
+            cfg_file = td / "pipeline_config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+
+            profile_cfg = {
+                "guardrails": [],
+                "stages": {
+                    "code": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "worker_models": ["m1"],
+                        "reviewer_model": "m2",
+                        "max_retries": 2,
+                        "pre_gate_baseline": False,
+                        "gates": ["echo gate"],
+                    }
+                },
+            }
+            cfg = {
+                "agent": {
+                    "resume_worker_sessions": True,
+                    "max_worker_resumes": 3,
+                    "max_resume_cache_read_tokens": 8_000_000,
+                },
+                "git": {"auto_commit": False},
+            }
+            slice_obj = {
+                "id": "S-CACHE",
+                "title": "cache ceiling test",
+                "worker_sessions": {"code": "conv-heavy"},
+                "worker_session_usage": {"conv-heavy": {"cache_read_tokens": 9_500_000, "input_tokens": 500_000}},
+            }
+            seen_resumes = []
+
+            def fake_run_agent(**kwargs):
+                if kwargs.get("is_reviewer"):
+                    return (0, "FINDINGS_COUNT: 0\nVERDICT: APPROVE\n", 1.0, {"conversation_id": "rev-c"})
+                seen_resumes.append(kwargs.get("resume_conversation_id"))
+                if len(seen_resumes) == 1:
+                    return (
+                        3,
+                        "crash before turn",
+                        5.0,
+                        {"conversation_id": "conv-fresh-1", "num_turns": 0, "usage": {"input_tokens": 943540}},
+                    )
+                return (
+                    0,
+                    "ok",
+                    10.0,
+                    {"conversation_id": "conv-fresh-2", "num_turns": 2, "usage": {"input_tokens": 120000}},
+                )
+
+            with (
+                mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file),
+                mock.patch.object(mp, "FEEDBACK_FILE", fb_file),
+                mock.patch.object(mp, "ROUND_FEEDBACK_DIR", rf_dir),
+                mock.patch.object(mp, "CONFIG_FILE", cfg_file),
+                mock.patch.object(mp, "snapshot_protected_files", return_value={}),
+                mock.patch.object(mp, "collect_cross_repo_diff", return_value="diff"),
+                mock.patch.object(mp, "run_agent", side_effect=fake_run_agent),
+                mock.patch.object(mp, "run_gate", return_value=(True, "ok", 1.0, "echo gate", {"rc": 0, "findings_count": 0})),
+            ):
+                status, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="readside-backend",
+                    profile_cfg=profile_cfg,
+                    stage_name="code",
+                    config=cfg,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+
+            self.assertEqual(status, "ok", err)
+            self.assertIsNone(seen_resumes[0], "Session exceeding cache ceiling must reset to fresh session")
+            rows = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            w_done = [r for r in rows if r.get("phase") == "worker" and r.get("event") == "done"]
+            self.assertEqual(w_done[0]["usage"]["input_tokens"], 0, "rc=3 zero-turn crash must not inflate usage delta")
+            self.assertEqual(w_done[1]["usage"]["input_tokens"], 120000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

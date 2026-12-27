@@ -574,6 +574,9 @@ function checkBuildSbtAlignment(binding) {
   checkVal(/val\s+hikariCpVersion\s*=\s*"([^"]+)"/, stack.hikariCp, "BINDING_HIKARI_VERSION_MISMATCH", "hikariCp");
   checkVal(/val\s+h2Version\s*=\s*"([^"]+)"/, stack.h2LocalFastProfile, "BINDING_H2_VERSION_MISMATCH", "h2LocalFastProfile");
   checkVal(/val\s+testcontainersVersion\s*=\s*"([^"]+)"/, stack.testcontainersPostgres, "BINDING_TESTCONTAINERS_VERSION_MISMATCH", "testcontainersPostgres");
+  if (stack.playFramework) {
+    checkVal(/val\s+playVersion\s*=\s*"([^"]+)"/, stack.playFramework, "BINDING_PLAY_VERSION_MISMATCH", "playFramework");
+  }
   if (/sqlite-jdbc/i.test(sbt)) {
     fail("BINDING_RETIRED_SQLITE_DEPENDENCY", "sqlite-jdbc MUST be removed from build.sbt (replaced by Akka Persistence/Projection JDBC over PostgreSQL/H2)");
   }

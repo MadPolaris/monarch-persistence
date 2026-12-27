@@ -3,6 +3,7 @@ ThisBuild / organizationName := "MadPolaris"
 ThisBuild / organizationHomepage := Some(url("https://github.com/MadPolaris"))
 ThisBuild / scalaVersion := "2.13.14"
 ThisBuild / versionScheme := Some("early-semver")
+ThisBuild / libraryDependencySchemes += "org.scala-lang.modules" %% "scala-xml" % VersionScheme.Always
 
 lazy val root = (project in file(".")).settings(name := "monarch-persistence")
 
@@ -54,6 +55,7 @@ val akkaProjectionVersion = "1.2.5"
 val postgresDriverVersion = "42.7.15"
 val hikariCpVersion = "5.1.0"
 val h2Version = "2.2.224"
+val playVersion = "2.8.19"
 val testcontainersVersion = "1.19.8"
 
 mimaPreviousArtifacts := Set("net.imadz" %% "monarch-persistence" % "0.2")
@@ -98,6 +100,7 @@ libraryDependencies ++= Seq(
   "org.postgresql" % "postgresql" % postgresDriverVersion,
   "com.zaxxer" % "HikariCP" % hikariCpVersion,
   "com.typesafe.play" %% "play-json" % "2.9.4",
+  "com.typesafe.play" %% "play-akka-http-server" % playVersion,
   "com.typesafe.akka" %% "akka-actor-testkit-typed" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-persistence-testkit" % akkaVersion % Test,
   "com.typesafe.akka" %% "akka-stream-testkit" % akkaVersion % Test,

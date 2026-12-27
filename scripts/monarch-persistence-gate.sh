@@ -449,8 +449,8 @@ run_grep_redlines() {
 }
 
 run_scala_hygiene() {
-  echo "=== Tier 0: Scala Hygiene Gate (21-Point Plain FP + R-21 + R-22 + P1 Layer Boundary) ==="
-  node scripts/scala-hygiene-gate.mjs
+  echo "=== Tier 0: Scala Hygiene Gate (21-Point Plain FP + R-21..R-27 + P1 Layer Boundary) ==="
+  node scripts/scala-hygiene-gate.mjs --test-root src/test/scala/net/imadz/monarch/persistence
 }
 
 run_scala_check_probes() {

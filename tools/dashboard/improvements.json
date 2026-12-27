@@ -1,90 +1,132 @@
 [
- {
-  "date": "2026-12-24",
-  "link": "specifier",
-  "problem": "维度对齐靠人工，规格锁定后回补成本高",
-  "fix": "R-14/R-15 + companionDimensions + Option A EARS 回补",
-  "expect": "维度缺口在 specify 暴露，code 返工↓",
-  "after": "W2b1-01"
- },
- {
-  "date": "2026-12-24",
-  "link": "specifier",
-  "problem": "维度投影丢失：SettleFeedback 漏 amount 维，TCK 与代码同源全绿",
-  "fix": "26 行维度覆盖表 + EARS 回补 + reviewer 不变量攻击",
-  "expect": "specify/code 良率↑，返工↓",
-  "after": "W2b1-02"
- },
- {
-  "date": "2026-12-24",
-  "link": "specifier",
-  "problem": "R-14 维度对齐晚于规格锁定，未回溯复查",
-  "fix": "specifier/reviewer prompt 增强，origin 标签",
-  "expect": "漏检在 specify 阶段暴露，不拖到 code",
-  "after": "W2b1-02"
- },
- {
-  "date": "2026-12-24",
-  "link": "ledger",
-  "problem": "slice→EARS 靠文件名猜，口径漂移",
-  "fix": "ears_files 账本 + 启动校验 (99719f7)",
-  "expect": "问题规模口径可信，min/rule 可横比",
-  "after": "W2b1-02"
- },
- {
-  "date": "2026-12-25",
-  "link": "gate",
-  "problem": "sbt-protoc 1.0.6 FIFO 死锁，tier2 gate 卡 30 分钟",
-  "fix": "升级 sbt-protoc 1.0.7，死锁已修 (7591aa0)",
-  "expect": "cycle↓，harden 不再多烧半小时",
-  "after": "W2b1-03"
- },
- {
-  "date": "2026-12-25",
-  "link": "gate",
-  "problem": "magic number / hard code 字符串 / 错误码散落无人拦",
-  "fix": "Scala static check suite + hygiene gate 已落地 (f09a23f)",
-  "expect": "良率↑，reviewer 少抓低级问题",
-  "after": "W2b1-03"
- },
- {
-  "date": "2026-12-24",
-  "link": "specifier",
-  "problem": "状态空间平铺，非法组合靠人肉排查",
-  "fix": "边车状态图分区 + verify-statechart 进 tier0，Z3 证明修 4 个跨 slice 缺陷 (20d5ade, ee26a44)",
-  "expect": "非法状态组合机器排除，specify 良率↑",
-  "after": "W2b2-00"
- },
- {
-  "date": "2026-12-24",
-  "link": "gate",
-  "problem": "维度分开查，组合×action 的洞查不出来",
-  "fix": "覆盖矩阵进 tier0 + probe suite 进 tier2/tier3 (2449e82, 0740d44)",
-  "expect": "gap/deadlock/crash 机器 fail-closed",
-  "after": "W2b2-00"
- },
- {
-  "date": "2026-12-24",
-  "link": "specifier",
-  "problem": "waitingJoinCount/activeBranchCount 无影子，矩阵靠假设放行",
-  "fix": "Lot 补影子字段 waitingJoinZero/activeBranchLe1，assumptions 29→27 (a3f0931)",
-  "expect": "假设↓，覆盖结论可信",
-  "after": "W2b2-00"
- },
- {
-  "date": "2026-12-24",
-  "link": "ledger",
-  "problem": "gate 只记整条结果，工具级成本/良率算不出来",
-  "fix": "Ring-5 per-step gate 记账 + reviewer findings_count + R-20 (a5cf536)",
-  "expect": "成本/周期/良率可按工具拆",
-  "after": "W2b2-00"
- },
- {
-  "date": "2026-12-24",
-  "link": "gate",
-  "problem": "端口/SQLite/SSE 等技术装配 EARS 表达不了，硬套规格",
-  "fix": "技术 Binding 门禁 + 路由/maxPageLimit 强制 (a5cf536, 16bb23b)",
-  "expect": "装配错误装配期暴露，不拖到运行期",
-  "after": "W2b2-00"
- }
+  {
+    "date": "2026-12-24",
+    "link": "specifier",
+    "problem": "维度对齐靠人工，规格锁定后回补成本高",
+    "fix": "R-14/R-15 + companionDimensions + Option A EARS 回补",
+    "expect": "维度缺口在 specify 暴露，code 返工↓",
+    "after": "W2b1-01"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "specifier",
+    "problem": "维度投影丢失：SettleFeedback 漏 amount 维，TCK 与代码同源全绿",
+    "fix": "26 行维度覆盖表 + EARS 回补 + reviewer 不变量攻击",
+    "expect": "specify/code 良率↑，返工↓",
+    "after": "W2b1-02"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "specifier",
+    "problem": "R-14 维度对齐晚于规格锁定，未回溯复查",
+    "fix": "specifier/reviewer prompt 增强，origin 标签",
+    "expect": "漏检在 specify 阶段暴露，不拖到 code",
+    "after": "W2b1-02"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "ledger",
+    "problem": "slice→EARS 靠文件名猜，口径漂移",
+    "fix": "ears_files 账本 + 启动校验 (99719f7)",
+    "expect": "问题规模口径可信，min/rule 可横比",
+    "after": "W2b1-02"
+  },
+  {
+    "date": "2026-12-25",
+    "link": "gate",
+    "problem": "sbt-protoc 1.0.6 FIFO 死锁，tier2 gate 卡 30 分钟",
+    "fix": "升级 sbt-protoc 1.0.7，死锁已修 (7591aa0)",
+    "expect": "cycle↓，harden 不再多烧半小时",
+    "after": "W2b1-03"
+  },
+  {
+    "date": "2026-12-25",
+    "link": "gate",
+    "problem": "magic number / hard code 字符串 / 错误码散落无人拦",
+    "fix": "Scala static check suite + hygiene gate 已落地 (f09a23f)",
+    "expect": "良率↑，reviewer 少抓低级问题",
+    "after": "W2b1-03"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "specifier",
+    "problem": "状态空间平铺，非法组合靠人肉排查",
+    "fix": "边车状态图分区 + verify-statechart 进 tier0，Z3 证明修 4 个跨 slice 缺陷 (20d5ade, ee26a44)",
+    "expect": "非法状态组合机器排除，specify 良率↑",
+    "after": "W2b2-00"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "gate",
+    "problem": "维度分开查，组合×action 的洞查不出来",
+    "fix": "覆盖矩阵进 tier0 + probe suite 进 tier2/tier3 (2449e82, 0740d44)",
+    "expect": "gap/deadlock/crash 机器 fail-closed",
+    "after": "W2b2-00"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "specifier",
+    "problem": "waitingJoinCount/activeBranchCount 无影子，矩阵靠假设放行",
+    "fix": "Lot 补影子字段 waitingJoinZero/activeBranchLe1，assumptions 29→27 (a3f0931)",
+    "expect": "假设↓，覆盖结论可信",
+    "after": "W2b2-00"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "ledger",
+    "problem": "gate 只记整条结果，工具级成本/良率算不出来",
+    "fix": "Ring-5 per-step gate 记账 + reviewer findings_count + R-20 (a5cf536)",
+    "expect": "成本/周期/良率可按工具拆",
+    "after": "W2b2-00"
+  },
+  {
+    "date": "2026-12-24",
+    "link": "gate",
+    "problem": "端口/SQLite/SSE 等技术装配 EARS 表达不了，硬套规格",
+    "fix": "技术 Binding 门禁 + 路由/maxPageLimit 强制 (a5cf536, 16bb23b)",
+    "expect": "装配错误装配期暴露，不拖到运行期",
+    "after": "W2b2-00"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "specifier",
+    "problem": "W2b2-01 前 10 次 code 失败（约 9h）因未先冻结框架选型与归属边界而手写 SQLite/Jackson，表明 W2b2-00 Binding 门禁尚不足以拦截范式级返工",
+    "fix": "落地 R-21..R-25 与 scripts/verify-wave2b2-binding.mjs(+560 LOC) 强制选型/金样登记，并固化至 AGENTS.md 与 .pipeline/prompts/specifier.md",
+    "expect": "yield(code reviewer approve率)↑，cost(tok/rule)↓（消除跨天框架推倒重来）"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "gate",
+    "problem": "W2b2-01 code 阶段 reviewer 通过率仅 1/14(7.1%)，9+ 次 REJECT 集中在 63 事件 Fold 与 I-1..I-10 跨聚合语义漂移（W2b1-03 hygiene 门禁已清零语法杂味但未覆盖语义一致性）",
+    "fix": "在 scripts/monarch-persistence-gate.sh (--tier2) 接入五聚合真实事件流 Write-to-Read 差分回归门禁，并在 ../metarch-truthsrc/lib/ears/ 增加身份预检先于 Halted 静态规则与 R-26",
+    "expect": "yield(code reviewer approve率)↑，cycle(min/rule)↓"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "specifier",
+    "problem": "W2b2-01 切至 Akka JDBC 后仍有 5 次 code REJECT 来自 PG READ COMMITTED 丢更新、非活跃槽写入、shadow 未追过 max(violationSeq) 切槽、prune 复活与 mgmtActor 未等 Terminated 竞态",
+    "fix": "在 ../metarch-truthsrc/lib/ears/ 补齐 shadowReplaySeq>=max(lastGlobalSeq,maxViolationGlobalSeq) 与非活跃槽守卫证明，并在 scripts/scala-hygiene-gate.mjs 增加 FOR UPDATE 静态检查",
+    "expect": "yield(code reviewer approve率)↑，数据库并发与切槽缺陷前移至 specify/tier0"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "pipeline",
+    "problem": "W2b2-01 单切片膨胀至 67 文件/31,153 行（ReadSideProjectionSpec 11,280 行），致使 --tier1 每次 7.2 分钟、harden --tier2 达 45.0 分钟（抵消 W2b1-03 cycle↓ 预期）并触发 6 次 20 分钟 worker 超时(rc=124)",
+    "fix": "在 .pipeline/prompts/slicer.md、AGENTS.md 与 scripts/scala-hygiene-gate.mjs 落地 R-27 切片与单 Spec(<=1,500 LOC) 预算，拆分 --tier1 快速单测与 --tier2 Testcontainers E2E",
+    "expect": "cycle(min/rule)↓，worker 超时率↓"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "gate",
+    "problem": "W2b2-01 harden Att3 mutation_gate 跑 16.4 分钟后因 5 个写侧实体 2 行 tag 改动拖入 ControlPlaneActorSpec 触发 SLF4J BASELINE_FAIL 失败",
+    "fix": "在 scripts/scala-mutation-gate.mjs 与 scripts/monarch-persistence-gate.sh 隔离 tag-only 跨聚合接线改动、过滤 SLF4J 初始化重放告警并输出精确 failure_kind=mutation_baseline_fail",
+    "expect": "cycle(min/rule)↓，harden gate 一次通过率↑"
+  },
+  {
+    "date": "2026-12-26",
+    "link": "ledger",
+    "problem": "W2b2-01 续跑会话(conv 21f08056)单次膨胀至 1.89M tok/23.8M cache 并触发 rc=3 崩溃与 943k tok 重复记账，且 6 次可见 REJECT 的 findings_count 均为 null（W2b2-00 a5cf536 记账预期未完全兑现）",
+    "fix": "在 monarch_pipeline.py 限制续跑缓存上限自动新开会话、修复 rc=3 增量清零，并在 .pipeline/prompts/code_reviewer.md 强制输出结构化 FINDINGS_COUNT",
+    "expect": "cost(tok/rule)↓，ledger 良率与单价指标可信度↑"
+  }
 ]

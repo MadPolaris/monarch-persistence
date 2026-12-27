@@ -62,6 +62,9 @@ const REAL_FINDING_PATTERNS = [
 
 function classifyFailure(rc, phase, output) {
   if (rc === 0) return null;
+  if (/MUTATION_BASELINE_FAIL|BASELINE_FAIL\t|Baseline test execution FAILED/i.test(output)) {
+    return "mutation_baseline_fail";
+  }
   if (TOOL_FAULT_RCS.has(rc)) return "tool_fault";
   for (const re of TOOL_FAULT_PATTERNS) {
     if (re.test(output)) return "tool_fault";

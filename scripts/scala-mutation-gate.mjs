@@ -131,6 +131,26 @@ function resolveGitBinary() {
   return "git";
 }
 
+function isTagOnlyWiringDiff(cwd, gitBin, gitRef, relFile) {
+  const diffRes = spawnSync(gitBin, ["diff", "-U0", gitRef, "--", relFile], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (diffRes.status !== 0 || !diffRes.stdout) return false;
+  const changedLines = diffRes.stdout
+    .split(/\r?\n/)
+    .filter((ln) => (ln.startsWith("+") || ln.startsWith("-")) && !ln.startsWith("+++") && !ln.startsWith("---"))
+    .map((ln) => ln.slice(1).trim())
+    .filter((ln) => ln.length > 0 && !ln.startsWith("//") && !ln.startsWith("*") && !ln.startsWith("/*"));
+  if (changedLines.length === 0) return false;
+  return changedLines.every((ln) =>
+    /^(?:import\s+net\.imadz\.monarch\.persistence\.readside\.MonarchProjectionTags\b|\.withTagger\s*\(|MonarchProjectionTags\.|\)\s*$|\}\s*$)/.test(
+      ln
+    )
+  );
+}
+
 function discoverChangedTargetsSince(cwd, gitRef) {
   const gitBin = resolveGitBinary();
   const allProd = new Set(discoverProductionTargets(cwd));
@@ -145,7 +165,12 @@ function discoverChangedTargetsSince(cwd, gitRef) {
   }
   for (const line of (diffRes.stdout || "").split(/\r?\n/)) {
     const f = line.trim();
-    if (allProd.has(f)) changed.add(f);
+    if (!allProd.has(f)) continue;
+    if (isTagOnlyWiringDiff(cwd, gitBin, gitRef, f)) {
+      console.log(`[mutation-scope] Skipping tag-only cross-aggregate wiring file: ${f}`);
+      continue;
+    }
+    changed.add(f);
   }
   const untrackedRes = spawnSync(gitBin, ["ls-files", "--others", "--exclude-standard"], {
     cwd,
@@ -1012,7 +1037,7 @@ async function main() {
       const baselineSuites = relevantSuites.size > 0 ? Array.from(relevantSuites) : opts.suites;
       const baselineResp = await warmWorkers[0].request(`BASELINE\t${baselineSuites.join(",")}`);
       if (!baselineResp.startsWith("BASELINE_OK")) {
-        console.error(`Baseline test execution FAILED in warm JVM worker: ${baselineResp}`);
+        console.error(`FAIL [MUTATION_BASELINE_FAIL]: Baseline test execution FAILED in warm JVM worker: ${baselineResp}`);
         process.exit(1);
       }
 

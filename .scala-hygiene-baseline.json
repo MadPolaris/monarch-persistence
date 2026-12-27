@@ -176,6 +176,18 @@
     },
     "src/main/scala/net/imadz/monarch/persistence/workorder/WorkOrderState.scala": {
       "HYGIENE_MAGIC_NUMBER": 1
+    },
+    "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentHostSpec.scala": {
+      "HYGIENE_TEST_FILE_LOC_CAP": 1
+    },
+    "src/test/scala/net/imadz/monarch/persistence/lot/LotEntitySpec.scala": {
+      "HYGIENE_TEST_FILE_LOC_CAP": 1
+    },
+    "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideProjectionHardeningSpec.scala": {
+      "HYGIENE_TEST_FILE_LOC_CAP": 1
+    },
+    "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideProjectionSpec.scala": {
+      "HYGIENE_TEST_FILE_LOC_CAP": 1
     }
   }
 }

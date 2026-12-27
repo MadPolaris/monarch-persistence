@@ -409,7 +409,49 @@ results.push(
   )
 );
 
-// 14. R-25 Unregistered build.sbt Compile dependency negative probe (when KB binding exists)
+// 14. R-27 Slot Metadata FOR UPDATE & Handwritten Test File LOC Cap probes
+results.push(
+  runHygieneProbe(
+    "probe-R27-slot-meta-write-without-for-update-rejected",
+    "src/readside/BadSlotMetaStore.scala",
+    `package demo\nobject BadSlotMetaStore { val sql = "UPDATE monarch_rs_active_slot SET active_slot = ? WHERE pointer_id = ?" }\n`,
+    "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE"
+  )
+);
+{
+  const dir = mkTmp("monarch-probe-r27-testloc-");
+  try {
+    writeRel(dir, ".baseline.json", JSON.stringify({ schema: "scala-hygiene-baseline/v2", files: {} }));
+    writeRel(dir, "src/CleanMain.scala", `package demo\nobject CleanMain\n`);
+    writeRel(dir, "test/HugeNewSpec.scala", `package demo\nclass HugeNewSpec {\n${"  val x = 0\n".repeat(1505)}}\n`);
+    const res = spawnSync(
+      process.execPath,
+      [
+        hygieneScript,
+        "--root",
+        path.join(dir, "src"),
+        "--test-root",
+        path.join(dir, "test"),
+        "--baseline",
+        path.join(dir, ".baseline.json"),
+      ],
+      { cwd: dir, encoding: "utf8" }
+    );
+    const out = `${res.stdout}\n${res.stderr}`;
+    const ok = res.status !== 0 && out.includes("HYGIENE_TEST_FILE_LOC_CAP");
+    results.push({
+      name: "probe-R27-test-file-over-1500-loc-rejected",
+      ok,
+      detail: ok
+        ? "RED-AS-REQUIRED (HYGIENE_TEST_FILE_LOC_CAP)"
+        : `expected RED with HYGIENE_TEST_FILE_LOC_CAP, got rc=${res.status}: ${out.trim().slice(0, 200)}`,
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// 15. R-25 Unregistered build.sbt Compile dependency negative probe (when KB binding exists)
 if (fs.existsSync(bindingScript) && fs.existsSync(path.resolve(repoRoot, "../knowledge_base/monarch/slice_specs/wave_2b2/wave_2b2.runtime-binding.json"))) {
   const dir = mkTmp("monarch-probe-r25-");
   try {

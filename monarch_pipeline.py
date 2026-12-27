@@ -2551,7 +2551,8 @@ def run_stage(
         "guardrails": {str(p): sha256_file(p)[:12] for p in guardrail_paths},
     }
     resume_enabled = bool(config.get("agent", {}).get("resume_worker_sessions", True))
-    max_worker_resumes = int(config.get("agent", {}).get("max_worker_resumes", 1))
+    max_worker_resumes = int(config.get("agent", {}).get("max_worker_resumes", 0))
+    max_resume_cache_read_tokens = int(config.get("agent", {}).get("max_resume_cache_read_tokens", 8_000_000))
     worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
     worker_resume_counts: dict[str, int] = slice_obj.setdefault("worker_resume_counts", {})
     worker_session_usage: dict[str, dict[str, int]] = slice_obj.setdefault("worker_session_usage", {})
@@ -2645,12 +2646,21 @@ def run_stage(
         else:
             model = select_model(worker_models, attempt)
             prior_resumes = int(worker_resume_counts.get(stage_name, 0))
-            can_resume = resume_enabled and prior_resumes < max_worker_resumes
-            active_conv_id = worker_sessions.get(stage_name) if can_resume else None
-            if resume_enabled and worker_sessions.get(stage_name) and not can_resume:
+            saved_conv_id = worker_sessions.get(stage_name)
+            prior_cache_read = int((worker_session_usage.get(saved_conv_id) or {}).get("cache_read_tokens", 0)) if saved_conv_id else 0
+            cache_over_ceiling = (
+                max_resume_cache_read_tokens > 0 and prior_cache_read > max_resume_cache_read_tokens
+            )
+            can_resume = resume_enabled and prior_resumes < max_worker_resumes and not cache_over_ceiling
+            active_conv_id = saved_conv_id if can_resume else None
+            if resume_enabled and saved_conv_id and not can_resume:
+                reset_reason = (
+                    f"cache_read_tokens={prior_cache_read} > {max_resume_cache_read_tokens}"
+                    if cache_over_ceiling
+                    else f"{prior_resumes} resume(s) >= max_worker_resumes={max_worker_resumes}"
+                )
                 log(
-                    f"[{slice_obj['id']}:{stage_name}] Resetting worker session after {prior_resumes} resume(s) "
-                    f"(max_worker_resumes={max_worker_resumes}) to prevent context snowballing.",
+                    f"[{slice_obj['id']}:{stage_name}] Resetting worker session ({reset_reason}) to prevent context snowballing.",
                     "INFO",
                 )
                 worker_sessions.pop(stage_name, None)
@@ -2726,6 +2736,8 @@ def run_stage(
                 disk_prev = load_prior_audit_cumulative_usage(conv_id) if conv_id else None
                 prev_cum = merge_usage_watermarks(mem_prev, disk_prev)
                 delta_usage, next_cum = compute_delta_usage(w_meta["usage"], prev_cum)
+                if rc != 0 and w_meta.get("num_turns") == 0:
+                    delta_usage = {k: 0 for k in delta_usage}
                 if conv_id:
                     worker_session_usage[conv_id] = next_cum
                     if persist_cb and not dry_run:

@@ -45,6 +45,7 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_LAYER_BOUNDARY_VIOLATION",
   "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
   "HYGIENE_META_WATERMARK_AS_CURSOR",
+  "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
 ]);
 
 const RULES = [
@@ -62,18 +63,29 @@ const RULES = [
   "HYGIENE_LAYER_BOUNDARY_VIOLATION",
   "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
   "HYGIENE_META_WATERMARK_AS_CURSOR",
+  "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
   "HYGIENE_FILE_SIZE_LIMIT",
+  "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
   "HYGIENE_DOMAIN_REQUIRE_OR_THROW",
   "HYGIENE_OPTION_GUARD_EXISTS_FORALL",
 ];
 
 const MAX_FILE_LOC = 600;
+const DEFAULT_MAX_TEST_LOC = 1500;
 
 function parseArgs(argv) {
-  const args = { root: "src/main/scala", baseline: ".scala-hygiene-baseline.json", writeBaseline: null };
+  const args = {
+    root: "src/main/scala",
+    testRoot: null,
+    maxTestLoc: DEFAULT_MAX_TEST_LOC,
+    baseline: ".scala-hygiene-baseline.json",
+    writeBaseline: null,
+  };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--root" && argv[i + 1]) args.root = argv[++i];
+    else if (argv[i] === "--test-root" && argv[i + 1]) args.testRoot = argv[++i];
+    else if (argv[i] === "--max-test-loc" && argv[i + 1]) args.maxTestLoc = Number(argv[++i]) || DEFAULT_MAX_TEST_LOC;
     else if (argv[i] === "--baseline" && argv[i + 1]) args.baseline = argv[++i];
     else if (argv[i] === "--write-baseline" && argv[i + 1]) args.writeBaseline = argv[++i];
   }
@@ -177,10 +189,14 @@ const INFRA_IMPORT_RE = /^import\s+(?:java\.sql\.|javax\.sql\.|com\.zaxxer\.hika
 const EMBEDDED_SQL_DML_RE = /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+[a-zA-Z0-9_.]+\s+SET|DELETE\s+FROM)\b/i;
 const UNSAFE_PROD_DEFAULT_RE = /\bjdbcDialect\s*:\s*JdbcSqlDialect\s*=\s*JdbcSqlDialect\.H2\b|\bautoCreateTables\s*:\s*Boolean\s*=\s*true\b/;
 const META_WATERMARK_CURSOR_RE = /\b(?:pollAfter|eventsByTag|currentEventsByTag)\s*\([^)]*[A-Za-z0-9_]+\.lastGlobalSeq\b/;
+const READSIDE_STORE_SCHEMA_FILE_RE = /(?:Store|Schema)\.scala$/;
+const SLOT_META_WRITE_SQL_RE = /\b(?:UPDATE\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_(?:active_slot|projection_meta)|INSERT\s+INTO\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta)\b/i;
+const FOR_UPDATE_SERIALIZATION_RE = /\bFOR\s+UPDATE\b|\bloadActiveSlotForUpdate\b/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
-  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  const fullText = fs.readFileSync(filePath, "utf8");
+  const lines = fullText.split(/\r?\n/);
   const findings = [];
   let inBlock = false;
   const isConstPoolFile = CONST_FILE_RE.test(rel);
@@ -188,6 +204,21 @@ function scanFile(filePath, repoRoot) {
   const isSerializerFile = SERIALIZER_FILE_RE.test(rel);
   const isReadSideFile = rel.includes("/readside/");
   const isReadSideDomainFile = isReadSideFile && READSIDE_DOMAIN_FILE_RE.test(rel);
+
+  // R-27 (ZERO TOLERANCE): readside Store/Schema files mutating slot/meta tables MUST serialize via FOR UPDATE
+  if (
+    isReadSideFile &&
+    READSIDE_STORE_SCHEMA_FILE_RE.test(rel) &&
+    SLOT_META_WRITE_SQL_RE.test(fullText) &&
+    !FOR_UPDATE_SERIALIZATION_RE.test(fullText)
+  ) {
+    findings.push({
+      file: rel,
+      line: 1,
+      rule: "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
+      excerpt: "mutates monarch_rs_active_slot/monarch_rs_projection_meta without FOR UPDATE serialization",
+    });
+  }
 
   // Rule 15: Single file LOC <= 600
   if (lines.length > MAX_FILE_LOC) {
@@ -442,6 +473,25 @@ function main() {
   for (const f of files) {
     allFindings.push(...scanFile(f, repoRoot));
   }
+  let testFilesScanned = 0;
+  if (args.testRoot) {
+    const testFiles = walkScalaFiles(path.resolve(repoRoot, args.testRoot)).filter(
+      (f) => f.endsWith("Spec.scala") && !f.endsWith("EarsContractSpec.scala")
+    );
+    testFilesScanned = testFiles.length;
+    for (const tf of testFiles) {
+      const rel = path.relative(repoRoot, tf).replace(/\\/g, "/");
+      const loc = fs.readFileSync(tf, "utf8").split(/\r?\n/).length;
+      if (loc > args.maxTestLoc) {
+        allFindings.push({
+          file: rel,
+          line: loc,
+          rule: "HYGIENE_TEST_FILE_LOC_CAP",
+          excerpt: `handwritten spec has ${loc} LOC (limit ${args.maxTestLoc}; split by aggregate/concern per R-27)`,
+        });
+      }
+    }
+  }
   const counts = groupCounts(allFindings);
 
   const totals = Object.fromEntries(RULES.map((r) => [r, 0]));
@@ -483,7 +533,8 @@ function main() {
   const regressions = [];
   for (const [file, ruleMap] of Object.entries(counts)) {
     for (const [rule, cnt] of Object.entries(ruleMap)) {
-      const allowed = ZERO_TOLERANCE_RULES.has(rule) || file.includes("/readside/")
+      const isReadSideProd = file.includes("/readside/") && rule !== "HYGIENE_TEST_FILE_LOC_CAP";
+      const allowed = ZERO_TOLERANCE_RULES.has(rule) || isReadSideProd
         ? 0
         : (baseFiles[file] && baseFiles[file][rule]) || 0;
       if (cnt > allowed) {
@@ -505,7 +556,9 @@ function main() {
   }
 
   console.log(
-    `PASS [scala-hygiene-gate]: scanned ${files.length} files (0 regressions; totals: ` +
+    `PASS [scala-hygiene-gate]: scanned ${files.length} main files` +
+      (testFilesScanned > 0 ? ` + ${testFilesScanned} handwritten specs` : "") +
+      ` (0 regressions; totals: ` +
       RULES.map((r) => `${r}=${totals[r]}`).join(", ") +
       ")"
   );

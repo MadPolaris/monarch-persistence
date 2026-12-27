@@ -422,11 +422,11 @@
       "harden"
     ],
     "title": "monarch-readside Akka Projection JDBC Engine, I-1..I-10 Invariant Validator & H2/PostgreSQL Store SPI (W2b2-T2 Core)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b2-00"
     ],
-    "slice_spec": "ReadSideProjection*Spec *JdbcReadSideStoreSpec *MonarchJdbcProjectionSpec *PostgresJdbcProjectionSpec",
+    "slice_spec": "ReadSideProjection*Spec *JdbcReadSideStoreSpec *MonarchJdbcProjectionSpec",
     "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSideProjection",
     "reqs": [
       "REQ-1.2",
@@ -483,16 +483,28 @@
     ],
     "ears_focus": "Akka Persistence JDBC 5.1.0 + Akka Projection JDBC 1.2.5 (exactlyOnce) over PostgreSQL 16 (production default, dual schema monarch_journal/monarch_readside, pre-provisioned migrations 001..004, HikariCP pool isolation) & H2 (MODE=PostgreSQL local/fast test profile); single Akka Sequence(ordering) watermark, sole production MonarchJdbcProjection.exactlyOnce path, 63-event pure fold, independent I-1..I-10 validator, ACID Blue-Green slot rebuild with honest servingStatus, real PostgreSQL 16 Testcontainers E2E + atomic rollback & Blue-Green negative probes.",
     "slice_start_sha": "5e0ab24",
-    "completed_stages": [],
-    "approved_gates": [],
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b2-01_ring5_attribution.md",
+    "round_feedback_count": 32,
+    "last_commit": "0e4b570",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-27T00:37:16.826949+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 approved: R-26/R-27 + pipeline anti-snowball + mutation scope + tier1 fast/slow split + Play 2.8.19 HTTP/SSE for W2b2-02"
+      }
+    ],
     "worker_sessions": {
-      "code": "21f08056-1ace-46d4-82ad-c52f490cc8de"
+      "code": "b2fbb185-a29d-4576-bdf2-88366bfbe832",
+      "harden": "a271159a-ffe5-492c-9769-f9a8c9188a72"
     },
     "worker_session_usage": {
       "f01e52d2-112a-461d-bfbd-574cfcbe1005": {
@@ -503,15 +515,37 @@
         "total_tokens": 978665
       },
       "21f08056-1ace-46d4-82ad-c52f490cc8de": {
-        "input_tokens": 194225,
-        "output_tokens": 15902,
-        "thinking_tokens": 9937,
-        "cache_read_tokens": 2449977,
-        "total_tokens": 210127
+        "input_tokens": 1901234,
+        "output_tokens": 195767,
+        "thinking_tokens": 68737,
+        "cache_read_tokens": 26267677,
+        "total_tokens": 2097001
+      },
+      "b2fbb185-a29d-4576-bdf2-88366bfbe832": {
+        "input_tokens": 213134,
+        "output_tokens": 25950,
+        "thinking_tokens": 12104,
+        "cache_read_tokens": 4315322,
+        "total_tokens": 239084
+      },
+      "da1e6f90-ca4e-4186-9eac-19fd999f14f3": {
+        "input_tokens": 596666,
+        "output_tokens": 112129,
+        "thinking_tokens": 25125,
+        "cache_read_tokens": 16417094,
+        "total_tokens": 708795
+      },
+      "a271159a-ffe5-492c-9769-f9a8c9188a72": {
+        "input_tokens": 105993,
+        "output_tokens": 5264,
+        "thinking_tokens": 3023,
+        "cache_read_tokens": 796602,
+        "total_tokens": 111257
       }
     },
     "worker_resume_counts": {
-      "code": 0
+      "code": 0,
+      "harden": 0
     }
   },
   {
@@ -527,7 +561,7 @@
     "depends_on": [
       "W2b2-01"
     ],
-    "slice_spec": "ReadSideHttp*Spec",
+    "slice_spec": "ReadSideHttp*Spec *ReadSideApi*Spec *MonarchReadSideBootstrapSpec",
     "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide",
     "reqs": [
       "REQ-1.2",
@@ -538,7 +572,14 @@
       "R-10",
       "R-15",
       "R-17",
-      "R-19"
+      "R-19",
+      "R-21",
+      "R-22",
+      "R-23",
+      "R-24",
+      "R-25",
+      "R-26",
+      "R-27"
     ],
     "ears_files": [
       "wave_2b2/readside_api_fdc_progress.ears",
@@ -550,9 +591,11 @@
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideSseHub.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideServer.scala",
-      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutesSpec.scala"
+      "src/main/scala/net/imadz/monarch/persistence/readside/MonarchReadSideBootstrap.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutesSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideApiContractTckDriversSpec.scala"
     ],
-    "ears_focus": "10+1 strictly read-only HTTP/SSE endpoints (zero write routes), MonitorReadOnly token authz isolation, SSE full-row patch + lastSeenSeq catch-up + snapshot-required gap + slow-client fallback without stalling projection, mandatory timeline filter, R-19 bounded HTTP executor & maxBodyBytes, co-located/standalone server bootstrap.",
+    "ears_focus": "Play Framework 2.8.19 (play-akka-http-server, AkkaHttpServer.fromRouterWithComponents, play.api.routing.sird GET-only Router with 405 on non-GET, play.api.libs.EventSource native SSE + play-json macro Json.format, golden exemplar ../playAkkaCQRS, ZERO com.sun.net.httpserver): 10+1 strictly read-only endpoints, MonitorReadOnly bearer authz isolation (401/403), SSE full-row patch + Last-Event-ID/lastSeenSeq catch-up + snapshot-required gap + slow-client fallback without stalling projection, mandatory timeline filter, FDC progress sampler placeholder, and production MonarchReadSideBootstrap wiring MonarchJdbcProjection.exactlyOnce + recoverOnStartup + ReadSideServer cleanly. Wire all 4 locked ReadSideApi*EarsContractSpec drivers. Keep every prod file <= 600 LOC and every handwritten spec <= 1,500 LOC (R-27).",
     "slice_start_sha": null,
     "completed_stages": [],
     "approved_gates": [],

@@ -5,6 +5,8 @@
     "$comment": "Verified empirically against local /Users/zhongdj/.local/bin/agy: piped stdin without `-p` enters non-interactive print mode; `--output-format json` returns `conversation_id` + exact token/cache `usage`, and `--resume <conversation_id>` continues per-stage Worker sessions with ~74% prefix cache hit while Reviewers ALWAYS stay fresh (never resumed).",
     "output_format": "json",
     "resume_worker_sessions": true,
+    "max_worker_resumes": 0,
+    "max_resume_cache_read_tokens": 8000000,
     "worker_command_template": [
       "agy",
       "--model",
