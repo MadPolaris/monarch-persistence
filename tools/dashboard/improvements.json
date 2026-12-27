@@ -92,46 +92,52 @@
     "link": "specifier",
     "problem": "W2b2-01 前 10 次 code 失败（约 9h）因未先冻结框架选型与归属边界而手写 SQLite/Jackson，表明 W2b2-00 Binding 门禁尚不足以拦截范式级返工",
     "fix": "落地 R-21..R-25 与 scripts/verify-wave2b2-binding.mjs(+560 LOC) 强制选型/金样登记，并固化至 AGENTS.md 与 .pipeline/prompts/specifier.md",
-    "expect": "yield(code reviewer approve率)↑，cost(tok/rule)↓（消除跨天框架推倒重来）"
+    "expect": "yield(code reviewer approve率)↑，cost(tok/rule)↓（消除跨天框架推倒重来）",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-26",
     "link": "gate",
     "problem": "W2b2-01 code 阶段 reviewer 通过率仅 1/14(7.1%)，9+ 次 REJECT 集中在 63 事件 Fold 与 I-1..I-10 跨聚合语义漂移（W2b1-03 hygiene 门禁已清零语法杂味但未覆盖语义一致性）",
     "fix": "在 scripts/monarch-persistence-gate.sh (--tier2) 接入五聚合真实事件流 Write-to-Read 差分回归门禁，并在 ../metarch-truthsrc/lib/ears/ 增加身份预检先于 Halted 静态规则与 R-26",
-    "expect": "yield(code reviewer approve率)↑，cycle(min/rule)↓"
+    "expect": "yield(code reviewer approve率)↑，cycle(min/rule)↓",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-26",
     "link": "specifier",
     "problem": "W2b2-01 切至 Akka JDBC 后仍有 5 次 code REJECT 来自 PG READ COMMITTED 丢更新、非活跃槽写入、shadow 未追过 max(violationSeq) 切槽、prune 复活与 mgmtActor 未等 Terminated 竞态",
     "fix": "在 ../metarch-truthsrc/lib/ears/ 补齐 shadowReplaySeq>=max(lastGlobalSeq,maxViolationGlobalSeq) 与非活跃槽守卫证明，并在 scripts/scala-hygiene-gate.mjs 增加 FOR UPDATE 静态检查",
-    "expect": "yield(code reviewer approve率)↑，数据库并发与切槽缺陷前移至 specify/tier0"
+    "expect": "yield(code reviewer approve率)↑，数据库并发与切槽缺陷前移至 specify/tier0",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-26",
     "link": "pipeline",
     "problem": "W2b2-01 单切片膨胀至 67 文件/31,153 行（ReadSideProjectionSpec 11,280 行），致使 --tier1 每次 7.2 分钟、harden --tier2 达 45.0 分钟（抵消 W2b1-03 cycle↓ 预期）并触发 6 次 20 分钟 worker 超时(rc=124)",
     "fix": "在 .pipeline/prompts/slicer.md、AGENTS.md 与 scripts/scala-hygiene-gate.mjs 落地 R-27 切片与单 Spec(<=1,500 LOC) 预算，拆分 --tier1 快速单测与 --tier2 Testcontainers E2E",
-    "expect": "cycle(min/rule)↓，worker 超时率↓"
+    "expect": "cycle(min/rule)↓，worker 超时率↓",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-26",
     "link": "gate",
     "problem": "W2b2-01 harden Att3 mutation_gate 跑 16.4 分钟后因 5 个写侧实体 2 行 tag 改动拖入 ControlPlaneActorSpec 触发 SLF4J BASELINE_FAIL 失败",
     "fix": "在 scripts/scala-mutation-gate.mjs 与 scripts/monarch-persistence-gate.sh 隔离 tag-only 跨聚合接线改动、过滤 SLF4J 初始化重放告警并输出精确 failure_kind=mutation_baseline_fail",
-    "expect": "cycle(min/rule)↓，harden gate 一次通过率↑"
+    "expect": "cycle(min/rule)↓，harden gate 一次通过率↑",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-26",
     "link": "ledger",
     "problem": "W2b2-01 续跑会话(conv 21f08056)单次膨胀至 1.89M tok/23.8M cache 并触发 rc=3 崩溃与 943k tok 重复记账，且 6 次可见 REJECT 的 findings_count 均为 null（W2b2-00 a5cf536 记账预期未完全兑现）",
     "fix": "在 monarch_pipeline.py 限制续跑缓存上限自动新开会话、修复 rc=3 增量清零，并在 .pipeline/prompts/code_reviewer.md 强制输出结构化 FINDINGS_COUNT",
-    "expect": "cost(tok/rule)↓，ledger 良率与单价指标可信度↑"
+    "expect": "cost(tok/rule)↓，ledger 良率与单价指标可信度↑",
+    "after": "W2b2-01"
   },
   {
     "date": "2026-12-27",
-    "link": "architecture",
+    "link": "specifier",
     "problem": "W2b2-01/W2b2-02 读侧蓝绿双槽（BlueGreenSlot/monarch_rs_active_slot）在无需零停机重建的观测面上引入 575+ 行过渡工程与复杂切槽边界",
     "fix": "按 Barry 2026-12-27 拍板全链路精简为单槽 + 官方 Akka ProjectionManagement.clearOffset 重放重建（711f25c, 00bd69d），API 如实暴露 Rebuilding/Replay 与空快照并在 verify-wave2b2-binding.mjs 永久禁用双槽残留",
     "expect": "readside 生产 LOC 与并发状态空间显著收缩，单槽重建 2x 幂等在 H2 与真 PG 16 全绿",

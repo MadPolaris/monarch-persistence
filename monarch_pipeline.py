@@ -3121,6 +3121,8 @@ def run_ring5_retrospective(
 
     try:
         new_improvements = extract_retro_improvements(retro_out)
+        for entry in new_improvements:
+            entry.setdefault("after", slice_obj["id"])
         added = append_improvements_entries(new_improvements, dry_run=dry_run)
         if added > 0:
             if dry_run:
