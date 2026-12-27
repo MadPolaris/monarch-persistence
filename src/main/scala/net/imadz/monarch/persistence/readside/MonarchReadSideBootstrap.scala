@@ -448,27 +448,29 @@ object MonarchReadSideBootstrap {
         Behaviors.same
       }
 
+  private def syncLifecycleHealth(
+      queryStore: JdbcReadSideStore,
+      server: ReadSideServer
+  ): Boolean =
+    queryStore.servingStatus() match {
+      case Right(status) =>
+        val (health, rebuilding) = status.lifecycle match {
+          case ProjectionLifecycle.Halted(_) => (ProjectionHealthState.Halted, false)
+          case ProjectionLifecycle.Rebuilding(_, _, _) => (ProjectionHealthState.Lagging, true)
+          case ProjectionLifecycle.Running => (ProjectionHealthState.Healthy, false)
+        }
+        val _ = server.syncProjectionHealth(health)
+        rebuilding
+      case Left(_) => false
+    }
+
   private[readside] def publishCommittedPatch(
       queryStore: JdbcReadSideStore,
       sseHub: ReadSideSseHub,
       server: ReadSideServer,
       env: ProjectionEnvelope
-  ): Unit = {
-    val isRebuilding = queryStore.servingStatus() match {
-      case Right(status) =>
-        val health = status.lifecycle match {
-          case ProjectionLifecycle.Halted(_) => ProjectionHealthState.Halted
-          case ProjectionLifecycle.Rebuilding(_, _, _) => ProjectionHealthState.Lagging
-          case ProjectionLifecycle.Running => ProjectionHealthState.Healthy
-        }
-        val _ = server.syncProjectionHealth(health)
-        status.lifecycle match {
-          case ProjectionLifecycle.Rebuilding(_, _, _) => true
-          case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) => false
-        }
-      case Left(_) => false
-    }
-    if (isRebuilding) {
+  ): Unit =
+    if (syncLifecycleHealth(queryStore, server)) {
       sseHub.recordUnbufferedSeq(env.globalSeq)
     } else {
       resolveRowPatch(queryStore, env) match {
@@ -476,7 +478,6 @@ object MonarchReadSideBootstrap {
         case None => sseHub.recordUnbufferedSeq(env.globalSeq)
       }
     }
-  }
 
   private[readside] def resolveRowPatch(
       queryStore: JdbcReadSideStore,
