@@ -12,3 +12,8 @@ project/project/
 .pipeline/slice_packet.md
 __pycache__/
 *.pyc
+monitor-ui/node_modules/
+monitor-ui/dist/
+monitor-ui/test-results/
+monitor-ui/playwright-report/
+monitor-ui/.vite/

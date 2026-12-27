@@ -500,11 +500,48 @@ run_scala_static_suite() {
   sbt -batch "compile; scapegoat; Compile / scalafix --check; scalafmtCheckAll"
 }
 
+run_ts_hygiene() {
+  if [[ ! -f "monitor-ui/scripts/ts-hygiene-gate.mjs" ]]; then
+    echo "SKIP [ts-hygiene]: monitor-ui/scripts/ts-hygiene-gate.mjs not present"
+    return 0
+  fi
+  echo "=== Tier 0: TypeScript Hygiene Gate (R-30: 15 Zero-Tolerance Rules) ==="
+  node monitor-ui/scripts/ts-hygiene-gate.mjs --root monitor-ui
+}
+
+run_ts_eslint_and_probes() {
+  if [[ ! -f "monitor-ui/package.json" ]]; then
+    echo "SKIP [ts-lint]: monitor-ui/package.json not present"
+    return 0
+  fi
+  local ts_src_count
+  ts_src_count="$(find monitor-ui/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ ! -x "monitor-ui/node_modules/.bin/eslint" ]]; then
+    if [[ "${ts_src_count}" != "0" ]]; then
+      echo "FAIL [ts-lint]: ${ts_src_count} TS source file(s) exist under monitor-ui/src but monitor-ui/node_modules is not installed (run npm --prefix monitor-ui install)" >&2
+      exit 1
+    fi
+    echo "SKIP [ts-lint]: monitor-ui/node_modules not installed and 0 TS source files yet"
+    return 0
+  fi
+  echo "=== Tier 0: TypeScript Lint Negative Probes (R-30 Fence-Verifies-Fence) ==="
+  node monitor-ui/scripts/verify-ts-lint-probes.mjs
+  if [[ "${ts_src_count}" != "0" ]]; then
+    echo "=== Tier 0: TypeScript Strict Typecheck & ESLint (R-30: ${ts_src_count} file(s)) ==="
+    npm --prefix monitor-ui run typecheck
+    npm --prefix monitor-ui run lint:eslint
+  else
+    echo "PASS [ts-lint]: 0 TS source files yet (eslint & tsc armed for first file)"
+  fi
+}
+
 run_tier0() {
   record_step "grep_redlines" run_grep_redlines
   record_step "journal_protobuf_gate" run_journal_protobuf_gate
   record_step "scala_hygiene" run_scala_hygiene
   record_step "scala_check_probes" run_scala_check_probes
+  record_step "ts_hygiene" run_ts_hygiene
+  record_step "ts_eslint_and_probes" run_ts_eslint_and_probes
   record_step "guardrail_ssot_check" run_guardrail_ssot_check
   if [[ "${SPEC_LOCK}" != "true" ]]; then
     record_step "scala_static_suite" run_scala_static_suite
@@ -524,8 +561,23 @@ run_tier1_sbt_test() {
   fi
 }
 
+run_ts_test_and_build() {
+  if [[ ! -f "monitor-ui/package.json" ]]; then
+    return 0
+  fi
+  local ts_src_count
+  ts_src_count="$(find monitor-ui/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "${ts_src_count}" == "0" ]]; then
+    return 0
+  fi
+  echo "=== Monitor UI Unit Tests & Production Build (Vitest + Vite) ==="
+  npm --prefix monitor-ui run test
+  npm --prefix monitor-ui run build
+}
+
 run_tier1() {
   run_tier0
+  record_step "ts_test_and_build" run_ts_test_and_build
   record_step "sbt_test_only" run_tier1_sbt_test
 }
 
@@ -687,12 +739,14 @@ case "${MODE}" in
       exit 2
     fi
     run_tier0
+    record_step "ts_test_and_build" run_ts_test_and_build
     run_coverage_matrix_probes_if_needed "diff"
     run_coverage_crap_clean_test_and_mima "v4-fast"
     run_mutation_gate --changed-since "${CHANGED_SINCE}"
     ;;
   --tier3)
     run_tier0
+    record_step "ts_test_and_build" run_ts_test_and_build
     run_coverage_matrix_probes_if_needed "always"
     run_coverage_crap_clean_test_and_mima "full"
     run_mutation_gate --full-cross-package

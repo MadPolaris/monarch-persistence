@@ -57,7 +57,9 @@ const REAL_FINDING_PATTERNS = [
   /found\s+[1-9]\d*\s+binary incompatibilit/i,
   /^\[error\]/m,
   /files? (?:are |must be )?not formatted/i,
-  /HYGIENE_[A-Z_]+/,
+  /(?:TS_)?HYGIENE_[A-Z_]+/,
+  /\berror TS\d+:/,
+  /\b\d+\s+problems?\s+\(\d+\s+errors?/,
 ];
 
 function classifyFailure(rc, phase, output) {

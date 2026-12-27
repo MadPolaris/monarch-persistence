@@ -1,0 +1,738 @@
+{
+  "scenarioId": "monarch-v04-isomorphic-replay-01",
+  "exportedAtMillis": 1700002200000,
+  "health": {
+    "projectedSeq": 482,
+    "journalHeadSeq": 482,
+    "lag": 0,
+    "lagMillis": 12,
+    "invariantStatus": "PASS",
+    "projectionPhase": "Running",
+    "projectionHealth": "Healthy",
+    "dataSourceMode": "Replay",
+    "violationCount": 0
+  },
+  "snapshot": {
+    "snapshotSeq": 482,
+    "projectionPhase": "Running",
+    "dataSourceMode": "Replay",
+    "workOrders": [
+      {
+        "identity": {
+          "workOrderId": "WO-1042",
+          "activationKey": "act-1042",
+          "paramFingerprint": "fp-1042-a",
+          "phase": "Active",
+          "totalRegisteredItemsKnown": true,
+          "totalRegisteredAmountKnown": true
+        },
+        "items": {
+          "totalRegisteredItems": 1420,
+          "scannedItems": 1402,
+          "unscannedItems": 18,
+          "dispatchedItems": 1400,
+          "businessRejectedItems": 2,
+          "completedItems": 960,
+          "failedItems": 18,
+          "uncertainHeldItems": 18,
+          "inFlightItems": 344,
+          "pendingBreakpointItems": 60
+        },
+        "amounts": {
+          "totalRegisteredAmountMinor": 1420000,
+          "scannedAmountMinor": 1402000,
+          "unscannedAmountMinor": 18000,
+          "dispatchedAmountMinor": 1400000,
+          "businessRejectedAmountMinor": 2000,
+          "completedAmountMinor": 960000,
+          "failedAmountMinor": 18000,
+          "uncertainHeldAmountMinor": 18000,
+          "inFlightAmountMinor": 344000,
+          "pendingBreakpointAmountMinor": 60000
+        },
+        "conwip": {
+          "conwipMaxInFlightItems": 450,
+          "conwipMaxInFlightBytes": 524288,
+          "conwipActiveWipBytes": 312000,
+          "feederCursorSortKey": "001402:lot-2215",
+          "feederCursorEpoch": 4,
+          "feederBlockedBy": "Conwip",
+          "updatedAtMillis": 1700002200000,
+          "lastGlobalSeq": 482
+        }
+      },
+      {
+        "identity": {
+          "workOrderId": "WO-1045",
+          "activationKey": "act-1045",
+          "paramFingerprint": "fp-1045-b",
+          "phase": "Active",
+          "totalRegisteredItemsKnown": true,
+          "totalRegisteredAmountKnown": true
+        },
+        "items": {
+          "totalRegisteredItems": 1100,
+          "scannedItems": 980,
+          "unscannedItems": 120,
+          "dispatchedItems": 970,
+          "businessRejectedItems": 10,
+          "completedItems": 680,
+          "failedItems": 9,
+          "uncertainHeldItems": 8,
+          "inFlightItems": 233,
+          "pendingBreakpointItems": 40
+        },
+        "amounts": {
+          "totalRegisteredAmountMinor": 1100000,
+          "scannedAmountMinor": 980000,
+          "unscannedAmountMinor": 120000,
+          "dispatchedAmountMinor": 970000,
+          "businessRejectedAmountMinor": 10000,
+          "completedAmountMinor": 680000,
+          "failedAmountMinor": 9000,
+          "uncertainHeldAmountMinor": 8000,
+          "inFlightAmountMinor": 233000,
+          "pendingBreakpointAmountMinor": 40000
+        },
+        "conwip": {
+          "conwipMaxInFlightItems": 320,
+          "conwipMaxInFlightBytes": 262144,
+          "conwipActiveWipBytes": 184000,
+          "feederCursorSortKey": "000980:lot-2207",
+          "feederCursorEpoch": 2,
+          "feederBlockedBy": "FirstAreaFull",
+          "updatedAtMillis": 1700002140000,
+          "lastGlobalSeq": 478
+        }
+      }
+    ],
+    "lots": [
+      {
+        "workOrderId": "WO-1042",
+        "originalLotId": "LOT-2201",
+        "lotId": "LOT-2201",
+        "lotPhase": "Held",
+        "counters": {
+          "totalItems": 500,
+          "totalAmountMinor": 500000,
+          "completedItems": 320,
+          "failedItems": 0,
+          "uncertainItems": 0,
+          "inFlightItems": 120,
+          "pendingBreakpointItems": 60,
+          "completedAmountMinor": 320000,
+          "failedAmountMinor": 0,
+          "uncertainAmountMinor": 0,
+          "inFlightAmountMinor": 120000,
+          "pendingBreakpointAmountMinor": 60000
+        },
+        "awaitingToken": true,
+        "activeHolds": [
+          {
+            "holdId": "HOLD-881",
+            "reasonCode": "BREAKPOINT",
+            "judgeId": "JDG-07",
+            "ruleVersion": "v12",
+            "isBreakpoint": true,
+            "createdAtMillis": 1700001120000
+          },
+          {
+            "holdId": "HOLD-870",
+            "reasonCode": "GATE_INV",
+            "judgeId": "JDG-03",
+            "ruleVersion": "v9",
+            "isBreakpoint": false,
+            "createdAtMillis": 1700001060000
+          }
+        ],
+        "activeNodes": ["NODE-A3"],
+        "activeProcessBatches": [
+          {
+            "processBatchId": "PB-771",
+            "nodeId": "NODE-A3",
+            "areaId": "AREA-01",
+            "itemCount": 120,
+            "amountMinor": 120000,
+            "executionTokenId": "TK-882A",
+            "isDecisionPoint": true,
+            "countsTowardConservation": true
+          }
+        ],
+        "pendingBreakpoints": [
+          {
+            "primaryHoldId": "HOLD-881",
+            "associatedHoldIds": ["HOLD-881"],
+            "ruleIds": ["BP_POL_04"],
+            "sourceNode": "NODE-A3",
+            "targetNode": "NODE-A4",
+            "itemCount": 60,
+            "amountMinor": 60000,
+            "countsTowardConservation": true,
+            "parkedAtMillis": 1700001120000,
+            "escalationState": "Remind15m"
+          }
+        ],
+        "historySummary": {
+          "NODE-A1": {
+            "nodeId": "NODE-A1",
+            "visitCount": 1,
+            "totalSucceededItems": 500,
+            "totalFailedItems": 0,
+            "totalUncertainItems": 0,
+            "firstEnteredAtMillis": 1700001001000,
+            "lastExitedAtMillis": 1700001060000
+          },
+          "NODE-A2": {
+            "nodeId": "NODE-A2",
+            "visitCount": 1,
+            "totalSucceededItems": 490,
+            "totalFailedItems": 0,
+            "totalUncertainItems": 10,
+            "firstEnteredAtMillis": 1700001061000,
+            "lastExitedAtMillis": 1700001115000
+          },
+          "NODE-A3": {
+            "nodeId": "NODE-A3",
+            "visitCount": 2,
+            "totalSucceededItems": 320,
+            "totalFailedItems": 0,
+            "totalUncertainItems": 0,
+            "firstEnteredAtMillis": 1700001116000,
+            "lastExitedAtMillis": 1700001175000
+          }
+        },
+        "updatedAtMillis": 1700002200000,
+        "lastGlobalSeq": 482
+      },
+      {
+        "workOrderId": "WO-1045",
+        "originalLotId": "LOT-2207",
+        "lotId": "LOT-2207",
+        "lotPhase": "Held",
+        "counters": {
+          "totalItems": 350,
+          "totalAmountMinor": 350000,
+          "completedItems": 245,
+          "failedItems": 5,
+          "uncertainItems": 0,
+          "inFlightItems": 60,
+          "pendingBreakpointItems": 40,
+          "completedAmountMinor": 245000,
+          "failedAmountMinor": 5000,
+          "uncertainAmountMinor": 0,
+          "inFlightAmountMinor": 60000,
+          "pendingBreakpointAmountMinor": 40000
+        },
+        "awaitingToken": false,
+        "activeHolds": [
+          {
+            "holdId": "HOLD-884",
+            "reasonCode": "BREAKPOINT",
+            "judgeId": "JDG-07",
+            "ruleVersion": "v12",
+            "isBreakpoint": true,
+            "createdAtMillis": 1699998300000
+          }
+        ],
+        "activeNodes": ["NODE-A5"],
+        "activeProcessBatches": [
+          {
+            "processBatchId": "PB-801",
+            "nodeId": "NODE-A5",
+            "areaId": "AREA-02",
+            "itemCount": 60,
+            "amountMinor": 60000,
+            "executionTokenId": "TK-901B",
+            "isDecisionPoint": false,
+            "countsTowardConservation": true
+          }
+        ],
+        "pendingBreakpoints": [
+          {
+            "primaryHoldId": "HOLD-884",
+            "associatedHoldIds": ["HOLD-884"],
+            "ruleIds": ["BP_POL_09"],
+            "sourceNode": "NODE-A5",
+            "targetNode": "NODE-A6",
+            "itemCount": 40,
+            "amountMinor": 40000,
+            "countsTowardConservation": true,
+            "parkedAtMillis": 1699998300000,
+            "escalationState": "Escalated60m"
+          }
+        ],
+        "historySummary": {
+          "NODE-A1": {
+            "nodeId": "NODE-A1",
+            "visitCount": 1,
+            "totalSucceededItems": 350,
+            "totalFailedItems": 0,
+            "totalUncertainItems": 0,
+            "firstEnteredAtMillis": 1700001002000,
+            "lastExitedAtMillis": 1700001045000
+          }
+        },
+        "updatedAtMillis": 1700002140000,
+        "lastGlobalSeq": 478
+      }
+    ],
+    "controlPlane": {
+      "singletonId": "control-plane",
+      "systemGeneration": 4892,
+      "workOrderGenerations": { "WO-1042": 4891, "WO-1045": 4891 },
+      "lotGenerations": { "LOT-2201": 4890, "LOT-2207": 4890 },
+      "areaGenerations": { "AREA-01": 4892, "AREA-02": 4890, "AREA-03": 4892 },
+      "activeBarrier": {
+        "scope": "system",
+        "targetGeneration": 4892,
+        "expectedAreas": ["AREA-01", "AREA-02", "AREA-03"],
+        "ackedAreas": ["AREA-01", "AREA-03"],
+        "phase": "Stuck",
+        "initiatedAtMillis": 1700001900000,
+        "stuckAtMillis": 1700001960000,
+        "operatorId": "OP-CTRL-01",
+        "reason": "scheduled-key-rotation"
+      },
+      "excludedAreas": [],
+      "maxIssuedExpiresAtMillis": { "system": 1700003100000 },
+      "issuedTokenAudits": [
+        {
+          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb924",
+          "issuerId": "CTRL-01",
+          "keyId": "key-v4",
+          "scopeSummary": "LOT-2201",
+          "generationsSummary": "G:4890",
+          "expiresAtMillis": 1700003100000,
+          "issuedAtMillis": 1700001600000,
+          "operatorId": "OP-CTRL-01",
+          "reason": "lot-dispatch-key"
+        }
+      ],
+      "breakpointRules": [
+        {
+          "ruleId": "BP_POL_04",
+          "workOrderId": "WO-1042",
+          "lotIds": ["LOT-2201"],
+          "targetNodes": ["NODE-A4"],
+          "judgeId": "JDG-07",
+          "ruleVersion": "v12",
+          "createdAtMillis": 1700001000000
+        },
+        {
+          "ruleId": "BP_POL_09",
+          "workOrderId": "WO-1045",
+          "lotIds": ["LOT-2207"],
+          "targetNodes": ["NODE-A6"],
+          "judgeId": "JDG-07",
+          "ruleVersion": "v12",
+          "createdAtMillis": 1700001000000
+        }
+      ],
+      "updatedAtMillis": 1700002200000,
+      "lastGlobalSeq": 482
+    },
+    "areas": [
+      {
+        "areaId": "AREA-01",
+        "maxItems": 600,
+        "maxBytes": 65536,
+        "maxBatchItems": 200,
+        "maxConcurrentBatches": 4,
+        "allocatedItems": 480,
+        "queuedItems": 140,
+        "inFlightItems": 340,
+        "usedBytes": 42000,
+        "queuedBatches": [
+          {
+            "processBatchId": "PB-771",
+            "workOrderId": "WO-1042",
+            "lotId": "LOT-2201",
+            "itemCount": 80,
+            "byteSize": 8000,
+            "originalLotId": "LOT-2201"
+          },
+          {
+            "processBatchId": "PB-772",
+            "workOrderId": "WO-1042",
+            "lotId": "LOT-2201",
+            "itemCount": 60,
+            "byteSize": 6000,
+            "originalLotId": "LOT-2201"
+          }
+        ],
+        "units": [
+          {
+            "equipmentId": "DEV-01",
+            "areaId": "AREA-01",
+            "executionState": "Running",
+            "occupancyPhase": "Occupied",
+            "activeAreaBatchId": "EAB-401",
+            "taskRunEpoch": 14,
+            "transitionEpoch": 2,
+            "heartbeatLost": false,
+            "verificationRequired": false,
+            "keepAliveAlert": false,
+            "pendingOutboxCount": 1,
+            "lastProvenanceAnchor": {
+              "equipmentId": "DEV-01",
+              "areaId": "AREA-01",
+              "equipmentAreaBatchId": "EAB-400",
+              "enteredAtMillis": 1700001010000,
+              "departedAtMillis": 1700001045000
+            }
+          },
+          {
+            "equipmentId": "DEV-02",
+            "areaId": "AREA-01",
+            "executionState": "Idle",
+            "occupancyPhase": "Available",
+            "taskRunEpoch": 9,
+            "transitionEpoch": 1,
+            "heartbeatLost": false,
+            "verificationRequired": false,
+            "keepAliveAlert": false,
+            "pendingOutboxCount": 0,
+            "lastProvenanceAnchor": {
+              "equipmentId": "DEV-02",
+              "areaId": "AREA-01",
+              "equipmentAreaBatchId": "EAB-398",
+              "enteredAtMillis": 1700001005000,
+              "departedAtMillis": 1700001032000
+            }
+          }
+        ],
+        "updatedAtMillis": 1700002200000,
+        "lastGlobalSeq": 482
+      },
+      {
+        "areaId": "AREA-02",
+        "maxItems": 400,
+        "maxBytes": 65536,
+        "maxBatchItems": 200,
+        "maxConcurrentBatches": 3,
+        "allocatedItems": 320,
+        "queuedItems": 200,
+        "inFlightItems": 120,
+        "usedBytes": 38000,
+        "queuedBatches": [
+          {
+            "processBatchId": "PB-801",
+            "workOrderId": "WO-1045",
+            "lotId": "LOT-2207",
+            "itemCount": 120,
+            "byteSize": 12000,
+            "originalLotId": "LOT-2207"
+          },
+          {
+            "processBatchId": "PB-802",
+            "workOrderId": "WO-1042",
+            "lotId": "LOT-2201",
+            "itemCount": 80,
+            "byteSize": 8000,
+            "originalLotId": "LOT-2201"
+          }
+        ],
+        "units": [
+          {
+            "equipmentId": "DEV-03",
+            "areaId": "AREA-02",
+            "executionState": "Paused",
+            "occupancyPhase": "PostConditioning",
+            "activeAreaBatchId": "EAB-389",
+            "taskRunEpoch": 11,
+            "transitionEpoch": 4,
+            "heartbeatLost": true,
+            "heartbeatLostReason": "HB_TIMEOUT_30S",
+            "verificationRequired": true,
+            "verificationReason": "PREPARE_DANGEROUS_VERIFY",
+            "keepAliveAlert": false,
+            "pendingOutboxCount": 1,
+            "lastProvenanceAnchor": {
+              "equipmentId": "DEV-03",
+              "areaId": "AREA-02",
+              "equipmentAreaBatchId": "EAB-388",
+              "enteredAtMillis": 1700001012000,
+              "departedAtMillis": 1700001055000
+            }
+          }
+        ],
+        "updatedAtMillis": 1700002140000,
+        "lastGlobalSeq": 481
+      },
+      {
+        "areaId": "AREA-03",
+        "maxItems": 200,
+        "maxBytes": 32768,
+        "maxBatchItems": 100,
+        "maxConcurrentBatches": 2,
+        "allocatedItems": 0,
+        "queuedItems": 0,
+        "inFlightItems": 0,
+        "usedBytes": 0,
+        "queuedBatches": [],
+        "units": [
+          {
+            "equipmentId": "DEV-04",
+            "areaId": "AREA-03",
+            "executionState": "Idle",
+            "occupancyPhase": "Available",
+            "taskRunEpoch": 3,
+            "transitionEpoch": 1,
+            "heartbeatLost": false,
+            "verificationRequired": false,
+            "keepAliveAlert": false,
+            "pendingOutboxCount": 0,
+            "lastProvenanceAnchor": {
+              "equipmentId": "DEV-04",
+              "areaId": "AREA-03",
+              "equipmentAreaBatchId": "EAB-310",
+              "enteredAtMillis": 1700001002000,
+              "departedAtMillis": 1700001014000
+            }
+          }
+        ],
+        "updatedAtMillis": 1700002080000,
+        "lastGlobalSeq": 470
+      }
+    ],
+    "violations": [],
+    "limit": 50,
+    "offset": 0
+  },
+  "controlPlane": {
+    "controlPlane": {
+      "singletonId": "control-plane",
+      "systemGeneration": 4892,
+      "workOrderGenerations": { "WO-1042": 4891, "WO-1045": 4891 },
+      "lotGenerations": { "LOT-2201": 4890, "LOT-2207": 4890 },
+      "areaGenerations": { "AREA-01": 4892, "AREA-02": 4890, "AREA-03": 4892 },
+      "activeBarrier": {
+        "scope": "system",
+        "targetGeneration": 4892,
+        "expectedAreas": ["AREA-01", "AREA-02", "AREA-03"],
+        "ackedAreas": ["AREA-01", "AREA-03"],
+        "phase": "Stuck",
+        "initiatedAtMillis": 1700001900000,
+        "stuckAtMillis": 1700001960000,
+        "operatorId": "OP-CTRL-01",
+        "reason": "scheduled-key-rotation"
+      },
+      "excludedAreas": [],
+      "maxIssuedExpiresAtMillis": { "system": 1700003100000 },
+      "issuedTokenAudits": [
+        {
+          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb924",
+          "issuerId": "CTRL-01",
+          "keyId": "key-v4",
+          "scopeSummary": "LOT-2201",
+          "generationsSummary": "G:4890",
+          "expiresAtMillis": 1700003100000,
+          "issuedAtMillis": 1700001600000,
+          "operatorId": "OP-CTRL-01",
+          "reason": "lot-dispatch-key"
+        }
+      ],
+      "breakpointRules": [
+        {
+          "ruleId": "BP_POL_04",
+          "workOrderId": "WO-1042",
+          "lotIds": ["LOT-2201"],
+          "targetNodes": ["NODE-A4"],
+          "judgeId": "JDG-07",
+          "ruleVersion": "v12",
+          "createdAtMillis": 1700001000000
+        },
+        {
+          "ruleId": "BP_POL_09",
+          "workOrderId": "WO-1045",
+          "lotIds": ["LOT-2207"],
+          "targetNodes": ["NODE-A6"],
+          "judgeId": "JDG-07",
+          "ruleVersion": "v12",
+          "createdAtMillis": 1700001000000
+        }
+      ],
+      "updatedAtMillis": 1700002200000,
+      "lastGlobalSeq": 482
+    }
+  },
+  "branchesByLot": [
+    {
+      "originalLotId": "LOT-2201",
+      "edges": [
+        {
+          "edgeId": "edge-split-1",
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "edgeKind": "Split",
+          "fromIds": ["BR-ROOT"],
+          "toIds": ["BR-A", "BR-B", "BR-C"],
+          "forkId": "FORK-01",
+          "nodeId": "NODE-A2",
+          "itemCount": 500,
+          "amountMinor": 500000,
+          "countsTowardConservation": true,
+          "occurredAtMillis": 1700001120000,
+          "globalSeq": 460
+        },
+        {
+          "edgeId": "edge-group-1",
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "edgeKind": "GroupingLoad",
+          "fromIds": ["BR-B", "WO-1045"],
+          "toIds": ["EAB-401"],
+          "nodeId": "NODE-A3",
+          "areaId": "AREA-01",
+          "itemCount": 120,
+          "amountMinor": 120000,
+          "countsTowardConservation": true,
+          "occurredAtMillis": 1700001140000,
+          "globalSeq": 472
+        },
+        {
+          "edgeId": "edge-jw-1",
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "edgeKind": "JoinWait",
+          "fromIds": ["BR-B", "BR-C"],
+          "toIds": ["NODE-A4"],
+          "forkId": "FORK-01",
+          "nodeId": "NODE-A4",
+          "itemCount": 180,
+          "amountMinor": 180000,
+          "countsTowardConservation": true,
+          "occurredAtMillis": 1700001180000,
+          "globalSeq": 480
+        }
+      ],
+      "branches": [
+        {
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "branchId": "BR-A",
+          "executionTokenId": "TK-882A",
+          "parentBranchId": "BR-ROOT",
+          "forkId": "FORK-01",
+          "currentNodeId": "NODE-A3",
+          "status": "Completed",
+          "itemCount": 320,
+          "amountMinor": 320000,
+          "countsTowardConservation": true,
+          "updatedAtMillis": 1700001175000
+        },
+        {
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "branchId": "BR-B",
+          "executionTokenId": "TK-882A",
+          "parentBranchId": "BR-ROOT",
+          "forkId": "FORK-01",
+          "currentNodeId": "NODE-A3",
+          "status": "Active",
+          "itemCount": 120,
+          "amountMinor": 120000,
+          "countsTowardConservation": true,
+          "updatedAtMillis": 1700001180000
+        },
+        {
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "branchId": "BR-C",
+          "executionTokenId": "TK-882A",
+          "parentBranchId": "BR-ROOT",
+          "forkId": "FORK-01",
+          "currentNodeId": "NODE-A3",
+          "status": "Held",
+          "itemCount": 60,
+          "amountMinor": 60000,
+          "countsTowardConservation": true,
+          "updatedAtMillis": 1700001180000
+        },
+        {
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "branchId": "BR-SIDE",
+          "executionTokenId": "TK-882A",
+          "parentBranchId": "BR-ROOT",
+          "forkId": "FORK-01",
+          "currentNodeId": "NODE-A3",
+          "status": "Active",
+          "itemCount": 40,
+          "amountMinor": 40000,
+          "countsTowardConservation": false,
+          "updatedAtMillis": 1700001180000
+        }
+      ],
+      "limit": 50,
+      "offset": 0
+    }
+  ],
+  "timelinesByCorrelation": [
+    {
+      "correlationId": "corr-482",
+      "fromSeq": 1,
+      "limit": 50,
+      "entries": [
+        {
+          "globalSeq": 479,
+          "occurredAtMillis": 1700002080000,
+          "correlationId": "corr-482",
+          "lane": "PHYSICAL",
+          "aggregateType": "EquipmentHost",
+          "aggregateId": "DEV-01",
+          "eventType": "equipment.PrepareStarted.v1",
+          "summary": "DEV-01 LOADED LOT-2201 EAB-401",
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "lotId": "LOT-2201",
+          "equipmentId": "DEV-01",
+          "areaId": "AREA-01",
+          "equipmentAreaBatchId": "EAB-401"
+        },
+        {
+          "globalSeq": 480,
+          "occurredAtMillis": 1700002140000,
+          "correlationId": "corr-482",
+          "lane": "JUDGMENT",
+          "aggregateType": "Lot",
+          "aggregateId": "LOT-2201",
+          "eventType": "lot.LotHeld.v1",
+          "summary": "HOLD-870 GATE_INV JDG-03 RULE v9 (LATE JUDGMENT)",
+          "workOrderId": "WO-1042",
+          "originalLotId": "LOT-2201",
+          "lotId": "LOT-2201"
+        },
+        {
+          "globalSeq": 481,
+          "occurredAtMillis": 1700002170000,
+          "correlationId": "corr-482",
+          "lane": "PHYSICAL",
+          "aggregateType": "EquipmentHost",
+          "aggregateId": "DEV-03",
+          "eventType": "equipment.HeartbeatLostRecorded.v1",
+          "summary": "DEV-03 FAULT HB_LOST AREA-02",
+          "equipmentId": "DEV-03",
+          "areaId": "AREA-02"
+        },
+        {
+          "globalSeq": 482,
+          "occurredAtMillis": 1700002200000,
+          "correlationId": "corr-482",
+          "lane": "CONTROL",
+          "aggregateType": "ControlPlane",
+          "aggregateId": "control-plane",
+          "eventType": "controlplane.RotationMarkedStuck.v1",
+          "summary": "LOCK BARRIER 2/3 ACKS STUCK AT AREA-02",
+          "operatorId": "OP-CTRL-01",
+          "reason": "scheduled-key-rotation"
+        }
+      ]
+    }
+  ],
+  "violations": {
+    "limit": 50,
+    "offset": 0,
+    "violations": []
+  }
+}

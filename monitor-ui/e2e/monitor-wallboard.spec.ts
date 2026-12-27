@@ -1,0 +1,138 @@
+import { expect, test } from "@playwright/test";
+import demoFixture from "../src/protocol/demoReplayFixture.json" with { type: "json" };
+
+const VIEWPORT_4K = { width: 3840, height: 2160 };
+const VIEWPORT_1080P = { width: 1920, height: 1080 };
+const SHOT_DIR = "test-results/screenshots";
+
+test.describe("Monarch v0.4 4K & 1080p Real-Chromium Visual & Functional E2E (W2b2-T3/T4)", () => {
+  test("renders full 4-column wallboard at native 4K (3840x2160) with zero console/page errors and exact conservation values", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (err) => {
+      errors.push(err.message);
+    });
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        errors.push(msg.text());
+      }
+    });
+
+    await page.setViewportSize(VIEWPORT_4K);
+    await page.goto("/?ctrl=1");
+
+    // Verify adaptive scale is 1.6000 at native 4K (2400x1350 logical wallboard filling 3840x2160 100%)
+    await expect(page.getByTestId("adaptive-viewport-root")).toHaveAttribute("data-scale", "1.6000");
+    await expect(page.getByTestId("badge-replay")).toHaveText("◈ REPLAY @482");
+    await expect(page.getByTestId("badge-live")).toHaveCount(0);
+    await expect(page.getByTestId("conservation-delta")).toHaveText("d=0 / amt=0");
+    await expect(page.getByTestId("badge-invariant")).toHaveText("INVARIANT: PASS");
+    await expect(page.getByTestId("wo-conwip-WO-1042")).toHaveText("422/450");
+    await expect(page.getByTestId("areas-dev-header-count")).toHaveText("3 AREAS / 4 DEV");
+    await expect(page.getByTestId("area-waitrate-AREA-01")).toHaveText("WAIT RATE 29%");
+    await expect(page.getByTestId("l0-branch-summary")).toHaveText("BR 4 · LIVE 3 · TERM 1");
+    await expect(page.getByTestId("i10-conservation-footer")).toHaveText(
+      "I-10: LIVE (180) + TERM (320) = 500 / LOT TOTAL 500CONSERVATION OK"
+    );
+    await expect(page.getByTestId("timeline-lane-PHYSICAL")).toBeVisible();
+    await expect(page.getByTestId("timeline-lane-JUDGMENT")).toBeVisible();
+    await expect(page.getByTestId("timeline-lane-CONTROL")).toBeVisible();
+
+    await page.screenshot({
+      path: `${SHOT_DIR}/monarch_4k_replay_readonly.png`,
+      fullPage: false,
+    });
+
+    // Offline Replay-only mode disables RETURN TO LIVE so stale Replay rows never masquerade as LIVE (P1-1)
+    await expect(page.getByTestId("btn-toggle-source")).toBeDisabled();
+
+    // Verify real Live mode + Control Armed via mocked Play /monitor/* endpoints
+    const liveHealth = { ...demoFixture.health, dataSourceMode: "Live" };
+    const liveSnapshot = { ...demoFixture.snapshot, dataSourceMode: "Live" };
+    await page.route("**/monitor/**", async (route) => {
+      const url = route.request().url();
+      if (url.includes("/monitor/health")) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(liveHealth) });
+      } else if (url.includes("/monitor/snapshot")) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(liveSnapshot) });
+      } else if (url.includes("/monitor/violations")) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(demoFixture.violations) });
+      } else if (url.includes("/monitor/timeline")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(demoFixture.timelinesByCorrelation[0]),
+        });
+      } else if (url.includes("/branches")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(demoFixture.branchesByLot[0]),
+        });
+      } else if (url.includes("/monitor/stream")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream; charset=utf-8",
+          body: 'event: heartbeat\ndata: {"lastServedSeq":482,"observedAtMillis":1700002200000}\n\n',
+        });
+      } else {
+        await route.fulfill({ status: 404, body: "{}" });
+      }
+    });
+
+    await page.goto("/?token=e2e-read-token&ctrlToken=e2e-ctrl-token");
+    await expect(page.getByTestId("badge-live")).toHaveText("● LIVE");
+    await expect(page.getByTestId("badge-replay")).toHaveCount(0);
+    await expect(page.getByTestId("wo-conwip-WO-1042")).toHaveText("422/450");
+    await page.getByTestId("btn-toggle-control").click();
+    await expect(page.getByTestId("top-conservation-bar")).toHaveAttribute(
+      "data-authz-mode",
+      "Control"
+    );
+    await expect(page.getByTestId("btn-toggle-control")).toHaveText("CONTROL ARMED");
+
+    await page.screenshot({
+      path: `${SHOT_DIR}/monarch_4k_live_control_armed.png`,
+      fullPage: false,
+    });
+
+    // Mandatory audit check: Release without operatorId rejected with exact code
+    await page.getByTestId("btn-bp-release").click();
+    await expect(page.getByTestId("reject-banner")).toHaveText(
+      "REJECTED: UI_AUDIT_OPERATOR_REQUIRED"
+    );
+
+    expect(errors).toEqual([]);
+  });
+
+  test("scales smoothly at 1080p (1920x1080) in FIT mode (0.8000) and keeps left edge reachable in 4K 1:1 mode", async ({
+    page,
+  }) => {
+    await page.setViewportSize(VIEWPORT_1080P);
+    await page.goto("/");
+
+    await expect(page.getByTestId("adaptive-viewport-root")).toHaveAttribute("data-scale", "0.8000");
+    await expect(page.getByTestId("adaptive-viewport-root")).toHaveAttribute(
+      "data-scale-mode",
+      "fit"
+    );
+    await page.screenshot({
+      path: `${SHOT_DIR}/monarch_1080p_fit_scaled.png`,
+      fullPage: false,
+    });
+
+    // Toggle to 4K 1:1 native mode and verify left edge of TopConservationBar is NOT clipped (x >= 0)
+    await page.getByTestId("btn-scale-mode").click();
+    await expect(page.getByTestId("adaptive-viewport-root")).toHaveAttribute(
+      "data-scale-mode",
+      "native4k"
+    );
+    await expect(page.getByTestId("adaptive-viewport-root")).toHaveAttribute("data-scale", "1.0000");
+    const box = await page.getByTestId("badge-replay").boundingBox();
+    expect(box !== null).toBe(true);
+    if (box !== null) {
+      expect(box.x >= 0).toBe(true);
+    }
+  });
+});
