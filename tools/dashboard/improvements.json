@@ -150,5 +150,13 @@
     "fix": "单槽元数据改为 ON CONFLICT DO NOTHING + 原地 UPDATE（f5db13a）并在真 PG 16 补双 EPQ 探针；ReadSideServer 显式绑定 this.getClass.getClassLoader（0ee54b8）；提案下沉 R-28（禁删 FOR UPDATE 锁锚表）与 R-29（禁生产用 Environment.simple）",
     "expect": "消除 PG READ COMMITTED 并发丢状态与隔离 ClassLoader 启动故障，harden 变异门禁一次通过率↑",
     "after": "W2b2-02"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "gate",
+    "problem": "纯测试包（e2e/）在 --tier2 下因无对应 src/main/scala/.../e2e 目录，discover_changed_v4_packages 仅跑 e2e.*Spec 却用全仓 v0.4 生产目录做 Scoverage/CRAP 判定，触发误报",
+    "fix": "在 scripts/monarch-persistence-gate.sh 当变更包无对应生产目录时自动回退至全量 v0.4 测试套件，保证全仓覆盖率与 CRAP 门禁诚实闭环；同步落地双场景真 Akka Persistence E2E（银行 6 区 + Fab 刻蚀）与活体 I-1/慢 SSE 负例探针",
+    "expect": "纯 E2E / 探针切片 --tier2 一次通过率↑，全仓 v0.4 覆盖率（97.59%/94.97%）与真实 PG 16 回归零漏测",
+    "after": "W2b2-03"
   }
 ]
