@@ -716,12 +716,12 @@
       "harden"
     ],
     "title": "4K Monitoring & Control Unified Frontend (Segments A+B) + L0/L1 Split-Merge Timeline & UI Probes (W2b2-T3 + UI T4)",
-    "status": "pending",
+    "status": "awaiting_ring5_review",
     "depends_on": [
       "W2b2-03"
     ],
     "slice_spec": "monitor-ui",
-    "tier2_extra_args": "",
+    "tier2_extra_args": "--allow-empty",
     "reqs": [
       "REQ-1.2",
       "REQ-3.9",
@@ -732,7 +732,11 @@
     "anti_regression": [
       "F-13",
       "R-10",
-      "R-19"
+      "R-19",
+      "R-21",
+      "R-25",
+      "R-27",
+      "R-30"
     ],
     "ears_files": [
       "wave_2b2/monitor_ui_apply_projection_patch.ears",
@@ -742,23 +746,38 @@
     ],
     "target_files": [
       "monitor-ui/package.json",
+      "monitor-ui/eslint.config.js",
+      "monitor-ui/scripts/ts-hygiene-gate.mjs",
+      "monitor-ui/scripts/verify-ts-lint-probes.mjs",
       "monitor-ui/src/App.tsx",
-      "monitor-ui/src/state/monitorStore.ts",
+      "monitor-ui/src/state/monitorStateMachine.ts",
+      "monitor-ui/src/streams/monitorStore.ts",
+      "monitor-ui/src/streams/monitorStoreReducer.ts",
+      "monitor-ui/src/streams/monitorTransport.ts",
+      "monitor-ui/src/streams/monitorAuxHydration.ts",
+      "monitor-ui/src/streams/controlPlaneClient.ts",
       "monitor-ui/src/components/TopConservationBar.tsx",
-      "monitor-ui/src/components/WorkOrderPanel.tsx",
-      "monitor-ui/src/components/RouteAndControlPanel.tsx",
+      "monitor-ui/src/components/WorkOrderColumn.tsx",
+      "monitor-ui/src/components/RouteAndInspectorColumn.tsx",
+      "monitor-ui/src/components/HoldAndSplitMergeColumn.tsx",
       "monitor-ui/src/components/EquipmentAreasPanel.tsx",
+      "monitor-ui/src/components/ControlPlaneAndViolationsPanel.tsx",
       "monitor-ui/src/components/SplitMergeDrawer.tsx",
-      "monitor-ui/src/components/TimelineDrawer.tsx"
+      "monitor-ui/src/components/TimelineDrawer.tsx",
+      "src/test/scala/net/imadz/monarch/persistence/readside/MonitorUiContractTckDriversSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/e2e/Wave2b2LiveDemoMain.scala"
     ],
-    "ears_focus": "Standalone Monarch Monitor product frontend (completely independent from internal pipeline dashboard tools/dashboard/), built strictly from design mockup knowledge_base/monarch/monarch-monitor-4k-12areas-2026-12-23.html with responsive/adaptive scaling for 4K/1440p/1080p viewports; Vite+TS+React+Tailwind+Vitest+Playwright single-screen 4-module UI (segments A+B), 6 mandatory fixes (live I-1 d, LIVE|REPLAY mutual exclusion, DEV single-source, BATCH QTY > 0, CONWIP with pendingBreakpoint, HistorySummary same-source timestamps), 5 missing items (search/filter/pagination, projection honesty UI, InvariantViolationView, FDC placeholder, ReadOnly<->Control mode switch with separate authz & audit), L0 sparkline + L1 EVENT-ORDER/ITEMS split-merge drawer, zero business words scan = 0.",
-    "slice_start_sha": null,
-    "completed_stages": [],
+    "ears_focus": "Standalone Monarch Monitor product frontend (completely independent from internal pipeline dashboard tools/dashboard/), built strictly from design mockup knowledge_base/monarch/monarch-monitor-4k-12areas-2026-12-23.html with responsive/adaptive scaling for 4K/1440p/1080p viewports; Vite+TS+React+RxJS+Zod+Tailwind+Vitest+Playwright single-screen 4-module UI (segments A+B), 6 mandatory fixes (live I-1 d, LIVE|REPLAY mutual exclusion, DEV single-source, BATCH QTY > 0, CONWIP with pendingBreakpoint, HistorySummary same-source timestamps), 5 missing items (search/filter/pagination, projection honesty UI, InvariantViolationView, FDC placeholder, ReadOnly<->Control mode switch with separate authz & audit), L0 sparkline + L1 EVENT-ORDER/WALL-TIME split-merge drawer, 3-lane event timeline drawer, R-30 4-layer TS lint/hygiene gate (44/44 probes), real /monitor/* & /control/* wiring, and zero business words scan = 0.",
+    "slice_start_sha": "41e110e",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
     "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "pending_human_gate": "ring5_retro",
+    "retro_report": ".pipeline/retro/W2b2-04_ring5_attribution.md",
+    "round_feedback_count": 7,
+    "last_commit": "203c543",
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},

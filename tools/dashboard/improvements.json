@@ -158,5 +158,21 @@
     "fix": "在 scripts/monarch-persistence-gate.sh 当变更包无对应生产目录时自动回退至全量 v0.4 测试套件，保证全仓覆盖率与 CRAP 门禁诚实闭环；同步落地双场景真 Akka Persistence E2E（银行 6 区 + Fab 刻蚀）与活体 I-1/慢 SSE 负例探针",
     "expect": "纯 E2E / 探针切片 --tier2 一次通过率↑，全仓 v0.4 覆盖率（97.59%/94.97%）与真实 PG 16 回归零漏测",
     "after": "W2b2-03"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "gate",
+    "problem": "W2b2-04 前端 React+RxJS+TypeScript 代码库此前无对应 Scala R-01..R-29 的强类型、分层隔离、守恒禁钳制与零业务词静态护栏，易在 UI 组件层泄入 raw fetch/EventSource/.subscribe()/any/as",
+    "fix": "落地 R-30 四层 TypeScript 门禁（tsc --noEmit + eslint --max-warnings 0 + monitor-ui/scripts/ts-hygiene-gate.mjs + 44/44 红绿负例探针）并接入 scripts/monarch-persistence-gate.sh Tier 0 与 AGENTS.md/目录（203c543）",
+    "expect": "前端类型安全与分层边界在 Tier 0 毫秒级 fail-closed，阻断 UI 层逃逸与弱断言回归",
+    "after": "W2b2-04"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "specifier",
+    "problem": "RxJS 7 在 tap 中同步触发 sibling cancellation Subject 会先通过上游 takeUntil 终止流而吞掉 Rebuilding/disconnected 终止帧；且 LIVE->REPLAY 切换未同步关停 SSE 曾导致 UI_PATCH_MODE_MISMATCH，同时发现设备侧生命周期控制与 Area 计划维护（DrainArea）尚未在 EARS 在册",
+    "fix": "以 takeWhile(..., true) + finalize 替代 tap 互取消并补齐 monitorTransport.test.ts 回归探针；useMonitorSession 按 isLiveMode 严格启停 SSE 并打通真实 /control/* 与 /monitor/timeline?aggregateId 联调（203c543）；输出四层设备侧 EARS 核查报告（c03877e）留待独立切片从 Ring 0 补齐",
+    "expect": "LIVE/REPLAY/Rebuilding 切换零串流、零吞帧，后续设备控制与区域维护切片严格从 Ring 0 EARS 契约起步",
+    "after": "W2b2-04"
   }
 ]
