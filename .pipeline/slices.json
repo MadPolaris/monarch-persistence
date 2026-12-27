@@ -716,7 +716,7 @@
       "harden"
     ],
     "title": "4K Monitoring & Control Unified Frontend (Segments A+B) + L0/L1 Split-Merge Timeline & UI Probes (W2b2-T3 + UI T4)",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b2-03"
     ],
@@ -773,13 +773,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_retro",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b2-04_ring5_attribution.md",
     "round_feedback_count": 7,
     "last_commit": "203c543",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-27T17:19:42+00:00",
+        "gate": "ring5_retro",
+        "note": "W2b2-04 4K Monitoring & Control Unified UI (React+RxJS+TS), R-30 4-layer TS lint gate (44/44 probes) & TCK bridge (203c543, --tier2 330/330 PASS incl. PG16 & MiMa, Wave Stmt 95.96% / Branch 92.28%, Vitest 26/26, Playwright 2/2, 7 rounds Fresh Review APPROVE/0; equipment lifecycle EARS audit logged at c03877e) approved by Barry"
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   }
