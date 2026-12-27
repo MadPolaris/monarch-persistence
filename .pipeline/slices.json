@@ -557,7 +557,7 @@
       "harden"
     ],
     "title": "monarch-readside 10+1 Read-Only REST & SSE Observable API + Authz/Bootstrap Isolation (W2b2-T2 Protocol)",
-    "status": "in_progress",
+    "status": "awaiting_ring5_review",
     "depends_on": [
       "W2b2-01"
     ],
@@ -598,13 +598,14 @@
     "ears_focus": "Play Framework 2.8.19 (play-akka-http-server, AkkaHttpServer.fromRouterWithComponents, play.api.routing.sird GET-only Router with 405 on non-GET, play.api.libs.EventSource native SSE + play-json macro Json.format, golden exemplar ../playAkkaCQRS, ZERO com.sun.net.httpserver): 10+1 strictly read-only endpoints, MonitorReadOnly bearer authz isolation (401/403), SSE full-row patch + Last-Event-ID/lastSeenSeq catch-up + snapshot-required gap + slow-client fallback without stalling projection, mandatory timeline filter, FDC progress sampler placeholder, and production MonarchReadSideBootstrap wiring MonarchJdbcProjection.exactlyOnce + recoverOnStartup + ReadSideServer cleanly. Wire all 4 locked ReadSideApi*EarsContractSpec drivers. Keep every prod file <= 600 LOC and every handwritten spec <= 1,500 LOC (R-27).",
     "slice_start_sha": "606d6fc",
     "completed_stages": [
-      "code"
+      "code",
+      "harden"
     ],
     "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 2,
-    "last_commit": null,
+    "pending_human_gate": "ring5_retro",
+    "retro_report": ".pipeline/retro/W2b2-02_ring5_attribution.md",
+    "round_feedback_count": 3,
+    "last_commit": "0ee54b8",
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {

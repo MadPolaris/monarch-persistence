@@ -128,5 +128,21 @@
     "problem": "W2b2-01 续跑会话(conv 21f08056)单次膨胀至 1.89M tok/23.8M cache 并触发 rc=3 崩溃与 943k tok 重复记账，且 6 次可见 REJECT 的 findings_count 均为 null（W2b2-00 a5cf536 记账预期未完全兑现）",
     "fix": "在 monarch_pipeline.py 限制续跑缓存上限自动新开会话、修复 rc=3 增量清零，并在 .pipeline/prompts/code_reviewer.md 强制输出结构化 FINDINGS_COUNT",
     "expect": "cost(tok/rule)↓，ledger 良率与单价指标可信度↑"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "architecture",
+    "problem": "W2b2-01/W2b2-02 读侧蓝绿双槽（BlueGreenSlot/monarch_rs_active_slot）在无需零停机重建的观测面上引入 575+ 行过渡工程与复杂切槽边界",
+    "fix": "按 Barry 2026-12-27 拍板全链路精简为单槽 + 官方 Akka ProjectionManagement.clearOffset 重放重建（711f25c, 00bd69d），API 如实暴露 Rebuilding/Replay 与空快照并在 verify-wave2b2-binding.mjs 永久禁用双槽残留",
+    "expect": "readside 生产 LOC 与并发状态空间显著收缩，单槽重建 2x 幂等在 H2 与真 PG 16 全绿",
+    "after": "W2b2-02"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "gate",
+    "problem": "PG READ COMMITTED 下对 SELECT ... FOR UPDATE 锁锚行（monarch_rs_projection_meta）执行 DELETE+INSERT 会因 EvalPlanQual 跳过已删元组导致并发写者读到 None 丢失粘性 haltReason；且 Play Environment.simple 在隔离 ClassLoader 下找不到应用序列化器",
+    "fix": "单槽元数据改为 ON CONFLICT DO NOTHING + 原地 UPDATE（f5db13a）并在真 PG 16 补双 EPQ 探针；ReadSideServer 显式绑定 this.getClass.getClassLoader（0ee54b8）；提案下沉 R-28（禁删 FOR UPDATE 锁锚表）与 R-29（禁生产用 Environment.simple）",
+    "expect": "消除 PG READ COMMITTED 并发丢状态与隔离 ClassLoader 启动故障，harden 变异门禁一次通过率↑",
+    "after": "W2b2-02"
   }
 ]
