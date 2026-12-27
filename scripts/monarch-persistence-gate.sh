@@ -584,6 +584,9 @@ run_coverage_crap_clean_test_and_mima() {
       done
       if [[ ${#target_dirs[@]} -gt 0 ]]; then
         crap_targets="$(IFS=,; printf '%s' "${target_dirs[*]}")"
+      else
+        # Test-only v0.4 package change (e.g. e2e/): run all v0.4 suites so whole v0.4 CRAP/Scoverage remains valid
+        v4_patterns="$(collect_v4_test_patterns "")"
       fi
     fi
     if [[ -n "${v4_patterns}" ]]; then
@@ -592,7 +595,7 @@ run_coverage_crap_clean_test_and_mima() {
       # Guardrail-only commit before first v0.4 suite exists: run one fast non-JVM spec to verify toolchain + scoverage + MiMa
       test_cmd="testOnly net.imadz.monarch.persistence.EquipmentManagerSpec"
     else
-      echo "FAIL [--tier2]: 0 v0.4 test suites found under src/test/scala/net/imadz/monarch/persistence/{equipment,controlplane,workorder,lot,slice}. Pass --allow-empty for guardrail-only commits." >&2
+      echo "FAIL [--tier2]: 0 v0.4 test suites found under src/test/scala/net/imadz/monarch/persistence/{equipment,controlplane,workorder,lot,slice,readside,e2e}. Pass --allow-empty for guardrail-only commits." >&2
       exit 1
     fi
   fi
