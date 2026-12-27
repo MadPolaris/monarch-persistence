@@ -648,7 +648,7 @@
       "harden"
     ],
     "title": "Dual-Scenario Real Akka Persistence E2E (Bank 6-Area + Fab Etch) & Backend Positive/Negative Acceptance Probes (W2b2-T1 + Backend T4)",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b2-02"
     ],
@@ -689,13 +689,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_signoff",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b2-03_ring5_attribution.md",
     "round_feedback_count": 2,
     "last_commit": "8c39644",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-27T07:51:09.129424+00:00",
+        "gate": "ring5_retro",
+        "note": "W2b2-03 dual-scenario real Akka Persistence E2E (Bank 6-Area + Fab Etch) & Backend T4 probes (8c39644, --tier2 776/776 PASS incl. PG16 5/5, Wave Stmt 97.59% / Branch 94.97%, Re-Review APPROVE/0) approved by Barry"
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   },
