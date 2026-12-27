@@ -127,9 +127,6 @@ final class ReadSideHttpRoutes(
   private val queryHandler =
     new ReadSideQueryHandler(config, store, headProvider, fdcSampler, stateProvider, clockMillis)
 
-  private val SseContentTypeHeader: String = "text/event-stream; charset=utf-8"
-  private val SseGapEventLiteral: String = "snapshot-required"
-
   /** Builds the composable Play Framework 2.8.19 `Router` backed by `play.api.routing.sird`. */
   def router(
       actionBuilder: DefaultActionBuilder,
@@ -138,34 +135,33 @@ final class ReadSideHttpRoutes(
     val _ = bodyParsers
     val bounded = boundedBodyParser(config.maxBodyBytes)
     val rejectNoBody = BodyParser("monarch-reject-no-body")(_ => Accumulator.done(Right(())))
-    Router.from {
-      case rh if rh.method.toUpperCase != ReadSideApiConstants.MethodGet =>
-        actionBuilder(rejectNoBody)(_ => handleNonGet())
-      case GET(p"/monitor/health") =>
-        actionBuilder.async(bounded)(req => Future(handleHealth(req)))
-      case GET(p"/monitor/snapshot") =>
-        actionBuilder.async(bounded)(req => Future(handleSnapshot(req)))
-      case GET(p"/monitor/stream") =>
-        actionBuilder.async(bounded)(req => Future(handleSseStream(req)))
-      case GET(p"/monitor/work-orders/$id") =>
-        actionBuilder.async(bounded)(req => Future(handleWorkOrderById(req, id)))
-      case GET(p"/monitor/lots/$id/branches") =>
-        actionBuilder.async(bounded)(req => Future(handleLotBranches(req, id)))
-      case GET(p"/monitor/lots/$id") =>
-        actionBuilder.async(bounded)(req => Future(handleLotById(req, id)))
-      case GET(p"/monitor/areas/$id") =>
-        actionBuilder.async(bounded)(req => Future(handleAreaById(req, id)))
-      case GET(p"/monitor/control-plane") =>
-        actionBuilder.async(bounded)(req => Future(handleControlPlane(req)))
-      case GET(p"/monitor/timeline") =>
-        actionBuilder.async(bounded)(req => Future(handleTimeline(req)))
-      case GET(p"/monitor/violations") =>
-        actionBuilder.async(bounded)(req => Future(handleViolations(req)))
-      case GET(p"/monitor/equipment/$id/progress") =>
-        actionBuilder.async(bounded)(req => Future(handleEquipmentProgress(req, id)))
-      case GET(_) =>
-        actionBuilder.async(bounded)(req => Future(handleUnknownRoute(req)))
-    }
+    Router.from(globalRoutes(actionBuilder, bounded, rejectNoBody).orElse(entityRoutes(actionBuilder, bounded)))
+  }
+
+  private def globalRoutes(
+      ab: DefaultActionBuilder,
+      bounded: BodyParser[Either[RejectCode, Long]],
+      rejectNoBody: BodyParser[Unit]
+  )(implicit ec: ExecutionContext): Router.Routes = {
+    case rh if rh.method.toUpperCase != ReadSideApiConstants.MethodGet => ab(rejectNoBody)(_ => handleNonGet())
+    case GET(p"/monitor/health") => ab.async(bounded)(req => Future(handleHealth(req)))
+    case GET(p"/monitor/snapshot") => ab.async(bounded)(req => Future(handleSnapshot(req)))
+    case GET(p"/monitor/stream") => ab.async(bounded)(req => Future(handleSseStream(req)))
+    case GET(p"/monitor/control-plane") => ab.async(bounded)(req => Future(handleControlPlane(req)))
+    case GET(p"/monitor/timeline") => ab.async(bounded)(req => Future(handleTimeline(req)))
+    case GET(p"/monitor/violations") => ab.async(bounded)(req => Future(handleViolations(req)))
+  }
+
+  private def entityRoutes(
+      ab: DefaultActionBuilder,
+      bounded: BodyParser[Either[RejectCode, Long]]
+  )(implicit ec: ExecutionContext): Router.Routes = {
+    case GET(p"/monitor/work-orders/$id") => ab.async(bounded)(req => Future(handleWorkOrderById(req, id)))
+    case GET(p"/monitor/lots/$id/branches") => ab.async(bounded)(req => Future(handleLotBranches(req, id)))
+    case GET(p"/monitor/lots/$id") => ab.async(bounded)(req => Future(handleLotById(req, id)))
+    case GET(p"/monitor/areas/$id") => ab.async(bounded)(req => Future(handleAreaById(req, id)))
+    case GET(p"/monitor/equipment/$id/progress") => ab.async(bounded)(req => Future(handleEquipmentProgress(req, id)))
+    case GET(_) => ab.async(bounded)(req => Future(handleUnknownRoute(req)))
   }
 
   private def handleNonGet(): Result =
@@ -214,8 +210,11 @@ final class ReadSideHttpRoutes(
           case Right(subscription) =>
             Results.Ok
               .chunked(subscription.source)
-              .as(SseContentTypeHeader)
-              .withHeaders("Cache-Control" -> "no-cache", "X-Monarch-Sse-Gap-Event" -> SseGapEventLiteral)
+              .as(ReadSideApiConstants.SseContentType)
+              .withHeaders(
+                "Cache-Control" -> "no-cache",
+                "X-Monarch-Sse-Gap-Event" -> ReadSideApiConstants.SseEventSnapshotRequired
+              )
         }
     }
 

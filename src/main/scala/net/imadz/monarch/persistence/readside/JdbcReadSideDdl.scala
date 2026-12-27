@@ -6,36 +6,36 @@ import java.nio.charset.StandardCharsets
 import scala.util.{Try, Using}
 
 private[readside] sealed trait ReadSideTable {
-  def deleteBySlotSql: String
+  def deleteAllSql: String
 }
 
 private[readside] object ReadSideTable {
   case object ProjectionMeta extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_projection_meta WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_projection_meta"
   }
   case object WorkOrderViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_work_order_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_work_order_view"
   }
   case object LotViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_lot_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_lot_view"
   }
   case object ControlPlaneViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_control_plane_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_control_plane_view"
   }
   case object EquipmentAreaViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_equipment_area_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_equipment_area_view"
   }
   case object TimelineViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_timeline_view"
   }
   case object InvariantViolationViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_invariant_violation_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_invariant_violation_view"
   }
   case object SplitMergeEdgeTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_split_merge_edge WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_split_merge_edge"
   }
   case object BranchViewTable extends ReadSideTable {
-    val deleteBySlotSql: String = "DELETE FROM monarch_rs_branch_view WHERE slot_name = ?"
+    val deleteAllSql: String = "DELETE FROM monarch_rs_branch_view"
   }
 
   val NonTimeline: Vector[ReadSideTable] = Vector(
@@ -52,9 +52,9 @@ private[readside] object ReadSideTable {
   val All: Vector[ReadSideTable] = NonTimeline :+ TimelineViewTable
 }
 
-/** Classpath SQL DDL loader for `monarch_rs_*` read tables, `akka-persistence-jdbc` 5.1.0, and `akka-projection-jdbc`
-  * 1.2.5 (`R-21` / `R-23`). Keeps raw SQL schema files under `src/main/resources/sql/` with zero embedded DDL magic
-  * numbers in Scala code.
+/** Classpath SQL DDL loader for single-slot `monarch_rs_*` read tables, `akka-persistence-jdbc` 5.1.0, and
+  * `akka-projection-jdbc` 1.2.5 (`R-21` / `R-23`). Keeps raw SQL schema files under `src/main/resources/sql/` with zero
+  * embedded DDL magic numbers in Scala code.
   */
 private[readside] object JdbcReadSideDdl {
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)

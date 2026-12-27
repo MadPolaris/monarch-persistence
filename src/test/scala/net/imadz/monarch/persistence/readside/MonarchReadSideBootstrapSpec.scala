@@ -121,7 +121,6 @@ final class MonarchReadSideBootstrapSpec extends AnyFunSuite {
         assert(JdbcReadSideSchema.createAkkaPersistenceJdbcTablesIfNotExists(conn, JdbcSqlDialect.H2) == Right(()))
         assert(JdbcReadSideSchema.createAkkaProjectionJdbcTablesIfNotExists(conn) == Right(()))
         assert(JdbcReadSideSchema.createReadSideTablesIfNotExists(conn) == Right(()))
-        assert(JdbcReadSideSchema.ensureActiveSlotInitialized(conn) == Right(BlueGreenSlot.Blue))
       }
     finally ds.close()
   }
@@ -308,7 +307,6 @@ final class MonarchReadSideBootstrapSpec extends AnyFunSuite {
       try {
         val halted = ReadSideProjectionState(
           lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation),
-          activeSlot = BlueGreenSlot.Blue,
           journalCursor = JournalCursorStatus.Lagging,
           lastGlobalSeq = 7L,
           violations = Vector(
@@ -379,5 +377,123 @@ final class MonarchReadSideBootstrapSpec extends AnyFunSuite {
     // ActorSystem teardown without handle.stop() must still run PostStop cleanup and close both stores/pools
     assert(handle2.queryStore.servingStatus() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
     assert(handle2.projectionStore.servingStatus() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+  }
+
+  test(
+    "Single-slot rebuild E2E probes: honest Rebuilding/Replay API, exact journal parity & idempotent repeat rebuild"
+  ) {
+    val tmpDir = Files.createTempDirectory("monarch-rs-single-rebuild-")
+    val jdbcUrl =
+      s"jdbc:h2:file:${tmpDir.resolve("rebuild_db").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+    initAllTables(jdbcUrl)
+    val testKit = ActorTestKit(s"monarch-rs-reb-${UUID.randomUUID().toString}", buildH2Config(jdbcUrl))
+    try {
+      val woId = WorkOrderId("wo-reb-01")
+      val conwip = WorkOrderConwipLimit.create(100L, Some(4096L)).fold(e => fail(s"$e"), identity)
+      val retPolicy = ActivationRetentionPolicy.create(60000L).fold(e => fail(s"$e"), identity)
+      val woSettings = WorkOrderSettings.create(conwip, retPolicy, 50, 2).fold(e => fail(s"$e"), identity)
+      val woActor = testKit.spawn(
+        WorkOrderEntity(woId, woSettings, WorkOrderCallbacks(), () => Instant.ofEpochMilli(BaseTs)),
+        "wo-reb-01"
+      )
+      val replyProbe = testKit.createTestProbe[Either[RejectCode, WorkOrderActivationReply]]()
+      woActor ! WorkOrderCommand.ActivateWorkOrderCommand(
+        request = ActivationRequest(ActivationKey("act-reb-1"), woId, "fp-reb-1", None),
+        totalRegisteredItems = Some(80L),
+        totalRegisteredAmountMinor = Some(8000L),
+        replyTo = replyProbe.ref
+      )
+      assert(replyProbe.receiveMessage(10.seconds).map(_.view.workOrderId) == Right(woId))
+
+      // Run initial bootstrap to project event 1 and capture baseline authoritative full WorkOrderView
+      val h0 = MonarchReadSideBootstrap
+        .startFromJdbc(testKit.system, jdbcUrl, "sa", "", makeSettings(), makeApiConfig(), authenticator)
+        .fold(e => fail(s"$e"), identity)
+      val baselineWo: net.imadz.monarch.persistence.readside.WorkOrderView =
+        try {
+          val port = h0.boundPort.getOrElse(fail("Expected port"))
+          assert(
+            pollUntil(System.nanoTime() + 15.seconds.toNanos)(
+              getHttp(port, s"/monitor/work-orders/${woId.value}").statusCode() == 200
+            )
+          )
+          decode[WorkOrderDetailResponse](getHttp(port, s"/monitor/work-orders/${woId.value}").body())
+            .fold(e => fail(s"$e"), _.workOrder)
+        } finally h0.stop()
+
+      // Execute TWO CONSECUTIVE single-slot rebuild cycles (repeat rebuild idempotency probe!)
+      val rebuiltSnapshots = (1 to 2).map { cycle =>
+        val store = JdbcReadSideStore.openJdbc(jdbcUrl, "sa", "", makeSettings()).fold(e => fail(s"$e"), identity)
+        val server = ReadSideServer
+          .create(
+            makeApiConfig(),
+            store,
+            authenticator,
+            new ReadSideSseHub(makeApiConfig(), 0L, () => BaseTs),
+            clockMillis = () => BaseTs
+          )
+          .start()
+          .fold(e => fail(s"$e"), identity)
+        try {
+          // Step 1: beginRebuild clears single-slot tables and sets Rebuilding
+          assert(
+            store.beginRebuild(s"op-cycle-$cycle", s"single-slot-rebuild-$cycle").map(_.lifecycle) ==
+              Right(ProjectionLifecycle.Rebuilding(None, s"op-cycle-$cycle", s"single-slot-rebuild-$cycle"))
+          )
+          val port = server.boundPort.getOrElse(fail("Expected port"))
+          // Probe 1: During Rebuilding, BOTH /monitor/health & /monitor/snapshot report Rebuilding/Replay & empty views
+          val hReb =
+            decode[MonitorHealthResponse](getHttp(port, "/monitor/health").body()).fold(e => fail(s"$e"), identity)
+          assert(hReb.projectionPhase == ProjectionLifecycle.RebuildingPhaseName)
+          assert(hReb.dataSourceMode == ReadSideApiConstants.DataSourceModeReplay)
+          assert(hReb.projectedSeq == 0L)
+          val sReb =
+            decode[MonitorSnapshotResponse](getHttp(port, "/monitor/snapshot").body()).fold(e => fail(s"$e"), identity)
+          assert(sReb.projectionPhase == ProjectionLifecycle.RebuildingPhaseName)
+          assert(sReb.dataSourceMode == ReadSideApiConstants.DataSourceModeReplay)
+          assert(sReb.workOrders == Vector.empty)
+          assert(sReb.lots == Vector.empty)
+          assert(sReb.areas == Vector.empty)
+          assert(sReb.controlPlane == ControlPlaneView.Empty)
+          assert(sReb.violations == Vector.empty)
+
+          // Step 2: Official Akka ProjectionManagement.clearOffset resets offset cleanly with zero manual SQL
+          val cleared = scala.concurrent.Await.result(
+            MonarchJdbcProjection.clearStoppedOffset(testKit.system, store.dataSource),
+            10.seconds
+          )
+          assert(cleared == akka.Done)
+        } finally {
+          val _ = server.stop()
+          store.close()
+        }
+
+        // Step 3: Restart projection -> replays from seq 1 while in Rebuilding -> completeRebuild -> exact parity
+        val hReb = MonarchReadSideBootstrap
+          .startFromJdbc(testKit.system, jdbcUrl, "sa", "", makeSettings(), makeApiConfig(), authenticator)
+          .fold(e => fail(s"$e"), identity)
+        try {
+          assert(
+            pollUntil(System.nanoTime() + 15.seconds.toNanos)(
+              hReb.queryStore.servingStatus().map(_.lastGlobalSeq) == Right(baselineWo.lastGlobalSeq)
+            )
+          )
+          assert(hReb.projectionStore.verifyRebuildState() == Right(true))
+          assert(
+            hReb.projectionStore.completeRebuild(replayVerified = true).map(_.lifecycle) ==
+              Right(ProjectionLifecycle.Running)
+          )
+          val port = hReb.boundPort.getOrElse(fail("Expected port"))
+          val snap =
+            decode[MonitorSnapshotResponse](getHttp(port, "/monitor/snapshot").body()).fold(e => fail(s"$e"), identity)
+          assert(snap.projectionPhase == ProjectionLifecycle.RunningPhaseName)
+          assert(snap.dataSourceMode == ReadSideApiConstants.DataSourceModeLive)
+          assert(snap.workOrders == Vector(baselineWo))
+          snap
+        } finally hReb.stop()
+      }
+      // Probe 3: Cycle 1 and Cycle 2 full snapshots are 100% identical (no skipped events, no halt)
+      assert(rebuiltSnapshots(0) == rebuiltSnapshots(1))
+    } finally testKit.shutdownTestKit()
   }
 }

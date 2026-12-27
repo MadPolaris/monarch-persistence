@@ -181,17 +181,17 @@ const OPTION_GUARD_RE = /\.get\s*\([^)]*\)\s*\.\s*(?:exists|forall)\s*\(/;
 const OFFSET_STORE_DML_RE = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:[a-zA-Z0-9_]+\.)?akka_projection_(?:offset_store|management)\b/i;
 const HANDLER_SESSION_TX_RE = /\bsession\.(?:commit|rollback|close)\s*\(\s*\)/;
 const HAND_ROLLED_REPLAY_RE = /\.currentEventsByTag\s*\(/;
-const READSIDE_JVM_CONCURRENCY_CRUTCH_RE = /\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/;
+const READSIDE_JVM_CONCURRENCY_CRUTCH_RE = /\bReentrantLock\b/;
 const DISCARDED_SIDE_EFFECT_RE = /\bval\s+_\s*=\s*[A-Za-z0-9_.]+\.(?:save|discard|persist|abort|clear|commit|write)[A-Za-z0-9_]*\s*\(/;
-const SILENT_SLOT_FALLBACK_RE = /\.getOrElse\s*\(\s*BlueGreenSlot\./;
+const SILENT_META_FALLBACK_RE = /\.getOrElse\s*\(\s*ProjectionLifecycle\.Running\s*\)|\bBlueGreenSlot\b/;
 const READSIDE_DOMAIN_FILE_RE = /(?:Folder|Validator|Helper|ReadSideFold|ReadSideViews|InvariantValidator|InvariantCheckRules|ProjectionEnvelope|JournalEnvelopeAdapter|JournalEventPayload)\.scala$/;
 const INFRA_IMPORT_RE = /^import\s+(?:java\.sql\.|javax\.sql\.|com\.zaxxer\.hikari\.|akka\.projection\.|akka\.persistence\.jdbc\.)/;
 const EMBEDDED_SQL_DML_RE = /\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+[a-zA-Z0-9_.]+\s+SET|DELETE\s+FROM)\b/i;
 const UNSAFE_PROD_DEFAULT_RE = /\bjdbcDialect\s*:\s*JdbcSqlDialect\s*=\s*JdbcSqlDialect\.H2\b|\bautoCreateTables\s*:\s*Boolean\s*=\s*true\b/;
 const META_WATERMARK_CURSOR_RE = /\b(?:pollAfter|eventsByTag|currentEventsByTag)\s*\([^)]*[A-Za-z0-9_]+\.lastGlobalSeq\b/;
 const READSIDE_STORE_SCHEMA_FILE_RE = /(?:Store|Schema)\.scala$/;
-const SLOT_META_WRITE_SQL_RE = /\b(?:UPDATE\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_(?:active_slot|projection_meta)|INSERT\s+INTO\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta)\b/i;
-const FOR_UPDATE_SERIALIZATION_RE = /\bFOR\s+UPDATE\b|\bloadActiveSlotForUpdate\b/;
+const META_WRITE_SQL_RE = /\b(?:UPDATE\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta|INSERT\s+INTO\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta)\b/i;
+const FOR_UPDATE_SERIALIZATION_RE = /\bFOR\s+UPDATE\b|\bloadMetaRowForUpdate\b|\bloadFoldStateForUpdate\b/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -205,18 +205,18 @@ function scanFile(filePath, repoRoot) {
   const isReadSideFile = rel.includes("/readside/");
   const isReadSideDomainFile = isReadSideFile && READSIDE_DOMAIN_FILE_RE.test(rel);
 
-  // R-27 (ZERO TOLERANCE): readside Store/Schema files mutating slot/meta tables MUST serialize via FOR UPDATE
+  // R-27 (ZERO TOLERANCE): readside Store/Schema files mutating monarch_rs_projection_meta MUST serialize via FOR UPDATE
   if (
     isReadSideFile &&
     READSIDE_STORE_SCHEMA_FILE_RE.test(rel) &&
-    SLOT_META_WRITE_SQL_RE.test(fullText) &&
+    META_WRITE_SQL_RE.test(fullText) &&
     !FOR_UPDATE_SERIALIZATION_RE.test(fullText)
   ) {
     findings.push({
       file: rel,
       line: 1,
       rule: "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
-      excerpt: "mutates monarch_rs_active_slot/monarch_rs_projection_meta without FOR UPDATE serialization",
+      excerpt: "mutates monarch_rs_projection_meta without FOR UPDATE serialization",
     });
   }
 
@@ -386,7 +386,7 @@ function scanFile(filePath, repoRoot) {
       });
     }
 
-    // Rule 8 (ZERO TOLERANCE in readside/): never discard Either/store persistence results or mask active_slot errors
+    // Rule 8 (ZERO TOLERANCE in readside/): never discard Either/store persistence results or mask metadata errors
     if (isReadSideFile && DISCARDED_SIDE_EFFECT_RE.test(trimmed)) {
       findings.push({
         file: rel,
@@ -395,7 +395,7 @@ function scanFile(filePath, repoRoot) {
         excerpt: raw.trim().slice(0, 120),
       });
     }
-    if (isReadSideFile && SILENT_SLOT_FALLBACK_RE.test(trimmed)) {
+    if (isReadSideFile && SILENT_META_FALLBACK_RE.test(trimmed)) {
       findings.push({
         file: rel,
         line: lineNo,

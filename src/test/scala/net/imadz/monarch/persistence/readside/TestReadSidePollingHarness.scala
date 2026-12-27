@@ -2,9 +2,9 @@ package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
 
-/** Test-only polling harness for unit-testing `ReadSideFold` + `InvariantValidator` + `ReadSideStoreSpi` replay and
-  * blue-green rollback transitions without spinning up a full Akka Projection stream. Production event ingestion runs
-  * exclusively through `MonarchJdbcProjection.exactlyOnce` (`R-23`).
+/** Test-only single-slot polling harness for unit-testing `ReadSideFold` + `InvariantValidator` + `ReadSideStoreSpi`
+  * replay transitions without spinning up a full Akka Projection stream. Production event ingestion runs exclusively
+  * through `MonarchJdbcProjection.exactlyOnce` (`R-23` / `R-24`).
   */
 private[readside] final class ReadSideProjectionRunner(
     store: ReadSideStoreSpi,
@@ -16,7 +16,6 @@ private[readside] final class ReadSideProjectionRunner(
   def recover(): Either[RejectCode, ReadSideProjectionState] =
     for {
       loaded <- store.loadState()
-      _ <- discardShadowIfRebuilding(loaded.lifecycle)
       headSeq <- source.headGlobalSeq()
       hasLag = headSeq > loaded.lastGlobalSeq
       recovered <- extractState(ReadSideFold.onRecoveryCompleted(loaded, journalHasLag = hasLag))
@@ -29,83 +28,54 @@ private[readside] final class ReadSideProjectionRunner(
       result <- catchUpFromState(current, nowMillis)
     } yield result
 
-  def executeFullBlueGreenRebuild(
+  def executeSingleSlotRebuild(
       operatorId: String,
       reason: String,
       nowMillis: Long
   ): Either[RejectCode, ReadSideProjectionState] =
     for {
-      current <- store.loadState()
-      started <- extractState(ReadSideFold.rebuildBlueGreen(current, RebuildBlueGreenAction.Start(operatorId, reason)))
-      _ <- store.saveState(started)
-      finalState <- runShadowReplayAndSwap(current, started, nowMillis)
-    } yield finalState
+      previous <- store.loadState()
+      started <- store.beginRebuild(operatorId, reason)
+      completed <- replayAllSingleSlot(started, previous.areas, nowMillis) match {
+        case Left(err) =>
+          val _ = store.saveState(previous)
+          Left(err)
+        case Right(replayed) =>
+          replayed.lifecycle match {
+            case ProjectionLifecycle.Halted(_) =>
+              val _ = store.saveState(replayed)
+              Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
+            case _ =>
+              for {
+                _ <- store.saveState(replayed)
+                spiVerified <- store.verifyRebuildState()
+                replayHealthy = spiVerified && InvariantValidator.findFirstBreach(replayed).isEmpty
+                done <- store.completeRebuild(replayHealthy)
+              } yield done
+          }
+      }
+    } yield completed
 
   def pruneExpiredTimeline(nowMillis: Long): Either[RejectCode, Int] = {
     val cutoff = nowMillis - settings.timelineRetentionMillis
     store.pruneTimelineOlderThan(cutoff)
   }
 
-  private def runShadowReplayAndSwap(
-      previous: ReadSideProjectionState,
-      started: ReadSideProjectionState,
-      nowMillis: Long
-  ): Either[RejectCode, ReadSideProjectionState] = {
-    val attempt: Either[RejectCode, ReadSideProjectionState] = for {
-      _ <- store.prepareShadowSlot()
-      replayed <- replayAllIntoShadow(started.activeSlot.opposite, previous.areas, nowMillis)
-      _ <- store.writeShadowState(replayed)
-      spiVerified <- store.verifyShadowSlot()
-      shadowHealthy =
-        spiVerified &&
-          replayed.lifecycle == ProjectionLifecycle.Running &&
-          InvariantValidator.findFirstBreach(replayed).isEmpty
-      marked <- extractState(
-        ReadSideFold.rebuildBlueGreen(started, RebuildBlueGreenAction.MarkShadowReady(shadowHealthy))
-      )
-      _ <- store.saveState(marked)
-      _ <- store.commitBlueGreenSwap()
-      swapped <- extractState(ReadSideFold.rebuildBlueGreen(marked, RebuildBlueGreenAction.CommitSwap))
-      finalState = replayed.copy(
-        lifecycle = swapped.lifecycle,
-        activeSlot = swapped.activeSlot,
-        journalCursor = swapped.journalCursor
-      )
-      _ <- store.saveState(finalState)
-    } yield finalState
-
-    attempt match {
-      case ok @ Right(_) => ok
-      case Left(err) =>
-        if (store.activeSlot() == Right(previous.activeSlot)) {
-          val _ = store.discardShadowSlot()
-          val _ = store.saveState(previous)
-        }
-        Left(err)
-    }
-  }
-
-  private def discardShadowIfRebuilding(lifecycle: ProjectionLifecycle): Either[RejectCode, Unit] =
-    lifecycle match {
-      case ProjectionLifecycle.Rebuilding(_, _, _, _) => store.discardShadowSlot()
-      case _ => Right(())
-    }
-
   private def catchUpFromState(
       current: ReadSideProjectionState,
       nowMillis: Long
   ): Either[RejectCode, ReadSideProjectionState] =
     current.lifecycle match {
-      case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+      case ProjectionLifecycle.Halted(_) =>
         Right(current)
-      case ProjectionLifecycle.Running =>
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
         val seededCurrent = applyConfiguredAreaCapacities(current, nowMillis)
         for {
           headSeq <- source.headGlobalSeq()
           batch <- source.pollAfter(seededCurrent.lastGlobalSeq, settings.batchCommitSize)
           folded <- foldBatch(seededCurrent, batch, headSeq, nowMillis)
           next =
-            if (folded.lifecycle == ProjectionLifecycle.Running && batch.isEmpty) {
+            if (!folded.lifecycle.isInstanceOf[ProjectionLifecycle.Halted] && batch.isEmpty) {
               val cursor =
                 if (headSeq <= folded.lastGlobalSeq) JournalCursorStatus.CaughtUp
                 else JournalCursorStatus.Lagging
@@ -126,7 +96,7 @@ private[readside] final class ReadSideProjectionRunner(
     batch.foldLeft[Either[RejectCode, ReadSideProjectionState]](Right(initial)) { (accEither, env) =>
       accEither.flatMap { st =>
         st.lifecycle match {
-          case ProjectionLifecycle.Running =>
+          case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
             val morePending = env.globalSeq < headSeq
             ReadSideFold.ingestEnvelope(st, env, IngestEnvelopeContext(moreJournalPending = morePending)) match {
               case ProjectionOutcome.Rejected(code) => Left(code)
@@ -135,7 +105,7 @@ private[readside] final class ReadSideProjectionRunner(
               case ProjectionOutcome.Transitioned(_, _, folded) =>
                 validateAfterFold(folded, nowMillis)
             }
-          case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+          case ProjectionLifecycle.Halted(_) =>
             Right(st)
         }
       }
@@ -146,14 +116,14 @@ private[readside] final class ReadSideProjectionRunner(
       nowMillis: Long
   ): Either[RejectCode, ReadSideProjectionState] =
     folded.lifecycle match {
-      case ProjectionLifecycle.Running =>
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
         extractState(InvariantValidator.validate(folded, InvariantCheckWitness.Clean, nowMillis))
-      case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+      case ProjectionLifecycle.Halted(_) =>
         Right(folded)
     }
 
-  private def replayAllIntoShadow(
-      shadowSlot: BlueGreenSlot,
+  private def replayAllSingleSlot(
+      started: ReadSideProjectionState,
       previousAreas: Map[AreaId, EquipmentAreaView],
       nowMillis: Long
   ): Either[RejectCode, ReadSideProjectionState] = {
@@ -164,24 +134,20 @@ private[readside] final class ReadSideProjectionRunner(
         case Right(headSeq) if acc.lastGlobalSeq >= headSeq =>
           Right(acc.copy(journalCursor = JournalCursorStatus.CaughtUp))
         case Right(headSeq) =>
-          replaySingleShadowBatch(acc, headSeq, nowMillis) match {
+          replaySingleBatch(acc, headSeq, nowMillis) match {
             case Left(err) => Left(err)
-            case Right(next) if next.lifecycle == ProjectionLifecycle.Running =>
+            case Right(next) if !next.lifecycle.isInstanceOf[ProjectionLifecycle.Halted] =>
               loop(next)
-            case Right(haltedOrDone) =>
-              Right(haltedOrDone)
+            case Right(halted) =>
+              Right(halted)
           }
       }
 
-    val initialShadow = seedInitialShadowAreas(
-      ReadSideProjectionState(activeSlot = shadowSlot, journalCursor = JournalCursorStatus.Lagging),
-      previousAreas,
-      nowMillis
-    )
-    loop(initialShadow)
+    val initialReplay = seedInitialAreas(started, previousAreas, nowMillis)
+    loop(initialReplay)
   }
 
-  private def seedInitialShadowAreas(
+  private def seedInitialAreas(
       base: ReadSideProjectionState,
       previousAreas: Map[AreaId, EquipmentAreaView],
       nowMillis: Long
@@ -215,18 +181,18 @@ private[readside] final class ReadSideProjectionRunner(
       ReadSideFold.seedAreaCapacity(acc, areaId, cap, nowMillis)
     }
 
-  private def replaySingleShadowBatch(
+  private def replaySingleBatch(
       acc: ReadSideProjectionState,
       headSeq: Long,
       nowMillis: Long
   ): Either[RejectCode, ReadSideProjectionState] =
     source.pollAfter(acc.lastGlobalSeq, settings.batchCommitSize).flatMap { batch =>
       if (batch.isEmpty) {
-        Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+        Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
       } else {
         foldBatch(acc, batch, headSeq, nowMillis).flatMap { next =>
-          if (next.lifecycle == ProjectionLifecycle.Running && next.lastGlobalSeq <= acc.lastGlobalSeq) {
-            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+          if (!next.lifecycle.isInstanceOf[ProjectionLifecycle.Halted] && next.lastGlobalSeq <= acc.lastGlobalSeq) {
+            Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
           } else {
             Right(next)
           }

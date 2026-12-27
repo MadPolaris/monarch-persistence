@@ -21,8 +21,6 @@ private[readside] object ReadSideProjectionContractTckHarness {
   final case class SeedStateInput(
       projectionPhase: String,
       haltReason: String,
-      rebuildShadowReady: Boolean,
-      activeBlueGreenSlot: String = BlueGreenSlot.BlueName,
       journalCursorCaughtUp: Boolean = false,
       lastGlobalSeq: Long = 0L,
       lastAggregateSeq: Long = 0L,
@@ -77,12 +75,10 @@ private[readside] object ReadSideProjectionContractTckHarness {
       case ProjectionLifecycle.HaltedPhaseName =>
         ProjectionLifecycle.Halted(causeOpt.getOrElse(HaltCause.UnknownEventType))
       case ProjectionLifecycle.RebuildingPhaseName =>
-        val shadow = if (in.rebuildShadowReady) ShadowBuildStatus.Ready else ShadowBuildStatus.Building
-        ProjectionLifecycle.Rebuilding(causeOpt, shadow, "op-tck", "tck-rebuild")
+        ProjectionLifecycle.Rebuilding(causeOpt, "op-tck", "tck-rebuild")
       case other =>
         throw new IllegalArgumentException(s"Unsupported projectionPhase: $other")
     }
-    val slot = BlueGreenSlot.parse(in.activeBlueGreenSlot).getOrElse(BlueGreenSlot.Blue)
     val cursor = if (in.journalCursorCaughtUp) JournalCursorStatus.CaughtUp else JournalCursorStatus.Lagging
     val wo = WorkOrderView(
       workOrderId = SeedWorkOrderId,
@@ -260,7 +256,6 @@ private[readside] object ReadSideProjectionContractTckHarness {
     }.toVector
     ReadSideProjectionState(
       lifecycle = lifecycle,
-      activeSlot = slot,
       journalCursor = cursor,
       lastGlobalSeq = in.lastGlobalSeq,
       aggregateVersions = Map(SeedPersistenceId -> in.lastAggregateSeq),
@@ -289,8 +284,6 @@ private[readside] object ReadSideProjectionContractTckHarness {
     SeedStateInput(
       projectionPhase = st.lifecycle.phaseName,
       haltReason = st.lifecycle.haltReasonName,
-      rebuildShadowReady = st.lifecycle.rebuildShadowReady,
-      activeBlueGreenSlot = st.activeSlot.name,
       journalCursorCaughtUp = st.journalCursor.isCaughtUp,
       lastGlobalSeq = st.lastGlobalSeq,
       lastAggregateSeq = st.lastAggregateSeqFor(SeedPersistenceId),
@@ -364,7 +357,6 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       lotTotalAmountMinor = m.lotTotalAmountMinor,
       lotTotalItems = m.lotTotalItems,
       projectionPhase = m.projectionPhase,
-      rebuildShadowReady = m.rebuildShadowReady,
       sideBranchCount = m.sideBranchCount,
       timelineEntryCount = m.timelineEntryCount,
       violationCount = m.violationCount,
@@ -398,7 +390,6 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       SeedStateInput(
         projectionPhase = s.projectionPhase,
         haltReason = s.haltReason,
-        rebuildShadowReady = s.rebuildShadowReady,
         journalCursorCaughtUp = s.journalCursorCaughtUp,
         lastGlobalSeq = s.lastGlobalSeq,
         lastAggregateSeq = s.lastAggregateSeq,
@@ -621,7 +612,6 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         journalCursorCaughtUp = false,
         lastGlobalSeq = 20L,
         lastAggregateSeq = 10L,
@@ -684,8 +674,10 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       )
     )
     val afterWo = ReadSideFold.ingestEnvelope(base, woEnv) match {
-      case ProjectionOutcome.Transitioned("projectionPhase", ProjectionLifecycle.RunningPhaseName, next) => next
-      case other => fail(s"Expected Transitioned(Running), got $other")
+      case ProjectionOutcome.SucceededEmpty(next) =>
+        assert(next.lifecycle == ProjectionLifecycle.Running)
+        next
+      case other => fail(s"Expected SucceededEmpty(Running), got $other")
     }
     val woAfter = afterWo.workOrders(SeedWorkOrderId)
     assert(woAfter.scannedItems == 10L)
@@ -746,8 +738,10 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       )
     )
     val afterArea = ReadSideFold.ingestEnvelope(afterLot, areaEnv) match {
-      case ProjectionOutcome.Transitioned("projectionPhase", ProjectionLifecycle.RunningPhaseName, next) => next
-      case other => fail(s"Expected Transitioned(Running), got $other")
+      case ProjectionOutcome.SucceededEmpty(next) =>
+        assert(next.lifecycle == ProjectionLifecycle.Running)
+        next
+      case other => fail(s"Expected SucceededEmpty(Running), got $other")
     }
     assert(afterArea.areas(SeedAreaId).allocatedItems == 9L)
     assert(afterArea.areas(SeedAreaId).queuedItems == 7L)
@@ -775,7 +769,6 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
       lotTotalAmountMinor = 1000L,
       lotTotalItems = 10L,
       projectionPhase = ProjectionLifecycle.RunningPhaseName,
-      rebuildShadowReady = false,
       sideBranchCount = 2L,
       timelineEntryCount = 3L,
       violationCount = 0L,
@@ -820,7 +813,8 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
         targetEntryExists = true
       )
     )
-    assert(groupingRes.outcome == Outcome.Transitioned("projectionPhase", ProjectionLifecycle.RunningPhaseName))
+    assert(groupingRes.outcome == Outcome.SucceededEmpty)
+    assert(groupingRes.after.projectionPhase == ProjectionLifecycle.RunningPhaseName)
     assert(groupingRes.after.groupingLoadCount == nonZeroSnap.groupingLoadCount + 1L)
     assert(groupingRes.after.timelineEntryCount == nonZeroSnap.timelineEntryCount + 1L)
     assert(groupingRes.after.areaQueuedItems == 0L)
@@ -871,7 +865,8 @@ final class ReadSideProjectionIngestEnvelopeContractDriverSpec
         targetEntryExists = true
       )
     )
-    assert(primaryWoRes.outcome == Outcome.Transitioned("projectionPhase", ProjectionLifecycle.RunningPhaseName))
+    assert(primaryWoRes.outcome == Outcome.SucceededEmpty)
+    assert(primaryWoRes.after.projectionPhase == ProjectionLifecycle.RunningPhaseName)
     assert(primaryWoRes.after.woTotalRegisteredItems == nonZeroSnap.woTotalRegisteredItems + 5L)
     assert(primaryWoRes.after.woScannedItems == nonZeroSnap.woScannedItems + 5L)
     assert(primaryWoRes.after.woDispatchedItems == nonZeroSnap.woDispatchedItems + 5L)
@@ -912,7 +907,6 @@ final class ReadSideProjectionFoldReadTablesContractDriverSpec
       lotTotalAmountMinor = m.lotTotalAmountMinor,
       lotTotalItems = m.lotTotalItems,
       projectionPhase = m.projectionPhase,
-      rebuildShadowReady = m.rebuildShadowReady,
       sideBranchCount = m.sideBranchCount,
       timelineEntryCount = m.timelineEntryCount,
       violationCount = m.violationCount,
@@ -946,7 +940,6 @@ final class ReadSideProjectionFoldReadTablesContractDriverSpec
       SeedStateInput(
         projectionPhase = s.projectionPhase,
         haltReason = s.haltReason,
-        rebuildShadowReady = s.rebuildShadowReady,
         lastGlobalSeq = s.lastGlobalSeq,
         lastAggregateSeq = s.lastAggregateSeq,
         violationCount = s.violationCount,
@@ -1047,7 +1040,6 @@ final class ReadSideProjectionFoldReadTablesContractDriverSpec
       lotTotalAmountMinor = 1000L,
       lotTotalItems = 10L,
       projectionPhase = ProjectionLifecycle.RunningPhaseName,
-      rebuildShadowReady = false,
       sideBranchCount = 2L,
       timelineEntryCount = 3L,
       violationCount = 0L,
@@ -1160,7 +1152,6 @@ final class ReadSideProjectionValidateInvariantsContractDriverSpec
       lotTotalAmountMinor = m.lotTotalAmountMinor,
       lotTotalItems = m.lotTotalItems,
       projectionPhase = m.projectionPhase,
-      rebuildShadowReady = m.rebuildShadowReady,
       sideBranchCount = m.sideBranchCount,
       timelineEntryCount = m.timelineEntryCount,
       violationCount = m.violationCount,
@@ -1194,7 +1185,6 @@ final class ReadSideProjectionValidateInvariantsContractDriverSpec
       SeedStateInput(
         projectionPhase = s.projectionPhase,
         haltReason = s.haltReason,
-        rebuildShadowReady = s.rebuildShadowReady,
         journalCursorCaughtUp = s.journalCursorCaughtUp,
         lastGlobalSeq = s.lastGlobalSeq,
         lastAggregateSeq = s.lastAggregateSeq,
@@ -1260,15 +1250,13 @@ final class ReadSideProjectionValidateInvariantsContractDriverSpec
   }
 }
 
-final class ReadSideProjectionRebuildBlueGreenContractDriverSpec
-    extends ReadSideProjectionRebuildBlueGreenEarsContractSpec {
+final class ReadSideProjectionRebuildContractDriverSpec extends ReadSideProjectionRebuildEarsContractSpec {
   import ReadSideProjectionContractTckHarness._
-  import ReadSideProjectionRebuildBlueGreenEarsContract._
+  import ReadSideProjectionRebuildEarsContract._
 
   private def toSnapshot(st: ReadSideProjectionState): StateSnapshot = {
     val m = extractMetrics(st)
     StateSnapshot(
-      activeBlueGreenSlot = m.activeBlueGreenSlot,
       areaMaxBytes = m.areaMaxBytes,
       areaMaxItems = m.areaMaxItems,
       conwipMaxInFlightBytes = m.conwipMaxInFlightBytes,
@@ -1279,21 +1267,18 @@ final class ReadSideProjectionRebuildBlueGreenContractDriverSpec
       lastAggregateSeq = m.lastAggregateSeq,
       lastGlobalSeq = m.lastGlobalSeq,
       projectionPhase = m.projectionPhase,
-      rebuildShadowReady = m.rebuildShadowReady,
       sideBranchCount = m.sideBranchCount,
       timelineEntryCount = m.timelineEntryCount,
       violationCount = m.violationCount
     )
   }
 
-  override protected def driveRebuildBlueGreen(w: Witness): ExecutionResult = {
+  override protected def driveRebuild(w: Witness): ExecutionResult = {
     val s = w.state
     val initial = buildState(
       SeedStateInput(
         projectionPhase = s.projectionPhase,
         haltReason = s.haltReason,
-        rebuildShadowReady = s.rebuildShadowReady,
-        activeBlueGreenSlot = s.activeBlueGreenSlot,
         journalCursorCaughtUp = s.journalCursorCaughtUp,
         lastGlobalSeq = s.lastGlobalSeq,
         lastAggregateSeq = s.lastAggregateSeq,
@@ -1307,21 +1292,19 @@ final class ReadSideProjectionRebuildBlueGreenContractDriverSpec
         areaMaxBytes = s.areaMaxBytes
       )
     )
-    val action: RebuildBlueGreenAction = w.rebuildAction match {
+    val action: RebuildAction = w.rebuildAction match {
       case "Start" =>
-        RebuildBlueGreenAction.Start(
+        RebuildAction.Start(
           operatorId = if (w.operatorPresent) "op-tck" else "",
           reason = if (w.reasonPresent) "audited-rebuild" else ""
         )
-      case "MarkShadowReady" =>
-        RebuildBlueGreenAction.MarkShadowReady(w.shadowVerified)
-      case "CommitSwap" =>
-        RebuildBlueGreenAction.CommitSwap
+      case "Complete" =>
+        RebuildAction.Complete(w.replayVerified)
       case other =>
         throw new IllegalArgumentException(s"Unsupported rebuildAction: $other")
     }
     val before = toSnapshot(initial)
-    ReadSideFold.rebuildBlueGreen(initial, action) match {
+    ReadSideFold.rebuild(initial, action) match {
       case ProjectionOutcome.Rejected(code) =>
         ExecutionResult(before, Outcome.Rejected(code.businessCode), before)
       case ProjectionOutcome.SucceededEmpty(next) =>
@@ -1350,7 +1333,6 @@ final class ReadSideProjectionOnRecoveryCompletedContractDriverSpec
       lastAggregateSeq = m.lastAggregateSeq,
       lastGlobalSeq = m.lastGlobalSeq,
       projectionPhase = m.projectionPhase,
-      rebuildShadowReady = m.rebuildShadowReady,
       sideBranchCount = m.sideBranchCount,
       timelineEntryCount = m.timelineEntryCount,
       violationCount = m.violationCount
@@ -1363,7 +1345,6 @@ final class ReadSideProjectionOnRecoveryCompletedContractDriverSpec
       SeedStateInput(
         projectionPhase = s.projectionPhase,
         haltReason = s.haltReason,
-        rebuildShadowReady = s.rebuildShadowReady,
         journalCursorCaughtUp = s.journalCursorCaughtUp,
         lastGlobalSeq = s.lastGlobalSeq,
         lastAggregateSeq = s.lastAggregateSeq,

@@ -40,9 +40,7 @@ object InvariantValidator {
     state.lifecycle match {
       case ProjectionLifecycle.Halted(_) =>
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionAlreadyHalted))
-      case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding))
-      case ProjectionLifecycle.Running =>
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
         findFirstBreach(state, external) match {
           case None =>
             ProjectionOutcome.SucceededEmpty(state)

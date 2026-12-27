@@ -49,7 +49,6 @@ final class ReadSideHttpRoutesSpec extends AnyFunSuite {
     val ds = new HikariDataSource(hc)
     Using.resource(ds.getConnection()) { conn =>
       assert(JdbcReadSideSchema.createReadSideTablesIfNotExists(conn) == Right(()))
-      assert(JdbcReadSideSchema.ensureActiveSlotInitialized(conn) == Right(BlueGreenSlot.Blue))
     }
     val settings = ReadSideProjectionSettings
       .create(30, 50, 5000, 50, jdbcPoolMaxSize = 4, jdbcDialect = JdbcSqlDialect.H2)
@@ -314,7 +313,6 @@ final class ReadSideHttpRoutesSpec extends AnyFunSuite {
     )
     ReadSideProjectionState(
       lifecycle = ProjectionLifecycle.Running,
-      activeSlot = BlueGreenSlot.Blue,
       journalCursor = JournalCursorStatus.CaughtUp,
       lastGlobalSeq = 12L,
       workOrders = Map(woId -> wo),
@@ -606,7 +604,6 @@ final class ReadSideHttpRoutesSpec extends AnyFunSuite {
       assert(health.lag == 3L)
       assert(health.lagMillis == 5000L)
       assert(health.projectionHealth == ReadSideApiConstants.HealthLagging)
-      assert(health.servingSlot == BlueGreenSlot.BlueName)
       assert(health.violationCount == 1)
 
       // 6. GET /monitor/snapshot + pagination boundaries
@@ -913,14 +910,31 @@ final class ReadSideHttpRoutesSpec extends AnyFunSuite {
       assert(tlBothDto.aggregateId == Some("eq-http-2"))
       assert(tlBothDto.entries.map(_.globalSeq) == Vector(12L))
 
-      // 5. Blue-Green Rebuilding exposes honest dataSourceMode == "Replay" on BOTH /monitor/health AND /monitor/snapshot
-      assert(store.startShadowRebuild("op-r1", "verify replay mode").map(_._2) == Right(BlueGreenSlot.Green))
+      // 5. Single-Slot Rebuilding Probe: BOTH /monitor/health AND /monitor/snapshot honestly report
+      //    projectionPhase == "Rebuilding" & dataSourceMode == "Replay", and /monitor/snapshot returns EMPTY views
+      //    (never serving stale or partial data pretending to be live)
+      assert(
+        store.beginRebuild("op-r1", "verify replay mode").map(_.lifecycle) ==
+          Right(ProjectionLifecycle.Rebuilding(None, "op-r1", "verify replay mode"))
+      )
       val hReplay = decodeOrFail[MonitorHealthResponse](send(port, "GET", "/monitor/health").body())
       assert(hReplay.projectionPhase == ProjectionLifecycle.RebuildingPhaseName)
       assert(hReplay.dataSourceMode == ReadSideApiConstants.DataSourceModeReplay)
+      assert(hReplay.projectedSeq == 0L)
       val sReplay = decodeOrFail[MonitorSnapshotResponse](send(port, "GET", "/monitor/snapshot").body())
       assert(sReplay.projectionPhase == ProjectionLifecycle.RebuildingPhaseName)
       assert(sReplay.dataSourceMode == ReadSideApiConstants.DataSourceModeReplay)
+      assert(sReplay.snapshotSeq == 0L)
+      assert(sReplay.workOrders == Vector.empty)
+      assert(sReplay.lots == Vector.empty)
+      assert(sReplay.controlPlane == ControlPlaneView.Empty)
+      assert(sReplay.areas == Vector.empty)
+      assert(sReplay.violations == Vector.empty)
+      // Completing verified rebuild restores Running + Live mode cleanly
+      assert(store.completeRebuild(replayVerified = true).map(_.lifecycle) == Right(ProjectionLifecycle.Running))
+      val hDone = decodeOrFail[MonitorHealthResponse](send(port, "GET", "/monitor/health").body())
+      assert(hDone.projectionPhase == ProjectionLifecycle.RunningPhaseName)
+      assert(hDone.dataSourceMode == ReadSideApiConstants.DataSourceModeLive)
 
       // 6. Duplicate clientId SSE re-registration closes old channel; old postStop AND stale deliverToSubscriber
       //    outcomes (Closed / Overflowed) NEVER evict or degrade the replacement subscriber

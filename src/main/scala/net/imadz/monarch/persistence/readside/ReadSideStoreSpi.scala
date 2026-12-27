@@ -2,24 +2,18 @@ package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
 
-/** Honest read-serving & rebuild status snapshot (`R-20` / `R-23`). Explicitly identifies which slot live readers are
-  * currently reading (`servingSlot`) and, during `Rebuilding`, which shadow slot is being rebuilt
-  * (`rebuildTargetSlot`).
+/** Honest single-slot read-serving & rebuild status snapshot (`R-20` / `R-23`, Barry 2026-12-27 single-slot decision).
   */
 final case class ReadSideServingStatus(
-    servingSlot: BlueGreenSlot,
     lifecycle: ProjectionLifecycle,
-    lastGlobalSeq: Long,
-    rebuildTargetSlot: Option[BlueGreenSlot]
+    lastGlobalSeq: Long
 )
 
-/** Pluggable Read-Side Store SPI (default `JdbcReadSideStore` over PostgreSQL / H2 PostgreSQL-mode via HikariCP,
+/** Pluggable Read-Side Store SPI (single-slot `JdbcReadSideStore` over PostgreSQL / H2 PostgreSQL-mode via HikariCP,
   * transactional with `akka-projection-jdbc` `exactlyOnce`, `R-23`). Production event ingestion runs exclusively
   * through `MonarchJdbcProjection.exactlyOnce` (single production path).
   */
 trait ReadSideStoreSpi extends AutoCloseable {
-  def activeSlot(): Either[RejectCode, BlueGreenSlot]
-
   def dialect: JdbcSqlDialect
 
   def servingStatus(): Either[RejectCode, ReadSideServingStatus]
@@ -60,13 +54,9 @@ trait ReadSideStoreSpi extends AutoCloseable {
       offset: Int
   ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])]
 
-  def prepareShadowSlot(): Either[RejectCode, BlueGreenSlot]
+  def beginRebuild(operatorId: String, reason: String): Either[RejectCode, ReadSideProjectionState]
 
-  def writeShadowState(state: ReadSideProjectionState): Either[RejectCode, Unit]
+  def verifyRebuildState(): Either[RejectCode, Boolean]
 
-  def verifyShadowSlot(): Either[RejectCode, Boolean]
-
-  def commitBlueGreenSwap(): Either[RejectCode, BlueGreenSlot]
-
-  def discardShadowSlot(): Either[RejectCode, Unit]
+  def completeRebuild(replayVerified: Boolean): Either[RejectCode, ReadSideProjectionState]
 }

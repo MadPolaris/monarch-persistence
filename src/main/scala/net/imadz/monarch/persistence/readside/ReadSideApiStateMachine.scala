@@ -35,19 +35,20 @@ object ApiRouteKind {
   case object Violations extends ApiRouteKind { val name: String = "Violations" }
   case object Unknown extends ApiRouteKind { val name: String = "Unknown" }
 
-  def parse(raw: String): Option[ApiRouteKind] = raw match {
-    case "Health" => Some(Health)
-    case "Snapshot" => Some(Snapshot)
-    case "WorkOrderById" => Some(WorkOrderById)
-    case "LotById" => Some(LotById)
-    case "LotBranches" => Some(LotBranches)
-    case "AreaById" => Some(AreaById)
-    case "ControlPlane" => Some(ControlPlane)
-    case "Timeline" => Some(Timeline)
-    case "Violations" => Some(Violations)
-    case "Unknown" => Some(Unknown)
-    case _ => None
-  }
+  private val ByName: Map[String, ApiRouteKind] = Map(
+    "Health" -> Health,
+    "Snapshot" -> Snapshot,
+    "WorkOrderById" -> WorkOrderById,
+    "LotById" -> LotById,
+    "LotBranches" -> LotBranches,
+    "AreaById" -> AreaById,
+    "ControlPlane" -> ControlPlane,
+    "Timeline" -> Timeline,
+    "Violations" -> Violations,
+    "Unknown" -> Unknown
+  )
+
+  def parse(raw: String): Option[ApiRouteKind] = ByName.get(raw)
 }
 
 /** SSE operation vocabulary for `ReadSideApi.HandleSseStream`. */

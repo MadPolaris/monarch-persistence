@@ -350,9 +350,9 @@ results.push(
 );
 results.push(
   runHygieneProbe(
-    "probe-Rule8-silent-slot-fallback-rejected",
-    "src/readside/BadSlotFallback.scala",
-    `package demo\nobject BadSlotFallback { def f(opt: Option[Int]): Any = opt.getOrElse(BlueGreenSlot.Blue) }\n`,
+    "probe-Rule8-silent-meta-or-dual-slot-fallback-rejected",
+    "src/readside/BadMetaFallback.scala",
+    `package demo\nobject BadMetaFallback { def f(opt: Option[Int]): Any = opt.getOrElse(ProjectionLifecycle.Running) }\n`,
     "HYGIENE_SILENT_SLOT_FALLBACK"
   )
 );
@@ -409,12 +409,12 @@ results.push(
   )
 );
 
-// 14. R-27 Slot Metadata FOR UPDATE & Handwritten Test File LOC Cap probes
+// 14. R-27 Projection Metadata FOR UPDATE & Handwritten Test File LOC Cap probes
 results.push(
   runHygieneProbe(
-    "probe-R27-slot-meta-write-without-for-update-rejected",
-    "src/readside/BadSlotMetaStore.scala",
-    `package demo\nobject BadSlotMetaStore { val sql = "UPDATE monarch_rs_active_slot SET active_slot = ? WHERE pointer_id = ?" }\n`,
+    "probe-R27-meta-write-without-for-update-rejected",
+    "src/readside/BadMetaStore.scala",
+    `package demo\nobject BadMetaStore { val sql = "UPDATE monarch_rs_projection_meta SET projection_phase = ? WHERE singleton_id = ?" }\n`,
     "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE"
   )
 );

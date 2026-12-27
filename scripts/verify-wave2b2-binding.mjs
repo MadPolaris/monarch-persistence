@@ -129,7 +129,6 @@ const OFFICIAL_AKKA_PROJECTION_1_2_5_COLUMNS = {
 };
 
 const REQUIRED_READSIDE_TABLES = [
-  "monarch_rs_active_slot",
   "monarch_rs_projection_meta",
   "monarch_rs_work_order_view",
   "monarch_rs_lot_view",
@@ -329,18 +328,18 @@ function checkJournalAndReferenceCheck(binding) {
       }
     }
   }
-  if (!Array.isArray(rc.handwrittenScope) || rc.handwrittenScope.length < 3) {
-    fail("BINDING_REFCHECK_HANDWRITTEN_SCOPE", "referenceCheck.handwrittenScope must bound handwritten code to fold/validator/blue-green");
+  if (!Array.isArray(rc.handwrittenScope) || rc.handwrittenScope.length < 2) {
+    fail("BINDING_REFCHECK_HANDWRITTEN_SCOPE", "referenceCheck.handwrittenScope must bound handwritten code to fold/validator");
   }
-  const hasBlueGreenCustom = Array.isArray(rc.customBuiltComponents) &&
-    rc.customBuiltComponents.some((c) => /BlueGreen/i.test(c.name) && typeof c.rationale === "string" && c.rationale.trim().length > 20);
-  if (!hasBlueGreenCustom) {
-    fail("BINDING_REFCHECK_BLUEGREEN_RATIONALE", "referenceCheck.customBuiltComponents must register BlueGreen rebuild with explicit rationale");
+  const hasSingleSlotDecision = Array.isArray(rc.architecturalDecisions) &&
+    rc.architecturalDecisions.some((d) => d.id === "DEC-SINGLE-SLOT-REBUILD-2026-12-27" && typeof d.rationale === "string" && d.rationale.trim().length > 20);
+  if (!hasSingleSlotDecision) {
+    fail("BINDING_REFCHECK_SINGLE_SLOT_DECISION", "referenceCheck.architecturalDecisions must register DEC-SINGLE-SLOT-REBUILD-2026-12-27 with rationale");
   }
   if (!rc.h2LocalFastProfile?.compileScopeRationale) {
     fail("BINDING_REFCHECK_H2_RATIONALE", "referenceCheck.h2LocalFastProfile.compileScopeRationale is required");
   }
-  ok(`referenceCheck(${rc.pluginsInspected.length} plugins, exactlyOnce preconditions, BlueGreen custom rationale)`);
+  ok(`referenceCheck(${rc.pluginsInspected.length} plugins, exactlyOnce preconditions, single-slot rebuild decision)`);
 }
 
 function checkReferenceConfAndMigrations(binding) {
@@ -637,8 +636,11 @@ function checkCodeAssemblyParity(binding) {
   if (/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:[a-zA-Z0-9_]+\.)?akka_projection_(?:offset_store|management)\b/i.test(combinedCode)) {
     fail("BINDING_MANUAL_OFFSET_DML_FORBIDDEN", "readside/ Scala code MUST NOT execute manual DML on akka_projection_offset_store/management (owned 100% by Akka Projection, R-24)");
   }
-  if (/\bReentrantLock\b|\bAtomicReference\s*\[\s*BlueGreenSlot\s*\]/.test(combinedCode)) {
-    fail("BINDING_READSIDE_JVM_CONCURRENCY_CRUTCH", "readside/ Scala code MUST NOT use JVM ReentrantLock or AtomicReference[BlueGreenSlot] crutches (R-24)");
+  if (/\bReentrantLock\b/.test(combinedCode)) {
+    fail("BINDING_READSIDE_JVM_CONCURRENCY_CRUTCH", "readside/ Scala code MUST NOT use JVM ReentrantLock crutches (R-24)");
+  }
+  if (/\bBlueGreenSlot\b|\bmonarch_rs_active_slot\b/.test(combinedCode)) {
+    fail("BINDING_READSIDE_DUAL_SLOT_FORBIDDEN", "readside/ Scala code MUST remain single-slot per Barry 2026-12-27 decision (no BlueGreenSlot / monarch_rs_active_slot)");
   }
 
   // Positive-presence & negative-absence enforcement for binding.referenceCheck.enforcedDecisions[]

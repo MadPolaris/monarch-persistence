@@ -66,13 +66,12 @@ final case class FoldReadTableCommand(
     lotId: Option[LotId] = None
 )
 
-/** Audited actions for JDBC ACID blue-green slot rebuild lifecycle (`ReadSideProjection.RebuildBlueGreen`). */
-sealed trait RebuildBlueGreenAction
+/** Audited actions for single-slot replay rebuild lifecycle (`ReadSideProjection.Rebuild`, Barry 2026-12-27). */
+sealed trait RebuildAction
 
-object RebuildBlueGreenAction {
-  final case class Start(operatorId: String, reason: String) extends RebuildBlueGreenAction
-  final case class MarkShadowReady(shadowVerified: Boolean) extends RebuildBlueGreenAction
-  case object CommitSwap extends RebuildBlueGreenAction
+object RebuildAction {
+  final case class Start(operatorId: String, reason: String) extends RebuildAction
+  final case class Complete(replayVerified: Boolean) extends RebuildAction
 }
 
 /** Pure 63-event projection coordinator & Statechart ADT kernel (`R-21` / `R-22`, <= 600 LOC, zero untyped JSON DOM,
@@ -159,13 +158,11 @@ object ReadSideFold {
     state.lifecycle match {
       case ProjectionLifecycle.Halted(_) =>
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted))
-      case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding))
-      case ProjectionLifecycle.Running =>
-        ingestWhileRunning(state, envelope, ctx, strictContiguousGlobalSeq)
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
+        ingestWhileActive(state, envelope, ctx, strictContiguousGlobalSeq)
     }
 
-  private def ingestWhileRunning(
+  private def ingestWhileActive(
       state: ReadSideProjectionState,
       envelope: ProjectionEnvelope,
       ctx: IngestEnvelopeContext,
@@ -240,15 +237,8 @@ object ReadSideFold {
       case Left(reject) => ProjectionOutcome.Rejected(reject)
       case Right(()) =>
         val folded = applyTypedPayload(state, envelope, payload)
-        if (ctx.moreJournalPending) {
-          ProjectionOutcome.SucceededEmpty(folded.copy(journalCursor = JournalCursorStatus.Lagging))
-        } else {
-          ProjectionOutcome.Transitioned(
-            ProjectionPhaseTarget,
-            ProjectionLifecycle.RunningPhaseName,
-            folded.copy(journalCursor = JournalCursorStatus.CaughtUp)
-          )
-        }
+        val cursor = if (ctx.moreJournalPending) JournalCursorStatus.Lagging else JournalCursorStatus.CaughtUp
+        ProjectionOutcome.SucceededEmpty(folded.copy(journalCursor = cursor))
     }
 
   private def validateTypedPayload(
@@ -352,14 +342,13 @@ object ReadSideFold {
   def foldReadTable(state: ReadSideProjectionState, cmd: FoldReadTableCommand): ProjectionOutcome =
     ReadSideTableFoldHelper.foldReadTable(state, cmd)
 
-  /** Audited JDBC ACID blue-green rebuild transition (`ReadSideProjection.RebuildBlueGreen`). */
-  def rebuildBlueGreen(
+  /** Audited single-slot replay rebuild transition (`ReadSideProjection.Rebuild`, Barry 2026-12-27). */
+  def rebuild(
       state: ReadSideProjectionState,
-      action: RebuildBlueGreenAction
+      action: RebuildAction
   ): ProjectionOutcome = action match {
-    case RebuildBlueGreenAction.Start(operatorId, reason) => handleRebuildStart(state, operatorId, reason)
-    case RebuildBlueGreenAction.MarkShadowReady(verified) => handleRebuildMarkReady(state, verified)
-    case RebuildBlueGreenAction.CommitSwap => handleRebuildCommitSwap(state)
+    case RebuildAction.Start(operatorId, reason) => handleRebuildStart(state, operatorId, reason)
+    case RebuildAction.Complete(replayVerified) => handleRebuildComplete(state, replayVerified)
   }
 
   private def handleRebuildStart(
@@ -373,57 +362,40 @@ object ReadSideFold {
       ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuildReasonRequired))
     } else {
       state.lifecycle match {
-        case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
+        case ProjectionLifecycle.Rebuilding(_, _, _) =>
           ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuildAlreadyInProgress))
         case ProjectionLifecycle.Running =>
           val next = state.copy(
-            lifecycle = ProjectionLifecycle.Rebuilding(None, ShadowBuildStatus.Building, operatorId, reason),
+            lifecycle = ProjectionLifecycle.Rebuilding(None, operatorId, reason),
             journalCursor = JournalCursorStatus.Lagging
           )
           ProjectionOutcome.Transitioned(ProjectionPhaseTarget, ProjectionLifecycle.RebuildingPhaseName, next)
         case ProjectionLifecycle.Halted(cause) =>
           val next = state.copy(
-            lifecycle = ProjectionLifecycle.Rebuilding(Some(cause), ShadowBuildStatus.Building, operatorId, reason),
+            lifecycle = ProjectionLifecycle.Rebuilding(Some(cause), operatorId, reason),
             journalCursor = JournalCursorStatus.Lagging
           )
           ProjectionOutcome.Transitioned(ProjectionPhaseTarget, ProjectionLifecycle.RebuildingPhaseName, next)
       }
     }
 
-  private def handleRebuildMarkReady(
+  private def handleRebuildComplete(
       state: ReadSideProjectionState,
-      shadowVerified: Boolean
+      replayVerified: Boolean
   ): ProjectionOutcome =
     state.lifecycle match {
       case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
-      case r @ ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Ready, _, _) =>
-        ProjectionOutcome.SucceededEmpty(state.copy(lifecycle = r, journalCursor = JournalCursorStatus.CaughtUp))
-      case r @ ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Building, _, _) =>
-        if (!shadowVerified) {
-          ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+      case ProjectionLifecycle.Rebuilding(_, _, _) =>
+        if (!replayVerified) {
+          ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
         } else {
           val next = state.copy(
-            lifecycle = r.copy(shadowStatus = ShadowBuildStatus.Ready),
+            lifecycle = ProjectionLifecycle.Running,
             journalCursor = JournalCursorStatus.CaughtUp
           )
-          ProjectionOutcome.Transitioned(ProjectionPhaseTarget, ProjectionLifecycle.RebuildingPhaseName, next)
+          ProjectionOutcome.Transitioned(ProjectionPhaseTarget, ProjectionLifecycle.RunningPhaseName, next)
         }
-    }
-
-  private def handleRebuildCommitSwap(state: ReadSideProjectionState): ProjectionOutcome =
-    state.lifecycle match {
-      case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
-        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
-      case ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Building, _, _) =>
-        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowNotReady))
-      case ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Ready, _, _) =>
-        val next = state.copy(
-          lifecycle = ProjectionLifecycle.Running,
-          activeSlot = state.activeSlot.opposite,
-          journalCursor = JournalCursorStatus.CaughtUp
-        )
-        ProjectionOutcome.Transitioned(ProjectionPhaseTarget, ProjectionLifecycle.RunningPhaseName, next)
     }
 
   /** Process restart & JDBC recovery hook (`ReadSideProjection.OnRecoveryCompleted`). */
@@ -444,17 +416,9 @@ object ReadSideFold {
         }
       case halted @ ProjectionLifecycle.Halted(_) =>
         ProjectionOutcome.SucceededEmpty(state.copy(lifecycle = halted, journalCursor = JournalCursorStatus.Lagging))
-      case ProjectionLifecycle.Rebuilding(None, _, _, _) =>
-        ProjectionOutcome.Transitioned(
-          ProjectionPhaseTarget,
-          ProjectionLifecycle.RunningPhaseName,
-          state.copy(lifecycle = ProjectionLifecycle.Running, journalCursor = JournalCursorStatus.Lagging)
-        )
-      case ProjectionLifecycle.Rebuilding(Some(cause), _, _, _) =>
-        ProjectionOutcome.Transitioned(
-          ProjectionPhaseTarget,
-          ProjectionLifecycle.HaltedPhaseName,
-          state.copy(lifecycle = ProjectionLifecycle.Halted(cause), journalCursor = JournalCursorStatus.Lagging)
+      case rebuilding @ ProjectionLifecycle.Rebuilding(_, _, _) =>
+        ProjectionOutcome.SucceededEmpty(
+          state.copy(lifecycle = rebuilding, journalCursor = JournalCursorStatus.Lagging)
         )
     }
 }

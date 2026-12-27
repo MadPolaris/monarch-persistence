@@ -10,12 +10,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.sql.DataSource
 import scala.util.{Try, Using}
 
-/** Production JDBC implementation of `ReadSideStoreSpi` for PostgreSQL (production default) and H2 (`MODE=PostgreSQL`
-  * local/fast profile) via HikariCP (`wave_2b2.runtime-binding.json#readside-store-spi`, `R-21` / `R-23`, <= 600 LOC).
+/** Production single-slot JDBC implementation of `ReadSideStoreSpi` for PostgreSQL (production default) and H2
+  * (`MODE=PostgreSQL` local/fast profile) via HikariCP (`wave_2b2.runtime-binding.json#readside-store-spi`, `R-21` /
+  * `R-23` / `R-24`, Barry 2026-12-27 single-slot decision).
   *
   * Delegates transaction lifecycle and offset storage 100% to `akka-projection-jdbc` (`JdbcProjection.exactlyOnce`):
-  * zero JVM write locks, zero manual `akka_projection_offset_store` SQL, and zero JVM-cached active slot trust (every
-  * read and Blue-Green operation resolves `monarch_rs_active_slot` directly from the database inside its transaction).
+  * zero JVM write locks, zero manual `akka_projection_offset_store` SQL, and row-level `FOR UPDATE` serialization on
+  * `monarch_rs_projection_meta`.
   */
 final class JdbcReadSideStore private (
     val dataSource: DataSource,
@@ -26,86 +27,67 @@ final class JdbcReadSideStore private (
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val closedFlag = new AtomicBoolean(false)
 
-  override def activeSlot(): Either[RejectCode, BlueGreenSlot] =
-    withReadConnection(loadActiveSlotReadOnly)
-
   override def dialect: JdbcSqlDialect = settings.jdbcDialect
 
   override def servingStatus(): Either[RejectCode, ReadSideServingStatus] =
-    withReadConnection(JdbcReadSideSlotLoader.loadServingStatus)
+    withReadConnection(JdbcReadSideStateLoader.loadServingStatus)
 
   override def loadState(): Either[RejectCode, ReadSideProjectionState] =
-    withReadConnection(conn => loadActiveSlotReadOnly(conn).flatMap(loadStateForSlot(conn, _, includeTimeline = true)))
+    withReadConnection(conn => JdbcReadSideStateLoader.loadFullState(conn, includeTimeline = true))
 
   override def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
-      loadActiveSlotForUpdate(conn).flatMap(persistStateForSlot(conn, _, state, settings.maxTokenAuditRetained))
+      lockMetaRowForUpdate(conn).flatMap(_ => persistFullState(conn, state, settings.maxTokenAuditRetained))
     }
 
-  private[readside] def loadFoldStateForSlotInConnection(
-      conn: Connection,
-      slot: BlueGreenSlot
-  ): Either[RejectCode, ReadSideProjectionState] =
-    JdbcReadSideSlotLoader.loadFoldStateForSlot(conn, slot)
+  private[readside] def loadFoldStateInConnection(conn: Connection): Either[RejectCode, ReadSideProjectionState] =
+    JdbcReadSideStateLoader.loadFoldStateForUpdate(conn)
 
-  private[readside] def saveFoldedEventForSlotInConnection(
+  private[readside] def saveFoldedEventInConnection(
       conn: Connection,
-      slot: BlueGreenSlot,
       state: ReadSideProjectionState,
       appendedTimeline: Vector[TimelineView]
   ): Either[RejectCode, Unit] =
-    persistFoldedEventForSlot(conn, slot, state, appendedTimeline, settings.maxTokenAuditRetained)
+    persistFoldedEvent(conn, state, appendedTimeline, settings.maxTokenAuditRetained)
 
-  def loadStateForSlot(slot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
-    withReadConnection(conn => loadStateForSlot(conn, slot, includeTimeline = true))
-
-  private[readside] def saveHaltAuditForSlot(
-      slot: BlueGreenSlot,
-      haltedState: ReadSideProjectionState
-  ): Either[RejectCode, Unit] =
+  private[readside] def saveHaltAudit(haltedState: ReadSideProjectionState): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
-      for {
-        writable <- JdbcReadSideSlotLoader.isSlotWritableForHaltAudit(conn, slot)
-        _ <-
-          if (!writable) Right(())
-          else
-            loadMetaRow(conn, slot).flatMap { metaOpt =>
-              metaOpt.map(_.lifecycle) match {
-                case None | Some(ProjectionLifecycle.Running) =>
-                  persistFoldedEventForSlot(conn, slot, haltedState, Vector.empty, settings.maxTokenAuditRetained)
-                case Some(_) =>
-                  Right(())
-              }
-            }
-      } yield ()
+      loadMetaRowForUpdate(conn).flatMap { metaOpt =>
+        metaOpt.map(_.lifecycle) match {
+          case None | Some(ProjectionLifecycle.Running) | Some(ProjectionLifecycle.Rebuilding(_, _, _)) =>
+            persistFoldedEvent(conn, haltedState, Vector.empty, settings.maxTokenAuditRetained)
+          case Some(ProjectionLifecycle.Halted(_)) =>
+            Right(())
+        }
+      }
     }
 
   override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =
-    withActiveSlotRead { (conn, slot) =>
+    withReadConnection { conn =>
       queryOptionalJson[WorkOrderView](
         conn,
-        "SELECT payload_json FROM monarch_rs_work_order_view WHERE slot_name = ? AND work_order_id = ?",
-        Vector(SqlParam.Str(slot.name), SqlParam.Str(workOrderId.value))
+        "SELECT payload_json FROM monarch_rs_work_order_view WHERE work_order_id = ?",
+        Vector(SqlParam.Str(workOrderId.value))
       )
     }
 
   override def listWorkOrders(limit: Int, offset: Int): Either[RejectCode, Vector[WorkOrderView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         queryJsonList[WorkOrderView](
           conn,
-          "SELECT payload_json FROM monarch_rs_work_order_view WHERE slot_name = ? ORDER BY work_order_id ASC LIMIT ? OFFSET ?",
-          Vector(SqlParam.Str(slot.name), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
+          "SELECT payload_json FROM monarch_rs_work_order_view ORDER BY work_order_id ASC LIMIT ? OFFSET ?",
+          Vector(SqlParam.IntVal(limit), SqlParam.IntVal(offset))
         )
       }
     }
 
   override def getLot(originalLotId: OriginalLotId): Either[RejectCode, Option[LotView]] =
-    withActiveSlotRead { (conn, slot) =>
+    withReadConnection { conn =>
       queryOptionalJson[LotView](
         conn,
-        "SELECT payload_json FROM monarch_rs_lot_view WHERE slot_name = ? AND original_lot_id = ?",
-        Vector(SqlParam.Str(slot.name), SqlParam.Str(originalLotId.value))
+        "SELECT payload_json FROM monarch_rs_lot_view WHERE original_lot_id = ?",
+        Vector(SqlParam.Str(originalLotId.value))
       )
     }
 
@@ -115,26 +97,21 @@ final class JdbcReadSideStore private (
       offset: Int
   ): Either[RejectCode, Vector[LotView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         queryJsonList[LotView](
           conn,
-          "SELECT payload_json FROM monarch_rs_lot_view WHERE slot_name = ? AND work_order_id = ? ORDER BY original_lot_id ASC LIMIT ? OFFSET ?",
-          Vector(
-            SqlParam.Str(slot.name),
-            SqlParam.Str(workOrderId.value),
-            SqlParam.IntVal(limit),
-            SqlParam.IntVal(offset)
-          )
+          "SELECT payload_json FROM monarch_rs_lot_view WHERE work_order_id = ? ORDER BY original_lot_id ASC LIMIT ? OFFSET ?",
+          Vector(SqlParam.Str(workOrderId.value), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
         )
       }
     }
 
   override def getControlPlane(): Either[RejectCode, ControlPlaneView] =
-    withActiveSlotRead { (conn, slot) =>
+    withReadConnection { conn =>
       queryOptionalJson[ControlPlaneView](
         conn,
-        "SELECT payload_json FROM monarch_rs_control_plane_view WHERE slot_name = ? AND singleton_id = ?",
-        Vector(SqlParam.Str(slot.name), SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId))
+        "SELECT payload_json FROM monarch_rs_control_plane_view WHERE singleton_id = ?",
+        Vector(SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId))
       ).map {
         case Some(cp) => cp
         case None => ControlPlaneView.Empty
@@ -142,20 +119,20 @@ final class JdbcReadSideStore private (
     }
 
   override def getEquipmentArea(areaId: AreaId): Either[RejectCode, Option[EquipmentAreaView]] =
-    withActiveSlotRead { (conn, slot) =>
+    withReadConnection { conn =>
       queryOptionalJson[EquipmentAreaView](
         conn,
-        "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE slot_name = ? AND area_id = ?",
-        Vector(SqlParam.Str(slot.name), SqlParam.Str(areaId.value))
+        "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE area_id = ?",
+        Vector(SqlParam.Str(areaId.value))
       )
     }
 
   override def listEquipmentAreas(): Either[RejectCode, Vector[EquipmentAreaView]] =
-    withActiveSlotRead { (conn, slot) =>
+    withReadConnection { conn =>
       queryJsonList[EquipmentAreaView](
         conn,
-        "SELECT payload_json FROM monarch_rs_equipment_area_view WHERE slot_name = ? ORDER BY area_id ASC",
-        Vector(SqlParam.Str(slot.name))
+        "SELECT payload_json FROM monarch_rs_equipment_area_view ORDER BY area_id ASC",
+        Vector.empty
       )
     }
 
@@ -165,11 +142,11 @@ final class JdbcReadSideStore private (
       limit: Int
   ): Either[RejectCode, Vector[TimelineView]] =
     validateTimelineParams(fromSeq, limit).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         queryJsonList[TimelineView](
           conn,
-          "SELECT payload_json FROM monarch_rs_timeline_view WHERE slot_name = ? AND correlation_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
-          Vector(SqlParam.Str(slot.name), SqlParam.Str(correlationId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
+          "SELECT payload_json FROM monarch_rs_timeline_view WHERE correlation_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
+          Vector(SqlParam.Str(correlationId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
         )
       }
     }
@@ -180,33 +157,31 @@ final class JdbcReadSideStore private (
       limit: Int
   ): Either[RejectCode, Vector[TimelineView]] =
     validateTimelineParams(fromSeq, limit).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         queryJsonList[TimelineView](
           conn,
-          "SELECT payload_json FROM monarch_rs_timeline_view WHERE slot_name = ? AND aggregate_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
-          Vector(SqlParam.Str(slot.name), SqlParam.Str(aggregateId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
+          "SELECT payload_json FROM monarch_rs_timeline_view WHERE aggregate_id = ? AND global_seq >= ? ORDER BY global_seq ASC, entry_idx ASC LIMIT ?",
+          Vector(SqlParam.Str(aggregateId), SqlParam.Lng(fromSeq), SqlParam.IntVal(limit))
         )
       }
     }
 
   override def pruneTimelineOlderThan(cutoffMillis: Long): Either[RejectCode, Int] =
     withWriteTransaction { conn =>
-      loadActiveSlotReadOnly(conn).flatMap { slot =>
-        execUpdate(
-          conn,
-          "DELETE FROM monarch_rs_timeline_view WHERE slot_name = ? AND occurred_at_millis < ?",
-          Vector(SqlParam.Str(slot.name), SqlParam.Lng(cutoffMillis))
-        )
-      }
+      execUpdate(
+        conn,
+        "DELETE FROM monarch_rs_timeline_view WHERE occurred_at_millis < ?",
+        Vector(SqlParam.Lng(cutoffMillis))
+      )
     }
 
   override def listViolations(limit: Int, offset: Int): Either[RejectCode, Vector[InvariantViolationView]] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         queryJsonList[InvariantViolationView](
           conn,
-          "SELECT payload_json FROM monarch_rs_invariant_violation_view WHERE slot_name = ? ORDER BY global_seq DESC, violation_id DESC LIMIT ? OFFSET ?",
-          Vector(SqlParam.Str(slot.name), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
+          "SELECT payload_json FROM monarch_rs_invariant_violation_view ORDER BY global_seq DESC, violation_id DESC LIMIT ? OFFSET ?",
+          Vector(SqlParam.IntVal(limit), SqlParam.IntVal(offset))
         )
       }
     }
@@ -217,106 +192,77 @@ final class JdbcReadSideStore private (
       offset: Int
   ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])] =
     validatePageParams(limit, offset).flatMap { _ =>
-      withActiveSlotRead { (conn, slot) =>
+      withReadConnection { conn =>
         for {
           edges <- queryJsonList[SplitMergeEdge](
             conn,
-            "SELECT payload_json FROM monarch_rs_split_merge_edge WHERE slot_name = ? AND original_lot_id = ? ORDER BY global_seq ASC LIMIT ? OFFSET ?",
-            Vector(
-              SqlParam.Str(slot.name),
-              SqlParam.Str(originalLotId.value),
-              SqlParam.IntVal(limit),
-              SqlParam.IntVal(offset)
-            )
+            "SELECT payload_json FROM monarch_rs_split_merge_edge WHERE original_lot_id = ? ORDER BY global_seq ASC LIMIT ? OFFSET ?",
+            Vector(SqlParam.Str(originalLotId.value), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
           )
           branches <- queryJsonList[BranchView](
             conn,
-            "SELECT payload_json FROM monarch_rs_branch_view WHERE slot_name = ? AND original_lot_id = ? ORDER BY branch_id ASC LIMIT ? OFFSET ?",
-            Vector(
-              SqlParam.Str(slot.name),
-              SqlParam.Str(originalLotId.value),
-              SqlParam.IntVal(limit),
-              SqlParam.IntVal(offset)
-            )
+            "SELECT payload_json FROM monarch_rs_branch_view WHERE original_lot_id = ? ORDER BY branch_id ASC LIMIT ? OFFSET ?",
+            Vector(SqlParam.Str(originalLotId.value), SqlParam.IntVal(limit), SqlParam.IntVal(offset))
           )
         } yield (edges, branches)
       }
     }
 
-  override def prepareShadowSlot(): Either[RejectCode, BlueGreenSlot] =
-    withWriteTransaction { conn =>
-      for {
-        current <- loadActiveSlotForUpdate(conn)
-        shadow = current.opposite
-        _ <- clearSlotTables(conn, shadow)
-      } yield shadow
-    }
-
-  /** Marks the authoritative DB active slot as `Rebuilding` (exposing honest `ReadSideServingStatus` to live readers
-    * without interrupting them) and clears the opposite shadow slot in ONE ACID transaction before clearing the shadow
-    * slot's Akka offset via `MonarchJdbcProjection.clearSlotOffset` and starting `JdbcProjection.exactlyOnce`.
+  /** Atomically transitions the single-slot read model into `Rebuilding` (preserving any sticky `haltReason` per R-12),
+    * clears all read-model & timeline tables, and resets watermarks to `0` so official
+    * `ProjectionManagement.clearOffset` can replay cleanly from event `1`.
     */
-  def startShadowRebuild(
-      operatorId: String,
-      reason: String
-  ): Either[RejectCode, (BlueGreenSlot, BlueGreenSlot, ReadSideServingStatus)] =
+  override def beginRebuild(operatorId: String, reason: String): Either[RejectCode, ReadSideProjectionState] =
     withWriteTransaction { conn =>
       for {
-        current <- loadActiveSlotForUpdate(conn)
-        currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        started <- ReadSideFold.rebuildBlueGreen(currentState, RebuildBlueGreenAction.Start(operatorId, reason)) match {
+        currentState <- JdbcReadSideStateLoader.loadFoldStateForUpdate(conn)
+        started <- ReadSideFold.rebuild(currentState, RebuildAction.Start(operatorId, reason)) match {
           case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
           case ProjectionOutcome.SucceededEmpty(next) => Right(next)
           case ProjectionOutcome.Rejected(code) => Left(code)
         }
-        shadow = current.opposite
-        _ <- persistFoldedEventForSlot(conn, current, started, Vector.empty, settings.maxTokenAuditRetained)
-        _ <- clearSlotTables(conn, shadow)
-      } yield {
-        val status = ReadSideServingStatus(current, started.lifecycle, started.lastGlobalSeq, Some(shadow))
-        (current, shadow, status)
-      }
+        resetState = ReadSideProjectionState(
+          lifecycle = started.lifecycle,
+          journalCursor = JournalCursorStatus.Lagging,
+          lastGlobalSeq = 0L
+        )
+        _ <- persistFullState(conn, resetState, settings.maxTokenAuditRetained)
+      } yield resetState
     }
 
-  /** Aborts an in-progress shadow rebuild fail-closed (only when `expectedActiveSlot` is still active and in
-    * `Rebuilding`), deriving the restored lifecycle strictly from `ReadSideFold.onRecoveryCompleted` (so `Halted`
-    * causes remain sticky per `R-20`) and clearing the shadow slot in ONE ACID transaction.
+  override def verifyRebuildState(): Either[RejectCode, Boolean] =
+    withReadConnection(JdbcReadSideStateLoader.verifyRebuildStateInConnection)
+
+  /** Atomically validates I-1..I-10 invariants on the replayed single-slot read tables and transitions `Rebuilding` ->
+    * `Running` (clearing sticky `haltReason`), failing closed if not rebuilding or if verification fails.
     */
-  def abortShadowRebuild(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
+  override def completeRebuild(replayVerified: Boolean): Either[RejectCode, ReadSideProjectionState] =
     withWriteTransaction { conn =>
       for {
-        current <- loadActiveSlotForUpdate(conn)
-        _ <- if (current == expectedActiveSlot) Right(()) else Left(StoreErr)
-        currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        _ <- currentState.lifecycle match {
-          case ProjectionLifecycle.Rebuilding(_, _, _, _) => Right(())
-          case _ => Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
+        currentState <- JdbcReadSideStateLoader.loadFoldStateForUpdate(conn)
+        invariantsOk = replayVerified && InvariantValidator.findFirstBreach(currentState).isEmpty
+        completed <- ReadSideFold.rebuild(currentState, RebuildAction.Complete(invariantsOk)) match {
+          case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
+          case ProjectionOutcome.SucceededEmpty(next) => Right(next)
+          case ProjectionOutcome.Rejected(code) => Left(code)
         }
-        recovered <- applyRecoveryTransition(currentState, journalHasLag = true)
-        _ <- persistFoldedEventForSlot(conn, current, recovered, Vector.empty, settings.maxTokenAuditRetained)
-        _ <- clearSlotTables(conn, current.opposite)
-      } yield recovered
+        _ <- persistFoldedEvent(conn, completed, Vector.empty, settings.maxTokenAuditRetained)
+      } yield completed
     }
 
   /** Production startup `WatermarkRecovery` (`wave_2b2.runtime-binding.json#process.startupOrder` step 2): runs
-    * `ReadSideFold.onRecoveryCompleted` inside ONE ACID transaction, discarding any incomplete shadow slot on
-    * crash-mid-rebuild and restoring `Running` or sticky `Halted(cause)` fail-closed.
+    * `ReadSideFold.onRecoveryCompleted` inside ONE ACID transaction, preserving `Halted` fail-closed and preserving
+    * `Rebuilding` (with sticky `haltReason`) so replay resumes cleanly without losing progress.
     */
   def recoverOnStartup(journalHasLag: Boolean): Either[RejectCode, ReadSideProjectionState] =
     withWriteTransaction { conn =>
       for {
-        current <- loadActiveSlotForUpdate(conn)
-        currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        wasRebuilding = currentState.lifecycle match {
-          case ProjectionLifecycle.Rebuilding(_, _, _, _) => true
-          case _ => false
-        }
+        currentState <- JdbcReadSideStateLoader.loadFoldStateForUpdate(conn)
         recovered <- applyRecoveryTransition(currentState, journalHasLag)
         _ <-
-          if (wasRebuilding || recovered != currentState)
-            persistFoldedEventForSlot(conn, current, recovered, Vector.empty, settings.maxTokenAuditRetained)
+          if (recovered != currentState)
+            persistFoldedEvent(conn, recovered, Vector.empty, settings.maxTokenAuditRetained)
           else Right(())
-        _ <- if (wasRebuilding) clearSlotTables(conn, current.opposite) else Right(())
       } yield recovered
     }
 
@@ -330,103 +276,9 @@ final class JdbcReadSideStore private (
       case ProjectionOutcome.Rejected(code) => Left(code)
     }
 
-  override def writeShadowState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
-    withWriteTransaction { conn =>
-      loadActiveSlotForUpdate(conn).flatMap { current =>
-        persistStateForSlot(conn, current.opposite, state, settings.maxTokenAuditRetained)
-      }
-    }
-
-  override def verifyShadowSlot(): Either[RejectCode, Boolean] =
-    withReadConnection { conn =>
-      for {
-        current <- loadActiveSlotReadOnly(conn)
-        currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-        ok <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, current.opposite)
-      } yield ok
-    }
-
-  /** Atomically verifies the shadow slot against `I-1..I-10` and `requiredShadowWatermark` (including any offending
-    * `violations.globalSeq` when rebuilding from `Halted`, `R-20`), then transitions the active slot's `Rebuilding`
-    * metadata from `ShadowBuildStatus.Building` to `ShadowBuildStatus.Ready`.
-    */
-  def markShadowReady(): Either[RejectCode, ReadSideProjectionState] =
-    withWriteTransaction { conn =>
-      loadActiveSlotForUpdate(conn).flatMap(current => markShadowReadyInConnection(conn, current))
-    }
-
-  def markShadowReady(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, ReadSideProjectionState] =
-    withWriteTransaction { conn =>
-      markShadowReadyInConnection(conn, expectedActiveSlot)
-    }
-
-  private def markShadowReadyInConnection(
-      conn: Connection,
-      expectedCurrent: BlueGreenSlot
-  ): Either[RejectCode, ReadSideProjectionState] =
-    for {
-      current <- loadActiveSlotForUpdate(conn)
-      _ <- if (current == expectedCurrent) Right(()) else Left(StoreErr)
-      currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-      verified <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, current.opposite)
-      marked <- ReadSideFold.rebuildBlueGreen(currentState, RebuildBlueGreenAction.MarkShadowReady(verified)) match {
-        case ProjectionOutcome.Transitioned(_, _, next) => Right(next)
-        case ProjectionOutcome.SucceededEmpty(next) => Right(next)
-        case ProjectionOutcome.Rejected(code) => Left(code)
-      }
-      _ <- persistFoldedEventForSlot(conn, current, marked, Vector.empty, settings.maxTokenAuditRetained)
-    } yield marked
-
-  override def commitBlueGreenSwap(): Either[RejectCode, BlueGreenSlot] =
-    withWriteTransaction { conn =>
-      loadActiveSlotForUpdate(conn).flatMap(current => commitSwapInConnection(conn, current))
-    }
-
-  /** Compare-and-swap atomic Blue-Green pointer cutover (`WHERE pointer_id = 'active-slot' AND active_slot = ?`).
-    * Enforces inside the same ACID transaction that the current slot is `Rebuilding(_, ShadowBuildStatus.Ready, _, _)`
-    * and the shadow slot is `Running` with clean `I-1..I-10` invariants and watermark `>= requiredShadowWatermark`.
-    */
-  def commitBlueGreenSwap(expectedActiveSlot: BlueGreenSlot): Either[RejectCode, BlueGreenSlot] =
-    withWriteTransaction { conn =>
-      commitSwapInConnection(conn, expectedActiveSlot)
-    }
-
-  private def commitSwapInConnection(
-      conn: Connection,
-      expectedCurrent: BlueGreenSlot
-  ): Either[RejectCode, BlueGreenSlot] = {
-    val nextSlot = expectedCurrent.opposite
-    for {
-      current <- loadActiveSlotForUpdate(conn)
-      _ <- if (current == expectedCurrent) Right(()) else Left(StoreErr)
-      currentState <- loadStateForSlot(conn, current, includeTimeline = false)
-      _ <- currentState.lifecycle match {
-        case ProjectionLifecycle.Rebuilding(_, ShadowBuildStatus.Ready, _, _) => Right(())
-        case _ => Left(StoreErr)
-      }
-      shadowOk <- JdbcReadSideSlotLoader.verifyShadowInConnection(conn, currentState, nextSlot)
-      _ <- if (shadowOk) Right(()) else Left(StoreErr)
-      _ <- compareAndSwapActiveSlotInConnection(conn, expectedCurrent, nextSlot)
-    } yield nextSlot
-  }
-
-  override def discardShadowSlot(): Either[RejectCode, Unit] =
-    withWriteTransaction { conn =>
-      loadActiveSlotForUpdate(conn).flatMap { current =>
-        clearSlotTables(conn, current.opposite)
-      }
-    }
-
   override def close(): Unit =
     if (closedFlag.compareAndSet(false, true)) {
       ownedPool.foreach(_.close())
-    }
-
-  // --- Internal JDBC connection & decoding helpers ---
-
-  private def withActiveSlotRead[A](fn: (Connection, BlueGreenSlot) => Either[RejectCode, A]): Either[RejectCode, A] =
-    withReadConnection { conn =>
-      loadActiveSlotReadOnly(conn).flatMap(slot => fn(conn, slot))
     }
 
   private def withReadConnection[A](fn: Connection => Either[RejectCode, A]): Either[RejectCode, A] =
@@ -475,13 +327,6 @@ final class JdbcReadSideStore private (
   private def validateTimelineParams(fromSeq: Long, limit: Int): Either[RejectCode, Unit] =
     if (fromSeq >= 0L && limit > 0) Right(())
     else Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidReadSideSettings))
-
-  private def loadStateForSlot(
-      conn: Connection,
-      slot: BlueGreenSlot,
-      includeTimeline: Boolean
-  ): Either[RejectCode, ReadSideProjectionState] =
-    JdbcReadSideSlotLoader.loadStateForSlot(conn, slot, includeTimeline)
 }
 
 object JdbcReadSideStore {
@@ -540,10 +385,8 @@ object JdbcReadSideStore {
         if (!autoCreateTables) conn.setReadOnly(true)
         try {
           val init =
-            if (autoCreateTables)
-              createReadSideTablesIfNotExists(conn).flatMap(_ => ensureActiveSlotInitialized(conn)).map(_ => ())
-            else
-              loadActiveSlotReadOnly(conn).map(_ => ())
+            if (autoCreateTables) createReadSideTablesIfNotExists(conn)
+            else verifyReadSideSchemaReady(conn)
           init match {
             case Right(()) =>
               if (autoCreateTables) conn.commit() else conn.rollback()

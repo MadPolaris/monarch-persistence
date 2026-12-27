@@ -9,9 +9,7 @@ private[readside] object ReadSideTableFoldHelper {
     state.lifecycle match {
       case ProjectionLifecycle.Halted(_) =>
         ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted))
-      case ProjectionLifecycle.Rebuilding(_, _, _, _) =>
-        ProjectionOutcome.Rejected(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding))
-      case ProjectionLifecycle.Running =>
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(_, _, _) =>
         validateFoldCommand(state, cmd) match {
           case Left(reject) => ProjectionOutcome.Rejected(reject)
           case Right(()) => ProjectionOutcome.SucceededEmpty(applyFoldTableDelta(state, cmd))

@@ -738,7 +738,6 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         conwipMaxInFlightItems = 20L,
         conwipMaxInFlightBytes = 1000L,
         woTotalRegisteredItems = 10L,
@@ -878,8 +877,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     val baseState = ReadSideProjectionContractTckHarness.buildState(
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
-        haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false
+        haltReason = HaltCause.NoneName
       )
     )
     val baseCmd = FoldReadTableCommand(
@@ -1069,7 +1067,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
   }
 
   test(
-    "ReadSideProjectionRunner executes end-to-end catchUp, fail-closed halt, atomic blue-green rebuild recovery, and timeline pruning"
+    "ReadSideProjectionRunner executes end-to-end catchUp, fail-closed halt, single-slot rebuild recovery, and timeline pruning"
   ) {
     val tmpDir: Path = Files.createTempDirectory("monarch-runner-test-")
     val settings = ReadSideProjectionSettings.create(30, 10, 5000, 50).fold(e => fail(s"$e"), identity)
@@ -1191,9 +1189,8 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       )
       val halted = runner.catchUpOnce(BaseTs).fold(e => fail(s"$e"), identity)
       assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.SequenceGap))
-      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
 
-      // Repair feed and run audited blue-green rebuild -> atomically flips Blue -> Green and returns Running
+      // Repair feed and run audited single-slot rebuild -> returns Running with exact replayed state
       feed = cleanEnvelopes ++ Vector(
         JournalEnvelopeAdapter.fromControlPlaneEvent(
           7L,
@@ -1226,10 +1223,8 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         )
       )
       val rebuilt =
-        runner.executeFullBlueGreenRebuild("op-sre", "repaired-gap", BaseTs + 10L).fold(e => fail(s"$e"), identity)
+        runner.executeSingleSlotRebuild("op-sre", "repaired-gap", BaseTs + 10L).fold(e => fail(s"$e"), identity)
       assert(rebuilt.lifecycle == ProjectionLifecycle.Running)
-      assert(rebuilt.activeSlot == BlueGreenSlot.Green)
-      assert(store.activeSlot() == Right(BlueGreenSlot.Green))
       assert(rebuilt.lastGlobalSeq == 9L)
       assert(rebuilt.controlPlane.systemGeneration == 3L)
     } finally {
@@ -1238,7 +1233,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
   }
 
   test(
-    "ReadSideProjectionRunner.executeFullBlueGreenRebuild rolls back active slot and discards shadow DB when shadow verification fails"
+    "ReadSideProjectionRunner.executeSingleSlotRebuild fails closed when replay verification fails and allows clean retry"
   ) {
     val tmpDir: Path = Files.createTempDirectory("monarch-runner-rollback-")
     val settings = ReadSideProjectionSettings.create(30, 10, 5000, 50).fold(e => fail(s"$e"), identity)
@@ -1284,22 +1279,19 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       val halted = runner.catchUpOnce(BaseTs + 10L).fold(e => fail(s"$e"), identity)
       assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.SequenceGap))
 
-      // Attempt rebuild BEFORE fixing journal -> shadow verification fails, active slot MUST NOT stay stuck in Rebuilding
-      val failedRebuild = runner.executeFullBlueGreenRebuild("op-sre", "premature-rebuild", BaseTs + 20L)
+      // Attempt rebuild BEFORE fixing journal -> replay verification fails, store MUST NOT stay stuck in Rebuilding
+      val failedRebuild = runner.executeSingleSlotRebuild("op-sre", "premature-rebuild", BaseTs + 20L)
       assert(
-        failedRebuild == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+        failedRebuild == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
       )
-      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
-      assert(store.verifyShadowSlot() == Right(false))
       val afterFailedLoad = store.loadState().fold(e => fail(s"$e"), identity)
       assert(afterFailedLoad.lifecycle == ProjectionLifecycle.Halted(HaltCause.SequenceGap))
 
       // Repair journal and retry rebuild -> MUST succeed (not rejected with PROJECTION_REBUILD_ALREADY_IN_PROGRESS)
       feed = Vector(env1, repairedEnv)
       val recovered =
-        runner.executeFullBlueGreenRebuild("op-sre", "repaired-retry", BaseTs + 30L).fold(e => fail(s"$e"), identity)
+        runner.executeSingleSlotRebuild("op-sre", "repaired-retry", BaseTs + 30L).fold(e => fail(s"$e"), identity)
       assert(recovered.lifecycle == ProjectionLifecycle.Running)
-      assert(recovered.activeSlot == BlueGreenSlot.Green)
       assert(recovered.lastGlobalSeq == 2L)
     } finally {
       store.close()
@@ -1312,8 +1304,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     val baseState = ReadSideProjectionContractTckHarness.buildState(
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
-        haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false
+        haltReason = HaltCause.NoneName
       )
     )
 
@@ -1929,7 +1920,6 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         conwipMaxInFlightItems = 20L,
         conwipMaxInFlightBytes = 1000L,
         woTotalRegisteredItems = 10L,
@@ -3156,7 +3146,6 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         areaMaxItems = 100L,
         areaMaxBytes = 4096L
       )
@@ -3259,7 +3248,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     assert(woOpenView.totalRegisteredAmountMinor == 700L)
     assert(InvariantValidator.findFirstBreach(sOpen).isEmpty)
 
-    // 3. Runner catchUpOnce transitions Lagging -> CaughtUp when headSeq <= lastGlobalSeq, and replayAllIntoShadow fails closed on truncated tail
+    // 3. Runner catchUpOnce transitions Lagging -> CaughtUp when headSeq <= lastGlobalSeq, and replayAllSingleSlot fails closed on truncated tail
     val tmpDir: Path = Files.createTempDirectory("monarch-runner-trunc-")
     val settings = ReadSideProjectionSettings.create(30, 10, 5000, 50).fold(e => fail(s"$e"), identity)
     val store = openH2Store(tmpDir, settings)
@@ -3279,10 +3268,9 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         readHead = () => Right(5L)
       )
       val runner2 = new ReadSideProjectionRunner(store, truncatedSource, settings)
-      val res = runner2.executeFullBlueGreenRebuild("op-sre", "truncated-test", BaseTs + 20L)
-      assert(res == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed)))
-      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
-      assert(store.verifyShadowSlot() == Right(false))
+      val res = runner2.executeSingleSlotRebuild("op-sre", "truncated-test", BaseTs + 20L)
+      assert(res == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed)))
+      assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Running))
     } finally {
       store.close()
     }
@@ -3310,7 +3298,6 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         lastAggregateSeq = 9L,
         conwipMaxInFlightItems = 10L,
         woTotalRegisteredItems = 10L,
@@ -3578,7 +3565,6 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       ReadSideProjectionContractTckHarness.SeedStateInput(
         projectionPhase = ProjectionLifecycle.RunningPhaseName,
         haltReason = HaltCause.NoneName,
-        rebuildShadowReady = false,
         lotTotalItems = 10L,
         lotLiveBranchItems = 0L,
         lotTerminalBranchItems = 10L,
@@ -3725,20 +3711,18 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
       assert(halted.violations.lastOption.map(_.invariantCode) == Some(ReadSideConstants.InvariantI3))
 
-      // Rebuild WITHOUT fixing the breach MUST fail shadow verification (capacities preserved, NOT wiped!)
-      val blockedRebuild = runner.executeFullBlueGreenRebuild("op-sre", "unrepaired-i3", BaseTs + 20L)
+      // Rebuild WITHOUT fixing the breach MUST fail replay verification (capacities preserved, NOT wiped!)
+      val blockedRebuild = runner.executeSingleSlotRebuild("op-sre", "unrepaired-i3", BaseTs + 20L)
       assert(
-        blockedRebuild == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+        blockedRebuild == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
       )
-      assert(store.activeSlot() == Right(BlueGreenSlot.Blue))
       assert(store.loadState().map(_.lifecycle) == Right(ProjectionLifecycle.Halted(HaltCause.InvariantViolation)))
 
-      // Repair breach to 8 <= 10 items and rebuild -> succeeds on Green with exact seeded capacities preserved
+      // Repair breach to 8 <= 10 items and rebuild -> succeeds with exact seeded capacities preserved
       feed = Vector(validEnv)
       val rebuilt =
-        runner.executeFullBlueGreenRebuild("op-sre", "repaired-i3", BaseTs + 30L).fold(e => fail(s"$e"), identity)
+        runner.executeSingleSlotRebuild("op-sre", "repaired-i3", BaseTs + 30L).fold(e => fail(s"$e"), identity)
       assert(rebuilt.lifecycle == ProjectionLifecycle.Running)
-      assert(rebuilt.activeSlot == BlueGreenSlot.Green)
       val rebuiltArea = rebuilt.areas(AreaIdVal)
       assert(rebuiltArea.maxItems == 10L)
       assert(rebuiltArea.maxBytes == 1024L)
@@ -3767,7 +3751,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         feed2 = Vector(validEnv)
         val rebuilt2 =
           runner2
-            .executeFullBlueGreenRebuild("op-sre", "cfg-cap-rebuild", BaseTs + 50L)
+            .executeSingleSlotRebuild("op-sre", "cfg-cap-rebuild", BaseTs + 50L)
             .fold(e => fail(s"$e"), identity)
         assert(rebuilt2.lifecycle == ProjectionLifecycle.Running)
         assert(rebuilt2.areas(AreaIdVal).maxItems == 10L)
@@ -5830,12 +5814,11 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     assert(sEsc.lots(lotA).pendingBreakpoints.head.escalationState == ReadSideConstants.EscalationNormal)
     assert(sEsc.lots(lotB).pendingBreakpoints.head.escalationState == ReadSideConstants.EscalationEscalated60m)
 
-    // 5. Runner enforces replayed.lifecycle == Running && invariants clean even when custom SPI.verifyShadowSlot() returns Right(true)
+    // 5. Runner enforces replayed invariants clean even when custom SPI.verifyRebuildState() returns Right(true)
     val tmpDir = java.nio.file.Files.createTempDirectory("monarch-runner-spi-verify-")
     val settings = ReadSideProjectionSettings.create(30, 100, 5000, 50).fold(e => fail(s"$e"), identity)
     val underlying = openH2Store(tmpDir, settings)
     val naiveVerifySpi = new ReadSideStoreSpi {
-      override def activeSlot(): Either[RejectCode, BlueGreenSlot] = underlying.activeSlot()
       override def dialect: JdbcSqlDialect = underlying.dialect
       override def servingStatus(): Either[RejectCode, ReadSideServingStatus] = underlying.servingStatus()
       override def loadState(): Either[RejectCode, ReadSideProjectionState] = underlying.loadState()
@@ -5875,12 +5858,11 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           offset: Int
       ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])] =
         underlying.listBranchesByLot(originalLotId, limit, offset)
-      override def prepareShadowSlot(): Either[RejectCode, BlueGreenSlot] = underlying.prepareShadowSlot()
-      override def writeShadowState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
-        underlying.writeShadowState(state)
-      override def verifyShadowSlot(): Either[RejectCode, Boolean] = Right(true) // Naive storage-only SPI!
-      override def commitBlueGreenSwap(): Either[RejectCode, BlueGreenSlot] = underlying.commitBlueGreenSwap()
-      override def discardShadowSlot(): Either[RejectCode, Unit] = underlying.discardShadowSlot()
+      override def beginRebuild(operatorId: String, reason: String): Either[RejectCode, ReadSideProjectionState] =
+        underlying.beginRebuild(operatorId, reason)
+      override def verifyRebuildState(): Either[RejectCode, Boolean] = Right(true) // Naive storage-only SPI!
+      override def completeRebuild(replayVerified: Boolean): Either[RejectCode, ReadSideProjectionState] =
+        underlying.completeRebuild(replayVerified)
       override def close(): Unit = underlying.close()
     }
     try {
@@ -5902,13 +5884,12 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         readHead = () => Right(1L)
       )
       val runner = new ReadSideProjectionRunner(naiveVerifySpi, haltedSource, settings)
-      val rebuildRes = runner.executeFullBlueGreenRebuild("op-r2", "must-reject-halted-shadow", BaseTs + 20L)
+      val rebuildRes = runner.executeSingleSlotRebuild("op-r2", "must-reject-halted-replay", BaseTs + 20L)
       assert(
-        rebuildRes == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionShadowVerificationFailed))
+        rebuildRes == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
       )
-      assert(underlying.activeSlot() == Right(BlueGreenSlot.Blue))
-      val afterRollback = underlying.loadState().fold(e => fail(s"$e"), identity)
-      assert(afterRollback.lifecycle == ProjectionLifecycle.Running)
+      val afterFail = underlying.loadState().fold(e => fail(s"$e"), identity)
+      assert(afterFail.lifecycle == ProjectionLifecycle.Halted(HaltCause.UnknownEventType))
     } finally {
       naiveVerifySpi.close()
     }

@@ -39,8 +39,6 @@ private[readside] final class ReadSideQueryHandler(
         projectionPhase = serving.lifecycle.phaseName,
         projectionHealth = stateProvider().projectionHealth.name,
         dataSourceMode = mode,
-        servingSlot = serving.servingSlot.name,
-        rebuildTargetSlot = serving.rebuildTargetSlot.map(_.name),
         violationCount = violations.size
       )
     }
@@ -50,29 +48,48 @@ private[readside] final class ReadSideQueryHandler(
       limit: Int,
       offset: Int
   ): Either[RejectCode, MonitorSnapshotResponse] =
-    for {
-      serving <- store.servingStatus()
-      workOrders <- workOrderFilter match {
-        case Some(woId) => store.getWorkOrder(woId).map(_.toVector)
-        case None => store.listWorkOrders(limit, offset)
+    store.servingStatus().flatMap { serving =>
+      serving.lifecycle match {
+        case ProjectionLifecycle.Rebuilding(_, _, _) =>
+          // Honest single-slot rebuild visibility: never serve partial/stale rows pretending to be live data.
+          Right(
+            MonitorSnapshotResponse(
+              snapshotSeq = serving.lastGlobalSeq,
+              projectionPhase = serving.lifecycle.phaseName,
+              dataSourceMode = dataSourceModeFor(serving.lifecycle),
+              workOrders = Vector.empty,
+              lots = Vector.empty,
+              controlPlane = ControlPlaneView.Empty,
+              areas = Vector.empty,
+              violations = Vector.empty,
+              limit = limit,
+              offset = offset
+            )
+          )
+        case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
+          for {
+            workOrders <- workOrderFilter match {
+              case Some(woId) => store.getWorkOrder(woId).map(_.toVector)
+              case None => store.listWorkOrders(limit, offset)
+            }
+            lots <- loadSnapshotLots(workOrderFilter, workOrders, limit, offset)
+            cp <- store.getControlPlane()
+            areas <- store.listEquipmentAreas()
+            violations <- store.listViolations(limit, offset)
+          } yield MonitorSnapshotResponse(
+            snapshotSeq = serving.lastGlobalSeq,
+            projectionPhase = serving.lifecycle.phaseName,
+            dataSourceMode = dataSourceModeFor(serving.lifecycle),
+            workOrders = workOrders,
+            lots = lots,
+            controlPlane = cp,
+            areas = areas,
+            violations = violations,
+            limit = limit,
+            offset = offset
+          )
       }
-      lots <- loadSnapshotLots(workOrderFilter, workOrders, limit, offset)
-      cp <- store.getControlPlane()
-      areas <- store.listEquipmentAreas()
-      violations <- store.listViolations(limit, offset)
-    } yield MonitorSnapshotResponse(
-      snapshotSeq = serving.lastGlobalSeq,
-      servingSlot = serving.servingSlot.name,
-      projectionPhase = serving.lifecycle.phaseName,
-      dataSourceMode = dataSourceModeFor(serving.lifecycle),
-      workOrders = workOrders,
-      lots = lots,
-      controlPlane = cp,
-      areas = areas,
-      violations = violations,
-      limit = limit,
-      offset = offset
-    )
+    }
 
   def loadWorkOrderDetail(
       wo: WorkOrderView,
@@ -149,8 +166,8 @@ private[readside] final class ReadSideQueryHandler(
 
   private def dataSourceModeFor(lifecycle: ProjectionLifecycle): String =
     lifecycle match {
-      case ProjectionLifecycle.Rebuilding(_, _, _, _) => ReadSideApiConstants.DataSourceModeReplay
-      case _ => ReadSideApiConstants.DataSourceModeLive
+      case ProjectionLifecycle.Rebuilding(_, _, _) => ReadSideApiConstants.DataSourceModeReplay
+      case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) => ReadSideApiConstants.DataSourceModeLive
     }
 
   private def loadSnapshotLots(

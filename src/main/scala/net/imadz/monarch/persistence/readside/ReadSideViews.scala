@@ -26,27 +26,16 @@ object HaltCause {
   }
 }
 
-/** Transient rebuild shadow readiness scoped strictly to `ProjectionLifecycle.Rebuilding`. */
-sealed trait ShadowBuildStatus {
-  def isReady: Boolean
-}
-
-object ShadowBuildStatus {
-  case object Building extends ShadowBuildStatus { val isReady: Boolean = false }
-  case object Ready extends ShadowBuildStatus { val isReady: Boolean = true }
-}
-
-/** Statechart-driven Sum Type encoding `Phase x FaultReason x RebuildShadow` (monarch_statecharts.json):
-  *   - `Running`: guarantees `haltReason == "None"` and `rebuildShadowReady == false`.
-  *   - `Halted(cause)`: guarantees non-None `HaltCause` (`HALTED_REQUIRES_FAULT_REASON`) and
-  *     `rebuildShadowReady == false`.
-  *   - `Rebuilding(preservedCause, shadowStatus, operatorId, reason)`: preserves sticky `haltReason` across rebuild
-  *     until atomic swap completion (`HALT_REASON_STICKY_ACROSS_REBUILD` / R-20).
+/** Statechart-driven Sum Type encoding `Phase x FaultReason` (`monarch_statecharts.json`, single-slot per Barry
+  * 2026-12-27 decision):
+  *   - `Running`: guarantees `haltReason == "None"`.
+  *   - `Halted(cause)`: guarantees non-None `HaltCause` (`HALTED_REQUIRES_FAULT_REASON`).
+  *   - `Rebuilding(preservedCause, operatorId, reason)`: preserves sticky `haltReason` across single-slot replay
+  *     rebuild until verified completion (`HALT_REASON_STICKY_ACROSS_REBUILD` / R-20).
   */
 sealed trait ProjectionLifecycle {
   def phaseName: String
   def haltReasonName: String
-  def rebuildShadowReady: Boolean
 }
 
 object ProjectionLifecycle {
@@ -57,55 +46,24 @@ object ProjectionLifecycle {
   case object Running extends ProjectionLifecycle {
     val phaseName: String = RunningPhaseName
     val haltReasonName: String = HaltCause.NoneName
-    val rebuildShadowReady: Boolean = false
   }
 
   final case class Halted(cause: HaltCause) extends ProjectionLifecycle {
     val phaseName: String = HaltedPhaseName
     def haltReasonName: String = cause.name
-    val rebuildShadowReady: Boolean = false
   }
 
   final case class Rebuilding(
       preservedCause: Option[HaltCause],
-      shadowStatus: ShadowBuildStatus,
       operatorId: String,
       reason: String
   ) extends ProjectionLifecycle {
     val phaseName: String = RebuildingPhaseName
     def haltReasonName: String = preservedCause.fold(HaltCause.NoneName)(_.name)
-    def rebuildShadowReady: Boolean = shadowStatus.isReady
   }
 }
 
-/** Orthogonal Region 4: active JDBC ACID Blue/Green slot. */
-sealed trait BlueGreenSlot {
-  def name: String
-  def opposite: BlueGreenSlot
-}
-
-object BlueGreenSlot {
-  val BlueName: String = "Blue"
-  val GreenName: String = "Green"
-
-  case object Blue extends BlueGreenSlot {
-    val name: String = BlueName
-    def opposite: BlueGreenSlot = Green
-  }
-
-  case object Green extends BlueGreenSlot {
-    val name: String = GreenName
-    def opposite: BlueGreenSlot = Blue
-  }
-
-  def parse(raw: String): Option[BlueGreenSlot] = raw match {
-    case BlueName => Some(Blue)
-    case GreenName => Some(Green)
-    case _ => None
-  }
-}
-
-/** Orthogonal Region 5: transient journal cursor catch-up status (resets to `Lagging` on crash). */
+/** Orthogonal Region 3: transient journal cursor catch-up status (resets to `Lagging` on crash). */
 sealed trait JournalCursorStatus {
   def isCaughtUp: Boolean
 }
@@ -522,10 +480,9 @@ final case class InvariantWitnessState(
     hostCompletedAtByUnit: Map[EquipmentId, Long] = Map.empty
 )
 
-/** Complete pure state of the `monarch-readside` projection engine. */
+/** Complete pure state of the single-slot `monarch-readside` projection engine. */
 final case class ReadSideProjectionState(
     lifecycle: ProjectionLifecycle = ProjectionLifecycle.Running,
-    activeSlot: BlueGreenSlot = BlueGreenSlot.Blue,
     journalCursor: JournalCursorStatus = JournalCursorStatus.CaughtUp,
     lastGlobalSeq: Long = 0L,
     aggregateVersions: Map[String, Long] = Map.empty,

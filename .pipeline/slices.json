@@ -379,7 +379,7 @@
       "wave_2b2/readside_projection_fold_read_tables.ears",
       "wave_2b2/readside_projection_ingest_envelope.ears",
       "wave_2b2/readside_projection_on_recovery_completed.ears",
-      "wave_2b2/readside_projection_rebuild_blue_green.ears",
+      "wave_2b2/readside_projection_rebuild.ears",
       "wave_2b2/readside_projection_validate_invariants.ears"
     ],
     "target_files": [
@@ -457,7 +457,7 @@
       "wave_2b2/readside_projection_fold_read_tables.ears",
       "wave_2b2/readside_projection_ingest_envelope.ears",
       "wave_2b2/readside_projection_on_recovery_completed.ears",
-      "wave_2b2/readside_projection_rebuild_blue_green.ears",
+      "wave_2b2/readside_projection_rebuild.ears",
       "wave_2b2/readside_projection_validate_invariants.ears"
     ],
     "target_files": [

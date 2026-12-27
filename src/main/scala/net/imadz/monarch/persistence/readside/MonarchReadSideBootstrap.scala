@@ -329,7 +329,7 @@ object MonarchReadSideBootstrap {
           configuredAreaCapacities = configuredAreaCapacities,
           cleanupOnce = cleanupOnce
         )
-        val actorName = s"monarch-readside-sup-${recovered.activeSlot.name.toLowerCase}-${UUID.randomUUID().toString}"
+        val actorName = s"monarch-readside-sup-${UUID.randomUUID().toString}"
         val props = DispatcherSelector.fromConfig(BlockingJdbcDispatcherConfig)
         Some(system.systemActorOf(behavior, actorName, props))
     }
@@ -348,20 +348,20 @@ object MonarchReadSideBootstrap {
       cleanupOnce: () => Unit
   ): Behavior[ReadSideSupervisorCommand] =
     Behaviors.setup { ctx =>
+      val _ = recovered
       val postCommitHook: ProjectionEnvelope => Unit = env => ctx.self ! ReadSideSupervisorCommand.PublishCommitted(env)
       val haltHook: RejectCode => Unit = _ => ctx.self ! ReadSideSupervisorCommand.ProjectionHalted
       val projection = MonarchJdbcProjection.exactlyOnce(
         system = system,
         dataSource = projectionDataSource,
         store = projectionStore,
-        targetSlot = recovered.activeSlot,
         tag = tag,
         projectionName = projectionName,
         configuredAreaCapacities = configuredAreaCapacities,
         afterCommit = Some(postCommitHook),
         onHalted = Some(haltHook)
       )
-      val child = ctx.spawn(ProjectionBehavior(projection), s"projection-${recovered.activeSlot.name.toLowerCase}")
+      val child = ctx.spawn(ProjectionBehavior(projection), "monarch-readside-projection")
       ctx.watch(child)
       runningSupervisor(child, queryStore, sseHub, server, cleanupOnce)
     }
@@ -396,7 +396,7 @@ object MonarchReadSideBootstrap {
           Behaviors.same
       }
 
-  private def haltingSupervisor(
+  private[readside] def haltingSupervisor(
       cleanupOnce: () => Unit,
       shutdownRequested: Boolean
   ): Behavior[ReadSideSupervisorCommand] =
@@ -420,7 +420,7 @@ object MonarchReadSideBootstrap {
           Behaviors.same
       }
 
-  private def stoppingSupervisor(cleanupOnce: () => Unit): Behavior[ReadSideSupervisorCommand] =
+  private[readside] def stoppingSupervisor(cleanupOnce: () => Unit): Behavior[ReadSideSupervisorCommand] =
     Behaviors
       .receiveMessage[ReadSideSupervisorCommand] { _ =>
         Behaviors.same
@@ -434,7 +434,7 @@ object MonarchReadSideBootstrap {
           Behaviors.same
       }
 
-  private def idleAfterHaltSupervisor(cleanupOnce: () => Unit): Behavior[ReadSideSupervisorCommand] =
+  private[readside] def idleAfterHaltSupervisor(cleanupOnce: () => Unit): Behavior[ReadSideSupervisorCommand] =
     Behaviors
       .receiveMessage[ReadSideSupervisorCommand] {
         case ReadSideSupervisorCommand.PublishCommitted(_) => Behaviors.same
@@ -448,26 +448,37 @@ object MonarchReadSideBootstrap {
         Behaviors.same
       }
 
-  private def publishCommittedPatch(
+  private[readside] def publishCommittedPatch(
       queryStore: JdbcReadSideStore,
       sseHub: ReadSideSseHub,
       server: ReadSideServer,
       env: ProjectionEnvelope
   ): Unit = {
-    val _ = queryStore.servingStatus().foreach { status =>
-      val health = status.lifecycle match {
-        case ProjectionLifecycle.Halted(_) => ProjectionHealthState.Halted
-        case _ => ProjectionHealthState.Healthy
-      }
-      val _ = server.syncProjectionHealth(health)
+    val isRebuilding = queryStore.servingStatus() match {
+      case Right(status) =>
+        val health = status.lifecycle match {
+          case ProjectionLifecycle.Halted(_) => ProjectionHealthState.Halted
+          case ProjectionLifecycle.Rebuilding(_, _, _) => ProjectionHealthState.Lagging
+          case ProjectionLifecycle.Running => ProjectionHealthState.Healthy
+        }
+        val _ = server.syncProjectionHealth(health)
+        status.lifecycle match {
+          case ProjectionLifecycle.Rebuilding(_, _, _) => true
+          case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) => false
+        }
+      case Left(_) => false
     }
-    resolveRowPatch(queryStore, env) match {
-      case Some(patch) => sseHub.publish(patch)
-      case None => sseHub.recordUnbufferedSeq(env.globalSeq)
+    if (isRebuilding) {
+      sseHub.recordUnbufferedSeq(env.globalSeq)
+    } else {
+      resolveRowPatch(queryStore, env) match {
+        case Some(patch) => sseHub.publish(patch)
+        case None => sseHub.recordUnbufferedSeq(env.globalSeq)
+      }
     }
   }
 
-  private def resolveRowPatch(
+  private[readside] def resolveRowPatch(
       queryStore: JdbcReadSideStore,
       env: ProjectionEnvelope
   ): Option[SsePatchEnvelope] =
@@ -515,14 +526,14 @@ object MonarchReadSideBootstrap {
         }
     }
 
-  private def extractAreaId(env: ProjectionEnvelope): AreaId =
+  private[readside] def extractAreaId(env: ProjectionEnvelope): AreaId =
     env.payload match {
       case JournalEventPayload.Host(areaId, _, _) => areaId
       case JournalEventPayload.Area(areaId, _) => areaId
       case _ => AreaId(env.aggregateId)
     }
 
-  private def deriveHealthState(state: ReadSideProjectionState): ProjectionHealthState =
+  private[readside] def deriveHealthState(state: ReadSideProjectionState): ProjectionHealthState =
     state.lifecycle match {
       case ProjectionLifecycle.Halted(_) => ProjectionHealthState.Halted
       case _ =>

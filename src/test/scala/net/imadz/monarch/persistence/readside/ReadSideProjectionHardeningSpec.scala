@@ -2077,7 +2077,7 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
       assert(adaptedUnknown.eventType == "java.lang.String")
 
       // 2. MonarchJdbcProjectionHandler.process: Unknown event -> checkInvariantsOrHalt HaltAndRollback -> saves Halted(UnknownEventType)
-      val handler = new MonarchJdbcProjectionHandler(store, BlueGreenSlot.Blue)
+      val handler = new MonarchJdbcProjectionHandler(store)
       val session1 = new MonarchJdbcSession(store.dataSource)
       val exUnknown = intercept[MonarchProjectionAbortException] {
         handler.process(session1, EventEnvelope[AnyRef](Sequence(1L), "bogus-pid", 1L, "not-a-domain-event", BaseTs))
@@ -2090,7 +2090,7 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
       assert(haltedAfterUnknown.violations.size == 1)
 
       // 2b. MonarchJdbcProjectionHandler.process: Rejected envelope (sequenceNr = 0) -> buildHaltedAuditState -> saves Halted(InvariantViolation)
-      assert(store.saveState(ReadSideProjectionState(activeSlot = BlueGreenSlot.Blue)) == Right(()))
+      assert(store.saveState(ReadSideProjectionState()) == Right(()))
       val session1b = new MonarchJdbcSession(store.dataSource)
       val exRejected = intercept[MonarchProjectionAbortException] {
         handler.process(
@@ -2120,30 +2120,59 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
       session2.rollback()
       session2.close()
 
-      // 4. Handler invoked while Rebuilding -> RollbackOnly(PROJECTION_REBUILDING)
-      val _ = store.startShadowRebuild("op-rb", "test-rebuilding").fold(e => fail(s"$e"), v => v)
-      val session3 = new MonarchJdbcSession(store.dataSource)
-      val exRebuilding = intercept[MonarchProjectionAbortException] {
-        handler.process(session3, woEnv)
-      }
-      assert(exRebuilding.code == CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionRebuilding))
-      session3.rollback()
-      session3.close()
-
-      // 5. abortShadowRebuild restores sticky Halted(InvariantViolation) & rejects when not Rebuilding or wrong slot
+      // 4. Single-slot beginRebuild from Halted preserves sticky Halted(InvariantViolation) and allows replay folding!
+      val startedReb = store.beginRebuild("op-rb", "test-rebuilding").fold(e => fail(s"$e"), v => v)
       assert(
-        store.abortShadowRebuild(BlueGreenSlot.Green) ==
-          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+        startedReb.lifecycle == ProjectionLifecycle.Rebuilding(
+          Some(HaltCause.InvariantViolation),
+          "op-rb",
+          "test-rebuilding"
+        )
       )
-      val aborted = store.abortShadowRebuild(BlueGreenSlot.Blue).fold(e => fail(s"$e"), v => v)
-      assert(aborted.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+      val rebWoEnv = EventEnvelope[AnyRef](
+        Sequence(1L),
+        s"${MonarchProjectionTags.WorkOrderPrefix}${WoId.value}",
+        1L,
+        WorkOrderEvent.WorkOrderActivated(
+          ActivationKey("ak-reb-1"),
+          WoId,
+          "fp-reb-1",
+          None,
+          DefaultConwip,
+          Some(100L),
+          Some(10000L),
+          BaseTs + 1L
+        ),
+        BaseTs + 1L
+      )
+      val session3 = new MonarchJdbcSession(store.dataSource)
+      handler.process(session3, rebWoEnv)
+      session3.commit()
+      session3.close()
+      val duringReb = store.loadState().fold(e => fail(s"$e"), v => v)
       assert(
-        store.abortShadowRebuild(BlueGreenSlot.Blue) ==
+        duringReb.lifecycle == ProjectionLifecycle.Rebuilding(
+          Some(HaltCause.InvariantViolation),
+          "op-rb",
+          "test-rebuilding"
+        )
+      )
+      assert(duringReb.lastGlobalSeq == 1L)
+
+      // 5. completeRebuild(false) fails closed; completeRebuild(true) transitions Rebuilding -> Running & clears sticky fault
+      assert(
+        store.completeRebuild(replayVerified = false) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionReplayVerificationFailed))
+      )
+      val completed = store.completeRebuild(replayVerified = true).fold(e => fail(s"$e"), v => v)
+      assert(completed.lifecycle == ProjectionLifecycle.Running)
+      assert(
+        store.completeRebuild(replayVerified = true) ==
           Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionNotRebuilding))
       )
 
       // 6. Handler triggers InvariantValidator HALT on real I-9 breach (Terminal -> Active phase regression)
-      assert(store.saveState(ReadSideProjectionState(activeSlot = BlueGreenSlot.Blue)) == Right(()))
+      assert(store.saveState(ReadSideProjectionState()) == Right(()))
       val sGood1 = new MonarchJdbcSession(store.dataSource)
       handler.process(
         sGood1,
@@ -2222,30 +2251,20 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
       assert(recRunning.lifecycle == ProjectionLifecycle.Running)
       assert(recRunning.journalCursor == JournalCursorStatus.CaughtUp)
 
-      val _ = store.startShadowRebuild("op-rec", "crash-test").fold(e => fail(s"$e"), v => v)
+      val _ = store.beginRebuild("op-rec", "crash-test").fold(e => fail(s"$e"), v => v)
       val recAfterCrash =
         MonarchJdbcProjection.recoverOnStartup(store, journalHasLag = true).fold(e => fail(s"$e"), v => v)
-      assert(recAfterCrash.lifecycle == ProjectionLifecycle.Running)
+      assert(recAfterCrash.lifecycle == ProjectionLifecycle.Rebuilding(None, "op-rec", "crash-test"))
       assert(recAfterCrash.journalCursor == JournalCursorStatus.Lagging)
 
-      assert(
-        store.markShadowReady(BlueGreenSlot.Green) ==
-          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
-      )
-      assert(
-        store.commitBlueGreenSwap(BlueGreenSlot.Green) ==
-          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
-      )
-
-      assert(store.saveState(ReadSideProjectionState(activeSlot = BlueGreenSlot.Blue)) == Right(()))
+      assert(store.saveState(ReadSideProjectionState()) == Right(()))
       val badMetaSqls: Vector[String] = Vector(
-        "UPDATE monarch_rs_projection_meta SET halt_reason = 'BOGUS_CAUSE' WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Running', halt_reason = 'None', rebuild_shadow_ready = 1 WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Halted', halt_reason = 'None', rebuild_shadow_ready = 0 WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Halted', halt_reason = 'SequenceGap', rebuild_shadow_ready = 1 WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Rebuilding', halt_reason = 'None', rebuild_shadow_ready = 0, rebuild_operator_id = '', rebuild_reason = 'ok' WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Rebuilding', halt_reason = 'None', rebuild_shadow_ready = 0, rebuild_operator_id = 'op', rebuild_reason = '' WHERE slot_name = 'Blue'",
-        "UPDATE monarch_rs_projection_meta SET projection_phase = 'UnknownPhase', halt_reason = 'None', rebuild_shadow_ready = 0 WHERE slot_name = 'Blue'"
+        "UPDATE monarch_rs_projection_meta SET halt_reason = 'BOGUS_CAUSE'",
+        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Running', halt_reason = 'SequenceGap'",
+        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Halted', halt_reason = 'None'",
+        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Rebuilding', halt_reason = 'None', rebuild_operator_id = '', rebuild_reason = 'ok'",
+        "UPDATE monarch_rs_projection_meta SET projection_phase = 'Rebuilding', halt_reason = 'None', rebuild_operator_id = 'op', rebuild_reason = ''",
+        "UPDATE monarch_rs_projection_meta SET projection_phase = 'UnknownPhase', halt_reason = 'None'"
       )
       badMetaSqls.foreach { sql =>
         Using.resource(store.dataSource.getConnection()) { conn =>
@@ -2256,7 +2275,7 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
         assert(store.loadState() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
       }
 
-      // Mutation Kill Pack (JdbcReadSideStore): loadStateForSlot includes timeline, queryTimeline limit==0 rejected, schema trim/filter
+      // Mutation Kill Pack (JdbcReadSideStore): loadState includes timeline, queryTimeline limit==0 rejected, schema trim/filter
       val tlRow = TimelineView(
         globalSeq = 1L,
         occurredAtMillis = BaseTs + 1L,
@@ -2276,12 +2295,10 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
         reason = None
       )
       assert(
-        store.saveState(
-          ReadSideProjectionState(activeSlot = BlueGreenSlot.Blue, lastGlobalSeq = 1L, timeline = Vector(tlRow))
-        ) == Right(())
+        store.saveState(ReadSideProjectionState(lastGlobalSeq = 1L, timeline = Vector(tlRow))) == Right(())
       )
-      val slotLoaded = store.loadStateForSlot(BlueGreenSlot.Blue).fold(e => fail(s"$e"), v => v)
-      assert(slotLoaded.timeline == Vector(tlRow))
+      val loaded = store.loadState().fold(e => fail(s"$e"), v => v)
+      assert(loaded.timeline == Vector(tlRow))
       assert(
         store.queryTimelineByCorrelation(WoId.value, 0L, 0) ==
           Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidReadSideSettings))
@@ -2296,12 +2313,12 @@ final class ReadSideProjectionHardeningSpec extends AnyFunSuite {
       val sPublic = JdbcReadSideStore
         .openJdbc(schemaUrl, "sa", "", defaultH2Settings, schema = Some(" public "), autoCreateTables = true)
         .fold(e => fail(s"$e"), v => v)
-      try assert(sPublic.activeSlot() == Right(BlueGreenSlot.Blue))
+      try assert(sPublic.servingStatus().map(_.lifecycle) == Right(ProjectionLifecycle.Running))
       finally sPublic.close()
       val sBlankSchema = JdbcReadSideStore
         .openJdbc(schemaUrl, "sa", "", defaultH2Settings, schema = Some("   "), autoCreateTables = false)
         .fold(e => fail(s"$e"), v => v)
-      try assert(sBlankSchema.activeSlot() == Right(BlueGreenSlot.Blue))
+      try assert(sBlankSchema.servingStatus().map(_.lifecycle) == Right(ProjectionLifecycle.Running))
       finally sBlankSchema.close()
     } finally {
       store.close()

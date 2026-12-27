@@ -406,14 +406,11 @@ final case class MonitorHealthResponse(
     projectionPhase: String,
     projectionHealth: String,
     dataSourceMode: String,
-    servingSlot: String,
-    rebuildTargetSlot: Option[String],
     violationCount: Int
 )
 
 final case class MonitorSnapshotResponse(
     snapshotSeq: Long,
-    servingSlot: String,
     projectionPhase: String,
     dataSourceMode: String,
     workOrders: Vector[WorkOrderView],

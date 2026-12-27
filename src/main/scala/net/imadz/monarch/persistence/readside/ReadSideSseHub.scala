@@ -444,7 +444,7 @@ final class ReadSideSseHub(
       name = Some(ReadSideApiConstants.SseEventSnapshotRequired)
     )
 
-  private def toHeartbeatEvent(): EventSource.Event =
+  private[readside] def toHeartbeatEvent(): EventSource.Event =
     EventSource.Event(
       data = encode(SseHeartbeatPayload(stateRef.get().lastServedSeq, clockMillis())),
       id = None,
