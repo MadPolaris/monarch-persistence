@@ -741,6 +741,56 @@ final class ReadSideApiHardeningSpec extends AnyFunSuite {
         assert(hub.seqWindow == SseSeqWindow(5L, 6L))
         MonarchReadSideBootstrap.publishCommittedPatch(store, hub, srv, missingWoEnv)
         assert(hub.seqWindow == SseSeqWindow(11L, 11L))
+
+        // Final Review Findings 2 & 3 regression:
+        // 1) During Rebuilding(Some(InvariantViolation), ...), /monitor/health MUST report invariantStatus=FAIL_HALTED
+        //    (sticky fault preserved even though violations table was cleared by beginRebuild).
+        // 2) Connected Streaming SSE subscriber receives ZERO live patches and receives terminal snapshot-required!
+        val subDuringRebuild = hub
+          .openStream(
+            ReadSideApiState.Running(
+              bounds = cfg.toBounds,
+              projectionHealth = ProjectionHealthState.Healthy,
+              sseSession = SseSessionRegion.Disconnected(0L),
+              seqWindow = hub.seqWindow
+            ),
+            lastSeenSeqOpt = Some(11L),
+            clientIdOpt = Some("c-rebuild-live")
+          )
+          .fold(e => fail(s"$e"), identity)
+        assert(subDuringRebuild.phase == SseClientPhase.Streaming)
+        implicit val mat: akka.stream.Materializer = akka.stream.SystemMaterializer(testKit.system).materializer
+        val eventsFut = subDuringRebuild.source.runWith(akka.stream.scaladsl.Sink.seq)
+
+        val haltedSeed = seeded.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+        assert(store.saveState(haltedSeed) == Right(()))
+        assert(
+          store.beginRebuild("op-reb-health", "fault-recovery").map(_.lifecycle) ==
+            Right(ProjectionLifecycle.Rebuilding(Some(HaltCause.InvariantViolation), "op-reb-health", "fault-recovery"))
+        )
+        val port = srv.boundPort.getOrElse(fail("Expected port"))
+        val healthReb =
+          decode[MonitorHealthResponse](send(port, "GET", "/monitor/health").body()).fold(e => fail(s"$e"), identity)
+        assert(healthReb.projectionPhase == ProjectionLifecycle.RebuildingPhaseName)
+        assert(healthReb.dataSourceMode == ReadSideApiConstants.DataSourceModeReplay)
+        assert(healthReb.invariantStatus == ReadSideApiConstants.InvariantStatusFailHalted)
+
+        // Publish committed event during Rebuilding -> suppressed patch -> terminal snapshot-required on Streaming client
+        MonarchReadSideBootstrap.publishCommittedPatch(store, hub, srv, woEnv.copy(globalSeq = 12L))
+        assert(hub.seqWindow == SseSeqWindow(12L, 12L))
+        val emittedEvents = scala.concurrent.Await.result(eventsFut, 5.seconds)
+        assert(emittedEvents.map(_.name) == Seq(Some(ReadSideApiConstants.SseEventSnapshotRequired)))
+        val gapPayload = decode[SseSnapshotRequiredPayload](emittedEvents.head.data).fold(e => fail(s"$e"), identity)
+        assert(gapPayload.reason == ReadSideApiConstants.SseReasonGap)
+        assert(gapPayload.snapshotPath == ReadSideApiConstants.SnapshotPath)
+
+        // Once completeRebuild(true) succeeds, /monitor/health returns Running / Live / PASS
+        assert(store.completeRebuild(replayVerified = true).map(_.lifecycle) == Right(ProjectionLifecycle.Running))
+        val healthLive =
+          decode[MonitorHealthResponse](send(port, "GET", "/monitor/health").body()).fold(e => fail(s"$e"), identity)
+        assert(healthLive.projectionPhase == ProjectionLifecycle.RunningPhaseName)
+        assert(healthLive.dataSourceMode == ReadSideApiConstants.DataSourceModeLive)
+        assert(healthLive.invariantStatus == ReadSideApiConstants.InvariantStatusPass)
       } finally {
         val _ = srv.stop()
       }

@@ -82,6 +82,21 @@ private[readside] final class SseSubscriberChannel(
     }
   }
 
+  @annotation.tailrec
+  def terminateWith(event: EventSource.Event): Boolean = {
+    val cur = bufRef.get()
+    if (cur.closed) false
+    else {
+      val next = cur.copy(live = Vector.empty, terminalEvent = Some(event), closed = true)
+      if (bufRef.compareAndSet(cur, next)) {
+        fireSignal()
+        true
+      } else {
+        terminateWith(event)
+      }
+    }
+  }
+
   def close(): Unit = {
     val _ = bufRef.updateAndGet(_.copy(closed = true))
     fireSignal()
@@ -217,9 +232,25 @@ final class ReadSideSseHub(
   def recordUnbufferedSeq(seq: Long): Unit =
     if (seq > 0L) {
       publishMonitor.synchronized {
-        val _ = stateRef.updateAndGet { cur =>
-          if (seq <= cur.lastServedSeq) cur
-          else cur.copy(retentionFloorSeq = math.max(cur.retentionFloorSeq, seq), lastServedSeq = seq)
+        val before = stateRef.get()
+        if (seq > before.lastServedSeq) {
+          val updated = stateRef.updateAndGet { cur =>
+            if (seq <= cur.lastServedSeq) cur
+            else
+              cur.copy(
+                ringBuffer = Vector.empty,
+                retentionFloorSeq = math.max(cur.retentionFloorSeq, seq),
+                lastServedSeq = seq
+              )
+          }
+          val gapEv =
+            toSnapshotRequiredEvent(ReadSideApiConstants.SseReasonGap, before.lastServedSeq, updated.seqWindow)
+          updated.subscribers.values.foreach { sub =>
+            if (sub.phase == SseClientPhase.Streaming) {
+              if (sub.channel.terminateWith(gapEv)) markSnapshotRequired(sub.clientId, sub.channel)
+              else disconnectChannel(sub.clientId, sub.channel)
+            }
+          }
         }
       }
     }
@@ -363,6 +394,18 @@ final class ReadSideSseHub(
       case SseEnqueueOutcome.Enqueued => ()
       case SseEnqueueOutcome.Overflowed => markSlowFallback(sub.clientId, sub.channel)
       case SseEnqueueOutcome.Closed => disconnectChannel(sub.clientId, sub.channel)
+    }
+  }
+
+  private[readside] def markSnapshotRequired(clientId: String, expectedChannel: SseSubscriberChannel): Unit = {
+    val _ = stateRef.updateAndGet { cur =>
+      cur.subscribers.get(clientId) match {
+        case Some(existing) if existing.channel eq expectedChannel =>
+          cur.copy(subscribers =
+            cur.subscribers.updated(clientId, existing.copy(phase = SseClientPhase.SnapshotRequired))
+          )
+        case _ => cur
+      }
     }
   }
 

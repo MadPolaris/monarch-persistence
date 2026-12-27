@@ -55,8 +55,16 @@ private[readside] object MonarchProjectionAbortException {
 final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
   private val connection: Connection = {
     val c = dataSource.getConnection()
-    c.setAutoCommit(false)
-    c
+    val configured = new AtomicBoolean(false)
+    try {
+      c.setAutoCommit(false)
+      configured.set(true)
+      c
+    } finally {
+      if (!configured.get()) {
+        val _ = Try(c.close())
+      }
+    }
   }
   private val logger = LoggerFactory.getLogger(classOf[MonarchJdbcSession])
   private val committed = new AtomicBoolean(false)

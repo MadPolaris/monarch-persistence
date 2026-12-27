@@ -848,8 +848,9 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       )
       testKit.stop(projActor)
 
-      // TX1 holds loadFoldStateInConnection (FOR UPDATE on monarch_rs_projection_meta), TX2 calls beginRebuild concurrently.
-      // TX2 MUST block until TX1 commits seq=16, then cleanly transition to Rebuilding (zero lost update / zero race!).
+      // Sub-probe A (PG 16 READ COMMITTED EPQ proof): TX1 holds FOR UPDATE and commits Halted(InvariantViolation)
+      // while TX2 concurrently runs beginRebuild -> in-place UPDATE preserves ctid chain so TX2 MUST observe Halted
+      // and produce Rebuilding(Some(InvariantViolation), ...) without erasing sticky haltReason!
       val tx2Started = new CountDownLatch(1)
       val tx2Finished = new CountDownLatch(1)
       implicit val ec: ExecutionContext = ExecutionContext.global
@@ -869,9 +870,11 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
         assert(tx2Started.await(5L, TimeUnit.SECONDS))
         assert(!tx2Finished.await(250L, TimeUnit.MILLISECONDS))
 
-        assert(
-          projStore.saveFoldedEventInConnection(tx1Conn, loaded.copy(lastGlobalSeq = 16L), Vector.empty) == Right(())
+        val haltedByTx1 = loaded.copy(
+          lifecycle = ProjectionLifecycle.Halted(HaltCause.InvariantViolation),
+          lastGlobalSeq = 16L
         )
+        assert(projStore.saveFoldedEventInConnection(tx1Conn, haltedByTx1, Vector.empty) == Right(()))
         tx1Conn.commit()
         fut
       }
@@ -879,10 +882,47 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       val startedAfterRace =
         Await.result(rebuildFuture, 10.seconds).fold(e => fail(s"TX2 beginRebuild failed: $e"), identity)
       assert(
-        startedAfterRace.lifecycle == ProjectionLifecycle.Rebuilding(None, "op-rc-race", "pg-rc-serialization")
+        startedAfterRace.lifecycle ==
+          ProjectionLifecycle.Rebuilding(Some(HaltCause.InvariantViolation), "op-rc-race", "pg-rc-serialization")
       )
       assert(startedAfterRace.lastGlobalSeq == 0L)
       assert(opsStore.servingStatus() == Right(ReadSideServingStatus(startedAfterRace.lifecycle, 0L)))
+
+      // Sub-probe B (PG 16 READ COMMITTED EPQ proof): TX1 holds FOR UPDATE and updates meta to Running(lastGlobalSeq=17)
+      // while TX2 blocks on loadFoldStateInConnection -> TX2 MUST observe TX1's exact committed Running(17), never None!
+      val tx2bStarted = new CountDownLatch(1)
+      val tx2bFinished = new CountDownLatch(1)
+      val readAfterUpdateFuture = Using.resource(projectionDs.getConnection()) { tx1Conn =>
+        tx1Conn.setAutoCommit(false)
+        val loadedReb = projStore
+          .loadFoldStateInConnection(tx1Conn)
+          .fold(e => fail(s"TX1b load failed: $e"), identity)
+        assert(loadedReb.lifecycle == startedAfterRace.lifecycle)
+
+        val fut = Future {
+          tx2bStarted.countDown()
+          val res = Using.resource(opsDs.getConnection()) { tx2Conn =>
+            tx2Conn.setAutoCommit(false)
+            val r = opsStore.loadFoldStateInConnection(tx2Conn)
+            tx2Conn.commit()
+            r
+          }
+          tx2bFinished.countDown()
+          res
+        }
+        assert(tx2bStarted.await(5L, TimeUnit.SECONDS))
+        assert(!tx2bFinished.await(250L, TimeUnit.MILLISECONDS))
+
+        val updatedReb = loadedReb.copy(lastGlobalSeq = 17L)
+        assert(projStore.saveFoldedEventInConnection(tx1Conn, updatedReb, Vector.empty) == Right(()))
+        tx1Conn.commit()
+        fut
+      }
+
+      val observedByTx2b =
+        Await.result(readAfterUpdateFuture, 10.seconds).fold(e => fail(s"TX2b load failed: $e"), identity)
+      assert(observedByTx2b.lifecycle == startedAfterRace.lifecycle)
+      assert(observedByTx2b.lastGlobalSeq == 17L)
     } finally {
       testKit.shutdownTestKit()
       opsStore.close()

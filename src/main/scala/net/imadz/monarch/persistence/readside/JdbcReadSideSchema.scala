@@ -203,32 +203,62 @@ object JdbcReadSideSchema {
         case Right(item) => collectRows(rs, acc :+ item)(decode)
       }
 
-  private def writeMetaRow(conn: Connection, state: ReadSideProjectionState): Either[RejectCode, Unit] = {
-    val (opId, reason) = state.lifecycle match {
-      case ProjectionLifecycle.Rebuilding(_, op, r) => (op, r)
-      case _ => ("", "")
-    }
+  private[readside] def ensureMetaRowExists(conn: Connection): Either[RejectCode, Unit] = {
+    val init = ReadSideProjectionState()
     execUpdate(
       conn,
       """INSERT INTO monarch_rs_projection_meta (
         |  singleton_id, projection_phase, halt_reason, rebuild_operator_id, rebuild_reason,
         |  journal_cursor_caught_up, last_global_seq, side_branch_count, grouping_load_count,
         |  aggregate_versions_json, invariant_witness_json
-        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin,
+        |) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |ON CONFLICT DO NOTHING""".stripMargin,
       Vector(
         SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId),
-        SqlParam.Str(state.lifecycle.phaseName),
-        SqlParam.Str(state.lifecycle.haltReasonName),
-        SqlParam.Str(opId),
-        SqlParam.Str(reason),
-        SqlParam.IntVal(if (state.journalCursor.isCaughtUp) TrueInt else FalseInt),
-        SqlParam.Lng(state.lastGlobalSeq),
-        SqlParam.Lng(state.sideBranchCount),
-        SqlParam.Lng(state.groupingLoadCount),
-        SqlParam.Str(ReadSideJsonCodecs.encode(state.aggregateVersions)),
-        SqlParam.Str(ReadSideJsonCodecs.encode(state.invariantWitness))
+        SqlParam.Str(init.lifecycle.phaseName),
+        SqlParam.Str(init.lifecycle.haltReasonName),
+        SqlParam.Str(""),
+        SqlParam.Str(""),
+        SqlParam.IntVal(FalseInt),
+        SqlParam.Lng(0L),
+        SqlParam.Lng(0L),
+        SqlParam.Lng(0L),
+        SqlParam.Str(ReadSideJsonCodecs.encode(init.aggregateVersions)),
+        SqlParam.Str(ReadSideJsonCodecs.encode(init.invariantWitness))
       )
     ).map(_ => ())
+  }
+
+  private def writeMetaRow(conn: Connection, state: ReadSideProjectionState): Either[RejectCode, Unit] = {
+    val (opId, reason) = state.lifecycle match {
+      case ProjectionLifecycle.Rebuilding(_, op, r) => (op, r)
+      case _ => ("", "")
+    }
+    ensureMetaRowExists(conn).flatMap { _ =>
+      execUpdate(
+        conn,
+        """UPDATE monarch_rs_projection_meta
+          |SET projection_phase = ?, halt_reason = ?, rebuild_operator_id = ?, rebuild_reason = ?,
+          |  journal_cursor_caught_up = ?, last_global_seq = ?, side_branch_count = ?, grouping_load_count = ?,
+          |  aggregate_versions_json = ?, invariant_witness_json = ?
+          |WHERE singleton_id = ?""".stripMargin,
+        Vector(
+          SqlParam.Str(state.lifecycle.phaseName),
+          SqlParam.Str(state.lifecycle.haltReasonName),
+          SqlParam.Str(opId),
+          SqlParam.Str(reason),
+          SqlParam.IntVal(if (state.journalCursor.isCaughtUp) TrueInt else FalseInt),
+          SqlParam.Lng(state.lastGlobalSeq),
+          SqlParam.Lng(state.sideBranchCount),
+          SqlParam.Lng(state.groupingLoadCount),
+          SqlParam.Str(ReadSideJsonCodecs.encode(state.aggregateVersions)),
+          SqlParam.Str(ReadSideJsonCodecs.encode(state.invariantWitness)),
+          SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId)
+        )
+      ).flatMap { updated =>
+        if (updated == 1) Right(()) else Left(StoreErr)
+      }
+    }
   }
 
   private def writeWorkOrders(conn: Connection, rows: Vector[WorkOrderView]): Either[RejectCode, Unit] =
@@ -395,25 +425,29 @@ object JdbcReadSideSchema {
     * rebuild lifecycle transitions, and post-rollback halt audits under PostgreSQL `READ COMMITTED`.
     */
   private[readside] def lockMetaRowForUpdate(conn: Connection): Either[RejectCode, Unit] =
-    Try {
-      Using.resource(
-        conn.prepareStatement("SELECT singleton_id FROM monarch_rs_projection_meta WHERE singleton_id = ? FOR UPDATE")
-      ) { ps =>
-        bindParams(ps, Vector(SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId)))
-        Using.resource(ps.executeQuery()) { rs =>
-          val _ = rs.next()
+    ensureMetaRowExists(conn).flatMap { _ =>
+      Try {
+        Using.resource(
+          conn.prepareStatement("SELECT singleton_id FROM monarch_rs_projection_meta WHERE singleton_id = ? FOR UPDATE")
+        ) { ps =>
+          bindParams(ps, Vector(SqlParam.Str(ReadSideConstants.ControlPlaneSingletonId)))
+          Using.resource(ps.executeQuery()) { rs =>
+            val _ = rs.next()
+          }
         }
-      }
-    }.toEither.left.map(_ => StoreErr)
+      }.toEither.left.map(_ => StoreErr)
+    }
 
   private[readside] def loadMetaRowForUpdate(conn: Connection): Either[RejectCode, Option[ReadSideProjectionState]] =
-    loadMetaRowInternal(
-      conn,
-      """SELECT projection_phase, halt_reason, rebuild_operator_id, rebuild_reason,
-        |  journal_cursor_caught_up, last_global_seq, side_branch_count, grouping_load_count,
-        |  aggregate_versions_json, invariant_witness_json
-        |FROM monarch_rs_projection_meta WHERE singleton_id = ? FOR UPDATE""".stripMargin
-    )
+    ensureMetaRowExists(conn).flatMap { _ =>
+      loadMetaRowInternal(
+        conn,
+        """SELECT projection_phase, halt_reason, rebuild_operator_id, rebuild_reason,
+          |  journal_cursor_caught_up, last_global_seq, side_branch_count, grouping_load_count,
+          |  aggregate_versions_json, invariant_witness_json
+          |FROM monarch_rs_projection_meta WHERE singleton_id = ? FOR UPDATE""".stripMargin
+      )
+    }
 
   private def loadMetaRowInternal(
       conn: Connection,

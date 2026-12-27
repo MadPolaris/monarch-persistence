@@ -21,12 +21,12 @@ private[readside] final class ReadSideQueryHandler(
       violations <- store.listViolations(config.maxPageLimit, 0)
     } yield {
       val lag = math.max(0L, headSeq - serving.lastGlobalSeq)
-      val isHalted = serving.lifecycle match {
-        case ProjectionLifecycle.Halted(_) => true
-        case _ => false
+      val hasFaultOrStickyHalt = serving.lifecycle match {
+        case ProjectionLifecycle.Halted(_) | ProjectionLifecycle.Rebuilding(Some(_), _, _) => true
+        case ProjectionLifecycle.Running | ProjectionLifecycle.Rebuilding(None, _, _) => false
       }
       val invStatus =
-        if (isHalted || violations.nonEmpty) ReadSideApiConstants.InvariantStatusFailHalted
+        if (hasFaultOrStickyHalt || violations.nonEmpty) ReadSideApiConstants.InvariantStatusFailHalted
         else ReadSideApiConstants.InvariantStatusPass
       val lagMillis = if (lag > 0L) config.lagDegradedThresholdMillis else 0L
       val mode = dataSourceModeFor(serving.lifecycle)

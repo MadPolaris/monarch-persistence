@@ -10,9 +10,6 @@ private[readside] sealed trait ReadSideTable {
 }
 
 private[readside] object ReadSideTable {
-  case object ProjectionMeta extends ReadSideTable {
-    val deleteAllSql: String = "DELETE FROM monarch_rs_projection_meta"
-  }
   case object WorkOrderViewTable extends ReadSideTable {
     val deleteAllSql: String = "DELETE FROM monarch_rs_work_order_view"
   }
@@ -38,8 +35,11 @@ private[readside] object ReadSideTable {
     val deleteAllSql: String = "DELETE FROM monarch_rs_branch_view"
   }
 
+  /** View tables cleared on rewrite; `monarch_rs_projection_meta` is intentionally excluded and mutated strictly via
+    * in-place `UPDATE` so PostgreSQL `READ COMMITTED` `SELECT ... FOR UPDATE` follows the `ctid` chain without EPQ
+    * delete skips.
+    */
   val NonTimeline: Vector[ReadSideTable] = Vector(
-    ProjectionMeta,
     WorkOrderViewTable,
     LotViewTable,
     ControlPlaneViewTable,
