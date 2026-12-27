@@ -18,6 +18,7 @@ import net.imadz.monarch.persistence.controlplane.ControlPlaneEvent
 import net.imadz.monarch.persistence.equipment.{EquipmentHostEvent, EquipmentManagerEvent}
 import net.imadz.monarch.persistence.lot.LotEvent
 import net.imadz.monarch.persistence.workorder.WorkOrderEvent
+import org.slf4j.LoggerFactory
 
 import java.sql.Connection
 import java.util.UUID
@@ -25,7 +26,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import javax.sql.DataSource
 import scala.concurrent.{Future, Promise}
 import scala.util.Try
-import scala.util.control.NoStackTrace
+import scala.util.control.{NonFatal, NoStackTrace}
 
 /** Typed framework-boundary abort exception passed to `akka-projection-jdbc`'s `JdbcSessionUtil` so the framework
   * itself executes `session.rollback()` + `session.close()` and stops via `HandlerRecoveryStrategy.fail` without
@@ -57,8 +58,14 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
     c.setAutoCommit(false)
     c
   }
+  private val logger = LoggerFactory.getLogger(classOf[MonarchJdbcSession])
+  private val committed = new AtomicBoolean(false)
   private val rolledBack = new AtomicBoolean(false)
+  private val postCommitAction = new AtomicReference[Option[() => Unit]](None)
   private val postRollbackAction = new AtomicReference[Option[() => Either[RejectCode, Unit]]](None)
+
+  private[readside] def registerPostCommitAction(action: () => Unit): Unit =
+    postCommitAction.set(Some(action))
 
   private[readside] def registerPostRollbackAction(action: () => Either[RejectCode, Unit]): Unit =
     postRollbackAction.set(Some(action))
@@ -66,8 +73,10 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
   override def withConnection[Result](func: function.Function[Connection, Result]): Result =
     func.apply(connection)
 
-  override def commit(): Unit =
+  override def commit(): Unit = {
     connection.commit()
+    committed.set(true)
+  }
 
   override def rollback(): Unit = {
     rolledBack.set(true)
@@ -81,6 +90,14 @@ final class MonarchJdbcSession(dataSource: DataSource) extends JdbcSession {
         action() match {
           case Right(()) => ()
           case Left(err) => MonarchProjectionAbortException.raise(err)
+        }
+      }
+    } else if (committed.get()) {
+      postCommitAction.getAndSet(None).foreach { action =>
+        try action()
+        catch {
+          case NonFatal(ex) =>
+            logger.warn("Post-commit readside notification failed after durable JDBC commit", ex)
         }
       }
     }
@@ -105,7 +122,9 @@ final class MonarchJdbcProjectionHandler(
     store: JdbcReadSideStore,
     targetSlot: BlueGreenSlot = BlueGreenSlot.Blue,
     configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
-    afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None
+    afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None,
+    afterCommit: Option[ProjectionEnvelope => Unit] = None,
+    onHalted: Option[RejectCode => Unit] = None
 ) extends JdbcHandler[EventEnvelope[AnyRef], MonarchJdbcSession] {
 
   private val AlreadyHaltedErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted)
@@ -113,7 +132,7 @@ final class MonarchJdbcProjectionHandler(
   private val InvariantHaltErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted)
 
   override def process(session: MonarchJdbcSession, envelope: EventEnvelope[AnyRef]): Unit = {
-    val outcome: Either[HandlerFailure, Unit] = session.withConnection { conn =>
+    val outcome: Either[HandlerFailure, ProjectionEnvelope] = session.withConnection { conn =>
       store.loadFoldStateForSlotInConnection(conn, targetSlot).left.map(HandlerFailure.RollbackOnly.apply).flatMap {
         current =>
           current.lifecycle match {
@@ -127,13 +146,21 @@ final class MonarchJdbcProjectionHandler(
       }
     }
     outcome match {
-      case Right(()) => ()
+      case Right(adapted) =>
+        afterCommit.foreach(cb => session.registerPostCommitAction(() => cb(adapted)))
       case Left(HandlerFailure.HaltAndRollback(code, haltedState)) =>
         // Schedule Halted + InvariantViolationView audit AFTER Akka rolls back & closes `session`'s connection
         // (avoids HikariCP pool self-deadlock even at poolMaxSize == 1 and never swallows audit write failures).
-        session.registerPostRollbackAction(() => store.saveHaltAuditForSlot(targetSlot, haltedState))
+        session.registerPostRollbackAction { () =>
+          store.saveHaltAuditForSlot(targetSlot, haltedState).map { _ =>
+            onHalted.foreach(cb => cb(code))
+          }
+        }
         MonarchProjectionAbortException.raise(code)
       case Left(HandlerFailure.RollbackOnly(code)) =>
+        if (code == AlreadyHaltedErr) {
+          onHalted.foreach(cb => cb(code))
+        }
         MonarchProjectionAbortException.raise(code)
     }
   }
@@ -142,7 +169,7 @@ final class MonarchJdbcProjectionHandler(
       conn: Connection,
       current: ReadSideProjectionState,
       envelope: EventEnvelope[AnyRef]
-  ): Either[HandlerFailure, Unit] =
+  ): Either[HandlerFailure, ProjectionEnvelope] =
     MonarchJdbcProjection
       .adaptEventEnvelope(current, envelope)
       .left
@@ -155,8 +182,8 @@ final class MonarchJdbcProjectionHandler(
             .saveFoldedEventForSlotInConnection(conn, targetSlot, nextState, appendedTimeline)
             .flatMap { _ =>
               afterSaveInTx match {
-                case Some(hook) => hook(conn, adapted)
-                case None => Right(())
+                case Some(hook) => hook(conn, adapted).map(_ => adapted)
+                case None => Right(adapted)
               }
             }
             .left
@@ -281,7 +308,9 @@ object MonarchJdbcProjection {
       tag: String = MonarchProjectionTags.ReadSide,
       projectionName: String = DefaultProjectionName,
       configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
-      afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None
+      afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None,
+      afterCommit: Option[ProjectionEnvelope => Unit] = None,
+      onHalted: Option[RejectCode => Unit] = None
   ): ExactlyOnceProjection[Offset, EventEnvelope[AnyRef]] = {
     val sourceProvider: SourceProvider[Offset, EventEnvelope[AnyRef]] =
       EventSourcedProvider.eventsByTag[AnyRef](
@@ -294,7 +323,15 @@ object MonarchJdbcProjection {
         projectionId = projectionId(targetSlot, tag, projectionName),
         sourceProvider = sourceProvider,
         sessionFactory = () => new MonarchJdbcSession(dataSource),
-        handler = () => new MonarchJdbcProjectionHandler(store, targetSlot, configuredAreaCapacities, afterSaveInTx)
+        handler = () =>
+          new MonarchJdbcProjectionHandler(
+            store,
+            targetSlot,
+            configuredAreaCapacities,
+            afterSaveInTx,
+            afterCommit,
+            onHalted
+          )
       )(system)
       .withRecoveryStrategy(HandlerRecoveryStrategy.fail)
   }
