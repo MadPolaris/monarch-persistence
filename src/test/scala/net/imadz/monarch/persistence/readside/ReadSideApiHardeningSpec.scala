@@ -875,12 +875,424 @@ final class ReadSideApiHardeningSpec extends AnyFunSuite {
           assert(handle.boundAddress.nonEmpty)
           val resp = send(handle.boundPort.getOrElse(fail("port")), "GET", "/monitor/health")
           assert(resp.statusCode() == 200)
-        } finally handle.stop()
+        } finally {
+          handle.stop()
+          handle.stop()
+        }
+
+        // Schema trim/blank branch coverage on startFromJdbc
+        val handlePublic = MonarchReadSideBootstrap
+          .startFromJdbc(
+            testKit.system,
+            jdbcUrl,
+            "sa",
+            "",
+            settings,
+            makeConfig(),
+            authenticator,
+            schema = Some(" public ")
+          )
+          .fold(e => fail(s"$e"), identity)
+        try assert(handlePublic.boundPort.nonEmpty)
+        finally handlePublic.stop()
+
+        val handleBlank = MonarchReadSideBootstrap
+          .startFromJdbc(
+            testKit.system,
+            jdbcUrl,
+            "sa",
+            "",
+            settings,
+            makeConfig(),
+            authenticator,
+            schema = Some("   ")
+          )
+          .fold(e => fail(s"$e"), identity)
+        try assert(handleBlank.boundPort.nonEmpty)
+        finally handleBlank.stop()
       } finally ds2.close()
     } finally {
       testKit.shutdownTestKit()
       store.close()
       ds.close()
     }
+  }
+
+  test("Mutation Killer Pack: exact boundary probes across API, Routes, QueryHandler, Server, SSE, Bootstrap & Fold") {
+    // 1. ReadSideApiProtocol & ReadSideApiStateMachine exact boundaries
+    assert(
+      ReadSideApiConfig.create(
+        "127.0.0.1",
+        0,
+        2,
+        64,
+        4,
+        defaultPageLimit = 0,
+        maxPageLimit = 20,
+        8,
+        4,
+        10.seconds,
+        5000L,
+        TestPlaySecret
+      ) == Left(CoreRejectCodes.harmless(s"${ReadSideApiRejectCodes.InvalidApiConfig}:defaultPageLimit"))
+    )
+    val exactSecret = "a" * ReadSideApiConstants.MinPlaySecretLength
+    val cfgExact = ReadSideApiConfig
+      .create("127.0.0.1", 0, 2, 64, 4, 5, 20, 2, 2, 10.seconds, 5000L, exactSecret)
+      .fold(e => fail(s"$e"), identity)
+    assert(cfgExact.playSecretKey == exactSecret)
+    val runState = ReadSideApiState.Running(
+      bounds = cfgExact.toBounds,
+      projectionHealth = ProjectionHealthState.Healthy,
+      sseSession = SseSessionRegion.Disconnected(0L),
+      seqWindow = SseSeqWindow(0L, 5L)
+    )
+    assert(
+      ReadSideApiStateMachine.evaluateReadQuery(
+        runState,
+        ApiQueryEvaluationRequest(
+          httpMethod = ReadSideApiConstants.MethodGet,
+          requestBodyBytes = cfgExact.maxBodyBytes.toLong,
+          tokenValid = true,
+          tokenRole = ReadSideTokenRole.MonitorReadOnly,
+          routeKind = ApiRouteKind.Health,
+          timelineFilterPresent = false,
+          identityMatches = true,
+          targetEntryExists = true,
+          pageLimit = 1L
+        )
+      ) == ReadSideApiOutcome.SucceededEmpty(runState)
+    )
+
+    // 2. ReadSideViews availableUnits & alertUnits exact single-flag truth table
+    val baseUnit = EquipmentUnitRow(
+      EquipmentId("eq-u1"),
+      AreaId("a-u"),
+      ReadSideConstants.ExecIdle,
+      ReadSideConstants.OccAvailable,
+      None,
+      1L,
+      1L,
+      None,
+      heartbeatLost = false,
+      None,
+      verificationRequired = false,
+      None,
+      keepAliveAlert = false,
+      0,
+      None
+    )
+    val unitIdleOccupied =
+      baseUnit.copy(equipmentId = EquipmentId("eq-u2"), occupancyPhase = ReadSideConstants.OccOccupied)
+    val unitRunAvailable = baseUnit.copy(
+      equipmentId = EquipmentId("eq-u3"),
+      executionState = ReadSideConstants.ExecRunning,
+      heartbeatLost = true
+    )
+    val areaMetrics = EquipmentAreaView(
+      AreaId("a-u"),
+      100L,
+      10000L,
+      50L,
+      4,
+      10L,
+      0L,
+      10L,
+      512L,
+      Vector.empty,
+      Vector(baseUnit, unitIdleOccupied, unitRunAvailable),
+      BaseTs,
+      5L
+    )
+    assert(areaMetrics.availableUnits == 1)
+    assert(areaMetrics.alertUnits == 1)
+
+    // 3. ReadSideSseHub exact boundaries (terminateWith true/false, recordUnbufferedSeq == lastServedSeq, ring cap <=)
+    val termEv = play.api.libs.EventSource.Event("t", None, Some(ReadSideApiConstants.SseEventSnapshotRequired))
+    val chTerm = new SseSubscriberChannel(2, SseChannelBuffer(Vector.empty, Vector.empty, None, closed = false))
+    assert(chTerm.terminateWith(termEv))
+    assert(!chTerm.terminateWith(termEv))
+
+    val hub = new ReadSideSseHub(cfgExact, initialLastServedSeq = 4L, clockMillis = () => BaseTs)
+    val subLive = hub
+      .openStream(runState.copy(seqWindow = hub.seqWindow), Some(4L), Some("c-boundary"))
+      .fold(e => fail(s"$e"), identity)
+    assert(subLive.phase == SseClientPhase.Streaming)
+    // seq == 0 and seq == lastServedSeq (4L) MUST be no-ops and MUST NOT terminate active Streaming subscriber!
+    hub.syncWatermark(0L)
+    hub.syncWatermark(4L)
+    hub.recordUnbufferedSeq(0L)
+    hub.recordUnbufferedSeq(4L)
+    assert(hub.seqWindow == SseSeqWindow(4L, 4L))
+    assert(hub.subscriberPhase("c-boundary") == Some(SseClientPhase.Streaming))
+
+    val (ds, store, seeded) = openSeededH2()
+    try {
+      val wo1 = seeded.workOrders(WorkOrderId("wo-h-1"))
+      // Ring buffer cap == 2: 2 patches fit without advancing retentionFloorSeq; 3rd advances retentionFloorSeq to 5L
+      hub.publish(
+        SsePatchEnvelope(
+          5L,
+          ReadSideApiConstants.TableWorkOrder,
+          wo1.workOrderId.value,
+          ReadSideApiConstants.SseOpUpsert,
+          SseViewRow.WorkOrderRow(wo1)
+        )
+      )
+      hub.publish(
+        SsePatchEnvelope(
+          6L,
+          ReadSideApiConstants.TableWorkOrder,
+          wo1.workOrderId.value,
+          ReadSideApiConstants.SseOpUpsert,
+          SseViewRow.WorkOrderRow(wo1)
+        )
+      )
+      assert(hub.seqWindow == SseSeqWindow(4L, 6L))
+      hub.publish(
+        SsePatchEnvelope(
+          7L,
+          ReadSideApiConstants.TableWorkOrder,
+          wo1.workOrderId.value,
+          ReadSideApiConstants.SseOpUpsert,
+          SseViewRow.WorkOrderRow(wo1)
+        )
+      )
+      assert(hub.seqWindow == SseSeqWindow(6L, 7L))
+
+      // 4. ReadSideServer syncProjectionHealth preserves active SSE Streaming session count (active == 0L vs > 0L)
+      val wo2Id = WorkOrderId("wo-h-2")
+      val lot2Id = OriginalLotId("lot-h-2")
+      val wo2 = wo1.copy(workOrderId = wo2Id, activationKey = "act-h-2")
+      val lot2 = seeded
+        .lots(OriginalLotId("lot-h-1"))
+        .copy(workOrderId = wo2Id, originalLotId = lot2Id, lotId = LotId(lot2Id.value))
+      val area2 = seeded
+        .areas(AreaId("area-h-1"))
+        .copy(
+          units = Vector(baseUnit, unitIdleOccupied),
+          queuedBatches = Vector(
+            AreaQueuedBatchRow(ProcessBatchId("pb-1"), wo1.workOrderId, LotId("lot-h-1"), 5L, 64L),
+            AreaQueuedBatchRow(ProcessBatchId("pb-2"), wo2Id, LotId("lot-h-2"), 5L, 64L)
+          )
+        )
+      val richState = seeded.copy(
+        workOrders = seeded.workOrders.updated(wo2Id, wo2),
+        lots = seeded.lots.updated(lot2Id, lot2),
+        areas = seeded.areas.updated(AreaId("area-h-1"), area2)
+      )
+      assert(store.saveState(richState) == Right(()))
+
+      val srv = ReadSideServer.create(
+        cfgExact,
+        store,
+        authenticator,
+        hub,
+        journalHeadProvider = Some(() => Right(5L)),
+        clockMillis = () => BaseTs
+      )
+      assert(srv.start() == Right(srv))
+      try {
+        val synced = srv.syncProjectionHealth(ProjectionHealthState.Lagging).fold(e => fail(s"$e"), identity)
+        assert(synced.sseClientPhase == SseClientPhase.Streaming)
+        assert(synced.activeSseClients == 1L)
+
+        val port = srv.boundPort.getOrElse(fail("Expected port"))
+        // Health lag == 0 -> lagMillis == 0 (kills lag > 0 -> >=)
+        val health0 =
+          decode[MonitorHealthResponse](send(port, "GET", "/monitor/health").body()).fold(e => fail(s"$e"), identity)
+        assert(health0.lag == 0L)
+        assert(health0.lagMillis == 0L)
+
+        // Exact maxBodyBytes (64 bytes) GET body succeeds 200 (kills cl < 0 -> <=, cl > max -> >=, total > max -> >=)
+        val reqExact64 = HttpRequest
+          .newBuilder(URI.create(s"http://127.0.0.1:$port/monitor/health"))
+          .header("Authorization", s"Bearer $ReadToken")
+          .timeout(Duration.ofSeconds(5))
+          .method("GET", HttpRequest.BodyPublishers.ofString("a" * cfgExact.maxBodyBytes))
+          .build()
+        assert(httpClient.send(reqExact64, HttpResponse.BodyHandlers.ofString()).statusCode() == 200)
+
+        // Mixed whitespace entity id rejected 400 (kills clean.exists(_.isWhitespace) -> forall)
+        assert(send(port, "GET", "/monitor/work-orders/wo%201").statusCode() == 400)
+
+        // Area slice pagination offset=0&limit=1 returns 1 unit + 1 queuedBatch (kills offset + limit -> offset - limit)
+        val areaResp =
+          decode[AreaDetailResponse](send(port, "GET", "/monitor/areas/area-h-1?offset=0&limit=1").body())
+            .fold(e => fail(s"$e"), identity)
+        assert(areaResp.units.size == 1)
+        assert(areaResp.queuedBatches.size == 1)
+
+        // Snapshot lot limit across multiple work orders (kills remaining = limit - collected.size & remaining <= 0)
+        val snap1 = decode[MonitorSnapshotResponse](send(port, "GET", "/monitor/snapshot?limit=1&offset=0").body())
+          .fold(e => fail(s"$e"), identity)
+        assert(snap1.lots.size == 1)
+        val snap2 = decode[MonitorSnapshotResponse](send(port, "GET", "/monitor/snapshot?limit=2&offset=0").body())
+          .fold(e => fail(s"$e"), identity)
+        assert(snap2.lots.size == 2)
+
+        // Bootstrap publishCommittedPatch: Rebuilding WITH existing WO row suppresses patch (kills rebuilding=true->false);
+        // Halted WITH existing WO row still syncs Halted & publishes (kills Halted rebuilding=false->true).
+        val woPatchEnv = ProjectionEnvelope(
+          13L,
+          "wo|wo-h-1",
+          1L,
+          "wo-h-1",
+          AggregateKind.WorkOrder,
+          "wo-h-1",
+          1,
+          BaseTs,
+          None,
+          None,
+          JournalEventPayload.WorkOrder(
+            WorkOrderId("wo-h-1"),
+            WorkOrderEvent.WorkOrderPhaseChanged(WorkOrderPhase.Active("stage-alpha"), BaseTs)
+          )
+        )
+        assert(
+          store.saveState(richState.copy(lifecycle = ProjectionLifecycle.Rebuilding(None, "op", "reb"))) == Right(())
+        )
+        MonarchReadSideBootstrap.publishCommittedPatch(store, hub, srv, woPatchEnv)
+        assert(hub.seqWindow == SseSeqWindow(13L, 13L))
+        assert(srv.currentState.projectionHealth == ProjectionHealthState.Lagging)
+
+        assert(
+          store.saveState(richState.copy(lifecycle = ProjectionLifecycle.Halted(HaltCause.SequenceGap))) == Right(())
+        )
+        MonarchReadSideBootstrap.publishCommittedPatch(store, hub, srv, woPatchEnv.copy(globalSeq = 14L))
+        assert(hub.seqWindow == SseSeqWindow(13L, 14L))
+        assert(srv.currentState.projectionHealth == ProjectionHealthState.Halted)
+
+        // Closed store (Left(_)) falls back to non-rebuilding path and records unbuffered seq
+        store.close()
+        MonarchReadSideBootstrap.publishCommittedPatch(store, hub, srv, woPatchEnv.copy(globalSeq = 15L))
+        assert(hub.seqWindow == SseSeqWindow(15L, 15L))
+      } finally {
+        val _ = srv.stop()
+      }
+    } finally {
+      store.close()
+      ds.close()
+    }
+
+    // 5. MonarchJdbcProjection & ReadSideFold exact boundaries
+    val cap = Capacity.create(100L, 1000L, 50L, 4).fold(e => fail(s"$e"), identity)
+    val sWithArea = ReadSideFold.seedAreaCapacity(ReadSideProjectionState(), AreaId("a-1"), cap, BaseTs)
+    assert(ReadSideFold.seedAreaCapacity(sWithArea, AreaId("a-1"), cap, BaseTs + 10L) == sWithArea)
+    val capItems = Capacity.create(200L, 1000L, 50L, 4).fold(e => fail(s"$e"), identity)
+    assert(
+      ReadSideFold
+        .seedAreaCapacity(sWithArea, AreaId("a-1"), capItems, BaseTs + 10L)
+        .areas(AreaId("a-1"))
+        .maxItems == 200L
+    )
+    val capBytes = Capacity.create(100L, 2000L, 50L, 4).fold(e => fail(s"$e"), identity)
+    assert(
+      ReadSideFold
+        .seedAreaCapacity(sWithArea, AreaId("a-1"), capBytes, BaseTs + 10L)
+        .areas(AreaId("a-1"))
+        .maxBytes == 2000L
+    )
+    val capBatch = Capacity.create(100L, 1000L, 60L, 4).fold(e => fail(s"$e"), identity)
+    assert(
+      ReadSideFold
+        .seedAreaCapacity(sWithArea, AreaId("a-1"), capBatch, BaseTs + 10L)
+        .areas(AreaId("a-1"))
+        .maxBatchItems == 60L
+    )
+    // Sparse globalSeq (1 -> 3) allowed by default strictContiguousGlobalSeq = false
+    val env1 = ProjectionEnvelope(
+      1L,
+      "cp|control-plane",
+      1L,
+      "control-plane",
+      AggregateKind.ControlPlane,
+      "control-plane",
+      1,
+      BaseTs,
+      None,
+      None,
+      JournalEventPayload.ControlPlane(ControlPlaneEvent.ExcludedAreaRejoined(AreaId("a-1"), 1L, 1L, BaseTs))
+    )
+    val after1 = ReadSideFold.ingestEnvelope(ReadSideProjectionState(), env1) match {
+      case ProjectionOutcome.SucceededEmpty(next) => next
+      case other => fail(s"Unexpected $other")
+    }
+    val afterSparse =
+      ReadSideFold.ingestJournalOffsetEnvelope(after1, env1.copy(globalSeq = 3L, sequenceNr = 2L)) match {
+        case ProjectionOutcome.SucceededEmpty(next) => next
+        case other => fail(s"Unexpected sparse $other")
+      }
+    assert(afterSparse.lastGlobalSeq == 3L)
+    // Exact duplicate (globalSeq == 3L, sequenceNr == 2L) -> idempotent SucceededEmpty
+    assert(
+      ReadSideFold.ingestEnvelope(afterSparse, env1.copy(globalSeq = 3L, sequenceNr = 2L)) == ProjectionOutcome
+        .SucceededEmpty(afterSparse)
+    )
+    // Unknown event halt violation marks projectionHalted == true
+    val badUnknown = env1.copy(globalSeq = 4L, sequenceNr = 3L, payload = JournalEventPayload.Unknown("bad", 1))
+    val haltedFromUnknown = ReadSideFold.ingestEnvelope(afterSparse, badUnknown) match {
+      case ProjectionOutcome.Transitioned(_, ProjectionLifecycle.HaltedPhaseName, next) => next
+      case other => fail(s"Unexpected halt $other")
+    }
+    assert(haltedFromUnknown.violations.headOption.map(_.projectionHalted) == Some(true))
+
+    // MonarchJdbcProjection.adaptEventEnvelope: leading pipe sep == 0 & PrepareRequested blank vs non-blank workOrderId
+    val leadingPipeEnv = akka.projection.eventsourced.EventEnvelope[AnyRef](
+      akka.persistence.query.Sequence(1L),
+      s"${MonarchProjectionTags.EquipmentHostPrefix}|eq-lead",
+      1L,
+      EquipmentHostEvent.PassivationRecorded(
+        EquipmentId("eq-lead"),
+        AreaId(""),
+        RejectDisposition.Harmless,
+        "ok",
+        keptAlive = false,
+        BaseTs
+      ),
+      BaseTs
+    )
+    val adaptedLead = MonarchJdbcProjection
+      .adaptEventEnvelope(ReadSideProjectionState(), leadingPipeEnv)
+      .fold(e => fail(s"$e"), identity)
+    assert(adaptedLead.aggregateId == "eq-lead")
+
+    val samplePayload = EncodedPayload.fromBytes("test.codec", 1, Array[Byte](1, 2, 3))
+    val prepEvNonBlank = EquipmentHostEvent.PrepareRequested(
+      EquipmentId("eq-1"),
+      AreaId("area-1"),
+      EquipmentAreaBatchId("eab-p1"),
+      WorkOrderId("wo-corr-1"),
+      LotId("lot-p1"),
+      ProcessBatchId("pb-p1"),
+      NodeId("n-1"),
+      1L,
+      1L,
+      TokenGenerations(1L, 1L, 1L, 1L),
+      samplePayload,
+      BaseTs
+    )
+    val prepEnvNonBlank = akka.projection.eventsourced.EventEnvelope[AnyRef](
+      akka.persistence.query.Sequence(2L),
+      s"${MonarchProjectionTags.EquipmentHostPrefix}area-1|eq-1",
+      1L,
+      prepEvNonBlank,
+      BaseTs
+    )
+    assert(
+      MonarchJdbcProjection.adaptEventEnvelope(ReadSideProjectionState(), prepEnvNonBlank).map(_.correlationId) ==
+        Right("wo-corr-1")
+    )
+    val prepEnvBlank = akka.projection.eventsourced.EventEnvelope[AnyRef](
+      akka.persistence.query.Sequence(2L),
+      s"${MonarchProjectionTags.EquipmentHostPrefix}area-1|eq-1",
+      1L,
+      prepEvNonBlank.copy(workOrderId = WorkOrderId("  ")),
+      BaseTs
+    )
+    assert(
+      MonarchJdbcProjection.adaptEventEnvelope(ReadSideProjectionState(), prepEnvBlank).map(_.correlationId) ==
+        Right("eq-1")
+    )
   }
 }

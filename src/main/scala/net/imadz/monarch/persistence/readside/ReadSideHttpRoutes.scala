@@ -173,27 +173,13 @@ final class ReadSideHttpRoutes(
     }
 
   private def handleHealth(req: Request[Either[RejectCode, Long]]): Result =
-    guardQuery(
-      req,
-      ApiRouteKind.Health,
-      timelineFilterPresent = false,
-      identityOk = true,
-      targetExists = true,
-      pageLimit = 1L
-    ) {
+    guardGlobalQuery(req, ApiRouteKind.Health, pageLimit = 1L) {
       toJsonResult(queryHandler.loadHealth())
     }
 
   private def handleSnapshot(req: Request[Either[RejectCode, Long]]): Result =
     withPagination(req) { (limit, offset) =>
-      guardQuery(
-        req,
-        ApiRouteKind.Snapshot,
-        timelineFilterPresent = false,
-        identityOk = true,
-        targetExists = true,
-        pageLimit = limit.toLong
-      ) {
+      guardGlobalQuery(req, ApiRouteKind.Snapshot, pageLimit = limit.toLong) {
         val woFilter = nonBlankQuery(req, "workOrderId").map(WorkOrderId.apply)
         toJsonResult(queryHandler.loadSnapshot(woFilter, limit, offset))
       }
@@ -233,14 +219,7 @@ final class ReadSideHttpRoutes(
                 case None => rejectResult(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpEntityNotFound404))
                 case Some(wo) =>
                   withPagination(req) { (limit, offset) =>
-                    guardQuery(
-                      req,
-                      ApiRouteKind.WorkOrderById,
-                      false,
-                      identityOk = true,
-                      targetExists = true,
-                      limit.toLong
-                    ) {
+                    guardGlobalQuery(req, ApiRouteKind.WorkOrderById, pageLimit = limit.toLong) {
                       toJsonResult(queryHandler.loadWorkOrderDetail(wo, limit, offset))
                     }
                   }
@@ -261,7 +240,7 @@ final class ReadSideHttpRoutes(
             .fold(
               rejectResult,
               lotOpt =>
-                guardQuery(req, ApiRouteKind.LotById, false, identityOk = true, targetExists = lotOpt.isDefined, 1L) {
+                guardEntityQuery(req, ApiRouteKind.LotById, targetExists = lotOpt.isDefined, pageLimit = 1L) {
                   lotOpt match {
                     case None => rejectResult(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpEntityNotFound404))
                     case Some(lot) => toJsonResult(Right(queryHandler.buildLotDetail(lot)))
@@ -287,14 +266,7 @@ final class ReadSideHttpRoutes(
                 case None => rejectResult(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpEntityNotFound404))
                 case Some(_) =>
                   withPagination(req) { (limit, offset) =>
-                    guardQuery(
-                      req,
-                      ApiRouteKind.LotBranches,
-                      false,
-                      identityOk = true,
-                      targetExists = true,
-                      limit.toLong
-                    ) {
+                    guardGlobalQuery(req, ApiRouteKind.LotBranches, pageLimit = limit.toLong) {
                       toJsonResult(queryHandler.loadLotBranches(origId, limit, offset))
                     }
                   }
@@ -319,14 +291,7 @@ final class ReadSideHttpRoutes(
                 case None => rejectResult(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpEntityNotFound404))
                 case Some(area) =>
                   withPagination(req) { (limit, offset) =>
-                    guardQuery(
-                      req,
-                      ApiRouteKind.AreaById,
-                      false,
-                      identityOk = true,
-                      targetExists = true,
-                      limit.toLong
-                    ) {
+                    guardGlobalQuery(req, ApiRouteKind.AreaById, pageLimit = limit.toLong) {
                       toJsonResult(Right(queryHandler.buildAreaDetail(area, limit, offset)))
                     }
                   }
@@ -336,14 +301,7 @@ final class ReadSideHttpRoutes(
     )
 
   private def handleControlPlane(req: Request[Either[RejectCode, Long]]): Result =
-    guardQuery(
-      req,
-      ApiRouteKind.ControlPlane,
-      timelineFilterPresent = false,
-      identityOk = true,
-      targetExists = true,
-      pageLimit = 1L
-    ) {
+    guardGlobalQuery(req, ApiRouteKind.ControlPlane, pageLimit = 1L) {
       toJsonResult(queryHandler.loadControlPlane(nonBlankQuery(req, "scope")))
     }
 
@@ -363,7 +321,7 @@ final class ReadSideHttpRoutes(
           parsedParams.fold(
             rejectResult,
             { case (fromSeq, limit) =>
-              guardQuery(req, ApiRouteKind.Timeline, true, identityOk = true, targetExists = true, limit.toLong) {
+              guardTimelineQuery(req, pageLimit = limit.toLong) {
                 toJsonResult(queryHandler.loadTimeline(corrOpt, aggOpt, fromSeq, limit))
               }
             }
@@ -374,14 +332,7 @@ final class ReadSideHttpRoutes(
 
   private def handleViolations(req: Request[Either[RejectCode, Long]]): Result =
     withPagination(req) { (limit, offset) =>
-      guardQuery(
-        req,
-        ApiRouteKind.Violations,
-        timelineFilterPresent = false,
-        identityOk = true,
-        targetExists = true,
-        pageLimit = limit.toLong
-      ) {
+      guardGlobalQuery(req, ApiRouteKind.Violations, pageLimit = limit.toLong) {
         toJsonResult(queryHandler.loadViolations(limit, offset))
       }
     }
@@ -424,14 +375,7 @@ final class ReadSideHttpRoutes(
     )
 
   private def handleUnknownRoute(req: Request[Either[RejectCode, Long]]): Result =
-    guardQuery(
-      req,
-      ApiRouteKind.Unknown,
-      timelineFilterPresent = false,
-      identityOk = false,
-      targetExists = false,
-      pageLimit = 1L
-    ) {
+    guardGlobalQuery(req, ApiRouteKind.Unknown, pageLimit = 1L) {
       rejectResult(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpNotFound404))
     }
 
@@ -441,33 +385,37 @@ final class ReadSideHttpRoutes(
       case Right((limit, offset)) => fn(limit, offset)
     }
 
-  private def guardPreRouteOnly(req: Request[Either[RejectCode, Long]]): Either[RejectCode, Unit] = {
-    val (tokenValid, tokenRole) = resolveAuth(req)
-    val evalReq = ApiQueryEvaluationRequest(
-      httpMethod = req.method.toUpperCase,
-      requestBodyBytes = resolveBodyBytes(req),
-      tokenValid = tokenValid,
-      tokenRole = tokenRole,
-      routeKind = ApiRouteKind.Health,
-      timelineFilterPresent = false,
-      identityMatches = true,
-      targetEntryExists = true,
-      pageLimit = 1L
-    )
-    ReadSideApiStateMachine.evaluateReadQuery(stateProvider(), evalReq) match {
-      case ReadSideApiOutcome.Rejected(code) => Left(code)
-      case _ => Right(())
-    }
-  }
+  private def guardPreRouteOnly(req: Request[Either[RejectCode, Long]]): Either[RejectCode, Unit] =
+    evaluateRoute(req, ApiRouteKind.Health, timelineFilterPresent = false, targetExists = true, pageLimit = 1L)
 
-  private def guardQuery(
+  private def guardGlobalQuery(req: Request[Either[RejectCode, Long]], routeKind: ApiRouteKind, pageLimit: Long)(
+      onAllowed: => Result
+  ): Result =
+    evaluateRoute(req, routeKind, timelineFilterPresent = false, targetExists = true, pageLimit = pageLimit)
+      .fold(rejectResult, _ => onAllowed)
+
+  private def guardEntityQuery(
+      req: Request[Either[RejectCode, Long]],
+      routeKind: ApiRouteKind,
+      targetExists: Boolean,
+      pageLimit: Long
+  )(onAllowed: => Result): Result =
+    evaluateRoute(req, routeKind, timelineFilterPresent = false, targetExists = targetExists, pageLimit = pageLimit)
+      .fold(rejectResult, _ => onAllowed)
+
+  private def guardTimelineQuery(req: Request[Either[RejectCode, Long]], pageLimit: Long)(
+      onAllowed: => Result
+  ): Result =
+    evaluateRoute(req, ApiRouteKind.Timeline, timelineFilterPresent = true, targetExists = true, pageLimit = pageLimit)
+      .fold(rejectResult, _ => onAllowed)
+
+  private def evaluateRoute(
       req: Request[Either[RejectCode, Long]],
       routeKind: ApiRouteKind,
       timelineFilterPresent: Boolean,
-      identityOk: Boolean,
       targetExists: Boolean,
       pageLimit: Long
-  )(onAllowed: => Result): Result = {
+  ): Either[RejectCode, Unit] = {
     val (tokenValid, tokenRole) = resolveAuth(req)
     val evalReq = ApiQueryEvaluationRequest(
       httpMethod = req.method.toUpperCase,
@@ -476,13 +424,13 @@ final class ReadSideHttpRoutes(
       tokenRole = tokenRole,
       routeKind = routeKind,
       timelineFilterPresent = timelineFilterPresent,
-      identityMatches = identityOk,
+      identityMatches = true,
       targetEntryExists = targetExists,
       pageLimit = pageLimit
     )
     ReadSideApiStateMachine.evaluateReadQuery(stateProvider(), evalReq) match {
-      case ReadSideApiOutcome.Rejected(code) => rejectResult(code)
-      case _ => onAllowed
+      case ReadSideApiOutcome.Rejected(code) => Left(code)
+      case _ => Right(())
     }
   }
 

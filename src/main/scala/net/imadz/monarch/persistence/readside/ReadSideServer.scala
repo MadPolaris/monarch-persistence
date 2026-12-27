@@ -112,6 +112,7 @@ final class ReadSideServer private (
     }
 
   private def bindPlayServer(nextState: ReadSideApiState): Either[RejectCode, ReadSideServer] = {
+    val appClassLoader = this.getClass.getClassLoader
     val playHocon = ConfigFactory
       .parseString(
         s"""
@@ -123,7 +124,7 @@ final class ReadSideServer private (
            |""".stripMargin
       )
       .withValue("play.http.secret.key", ConfigValueFactory.fromAnyRef(config.playSecretKey))
-      .withFallback(ConfigFactory.load())
+      .withFallback(ConfigFactory.load(appClassLoader))
       .resolve()
     val srvCfg = new ServerConfig(
       rootDir = new File("."),
@@ -135,7 +136,7 @@ final class ReadSideServer private (
       configuration = Configuration(playHocon)
     )
     Try {
-      val env = Environment.simple(path = new File("."), mode = Mode.Prod)
+      val env = Environment(rootPath = new File("."), classLoader = appClassLoader, mode = Mode.Prod)
       val ctx = ApplicationLoader.Context(
         environment = env,
         initialConfiguration = Configuration(playHocon),
