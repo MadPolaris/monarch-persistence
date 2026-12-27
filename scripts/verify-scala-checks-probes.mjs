@@ -409,13 +409,29 @@ results.push(
   )
 );
 
-// 14. R-27 Projection Metadata FOR UPDATE & Handwritten Test File LOC Cap probes
+// 14. R-27 Projection Metadata FOR UPDATE, R-28 Lock-Anchor DELETE Ban, R-29 Play Environment.simple Ban & Test LOC Cap probes
 results.push(
   runHygieneProbe(
     "probe-R27-meta-write-without-for-update-rejected",
     "src/readside/BadMetaStore.scala",
     `package demo\nobject BadMetaStore { val sql = "UPDATE monarch_rs_projection_meta SET projection_phase = ? WHERE singleton_id = ?" }\n`,
     "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R28-for-update-table-deleted-rejected",
+    "src/readside/BadMetaDelete.scala",
+    `package demo\nobject BadMetaDelete { val sql = "DELETE FROM monarch_rs_projection_meta" }\n`,
+    "HYGIENE_FOR_UPDATE_TABLE_DELETED"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R29-play-environment-simple-rejected",
+    "src/readside/BadPlayServer.scala",
+    `package demo\nobject BadPlayServer { def mk(): Any = Environment.simple(path = new java.io.File(".")) }\n`,
+    "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD"
   )
 );
 {

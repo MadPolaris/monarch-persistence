@@ -557,7 +557,7 @@
       "harden"
     ],
     "title": "monarch-readside 10+1 Read-Only REST & SSE Observable API + Authz/Bootstrap Isolation (W2b2-T2 Protocol)",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b2-01"
     ],
@@ -601,13 +601,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_retro",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b2-02_ring5_attribution.md",
     "round_feedback_count": 3,
     "last_commit": "0ee54b8",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-27T06:31:27.234370+00:00",
+        "gate": "ring5_retro",
+        "note": "Single-slot simplification (711f25c/00bd69d), W2b2-02 Play 2.8.19 REST/SSE + Bootstrap (0ee54b8, --tier2 95.94% Stmt / 92.22% Br / 87.00% mutation / 236/236 incl. PG16, Final Review APPROVE/0), and R-28/R-29 Tier-0 sensors approved by Barry"
+      }
+    ],
     "worker_sessions": {
       "code": "3e3d5fd9-b039-4068-bb1f-1abd8f4e4b58"
     },

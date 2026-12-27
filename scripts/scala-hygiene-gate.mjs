@@ -46,6 +46,8 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
   "HYGIENE_META_WATERMARK_AS_CURSOR",
   "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
+  "HYGIENE_FOR_UPDATE_TABLE_DELETED",
+  "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
 ]);
 
 const RULES = [
@@ -64,6 +66,8 @@ const RULES = [
   "HYGIENE_UNSAFE_PRODUCTION_DEFAULT",
   "HYGIENE_META_WATERMARK_AS_CURSOR",
   "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
+  "HYGIENE_FOR_UPDATE_TABLE_DELETED",
+  "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -300,6 +304,26 @@ function scanFile(filePath, repoRoot) {
       });
     }
 
+    // R-28 (ZERO TOLERANCE): never DELETE FROM a FOR UPDATE lock-anchor table (PG READ COMMITTED EPQ breaks ctid chain)
+    if (strings.some((s) => /\bDELETE\s+FROM\s+monarch_rs_projection_meta\b/i.test(s.value))) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_FOR_UPDATE_TABLE_DELETED",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // R-29 (ZERO TOLERANCE): never call Play Environment.simple( in production code (parent ClassLoader trap)
+    if (/\bEnvironment\.simple\s*\(/.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
     // R-22: ban mirror *ProjectionEvent / *ReadSideEvent ADTs in readside/
     if (isReadSideFile && MIRROR_PROJECTION_EVENT_RE.test(trimmed)) {
       findings.push({
@@ -470,8 +494,31 @@ function main() {
   const rootDir = path.resolve(repoRoot, args.root);
   const files = walkScalaFiles(rootDir);
   const allFindings = [];
+  const forUpdateTables = new Set();
+  const deleteLocations = [];
   for (const f of files) {
     allFindings.push(...scanFile(f, repoRoot));
+    const rel = path.relative(repoRoot, f).replace(/\\/g, "/");
+    const src = fs.readFileSync(f, "utf8");
+    for (const m of src.matchAll(/\bSELECT\b[\s\S]{0,400}?\bFROM\s+([a-z_][a-z0-9_]*)\b[\s\S]{0,200}?\bFOR\s+UPDATE\b/gi)) {
+      forUpdateTables.add(m[1].toLowerCase());
+    }
+    const lines = src.split(/\r?\n/);
+    lines.forEach((ln, idx) => {
+      for (const m of ln.matchAll(/\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\b/gi)) {
+        deleteLocations.push({ file: rel, line: idx + 1, table: m[1].toLowerCase(), excerpt: ln.trim().slice(0, 120) });
+      }
+    });
+  }
+  for (const dl of deleteLocations) {
+    if (forUpdateTables.has(dl.table) && dl.table !== "monarch_rs_projection_meta") {
+      allFindings.push({
+        file: dl.file,
+        line: dl.line,
+        rule: "HYGIENE_FOR_UPDATE_TABLE_DELETED",
+        excerpt: `${dl.excerpt} (table '${dl.table}' is locked with FOR UPDATE — mutate via in-place UPDATE per R-28)`,
+      });
+    }
   }
   let testFilesScanned = 0;
   if (args.testRoot) {
