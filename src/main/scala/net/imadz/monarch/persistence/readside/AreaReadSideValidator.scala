@@ -29,7 +29,8 @@ private[readside] object AreaReadSideValidator {
       areaId: AreaId,
       event: EquipmentManagerEvent
   ): Boolean = event match {
-    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced =>
+    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced |
+        _: EquipmentManagerEvent.AreaMaintenanceDrainStarted | _: EquipmentManagerEvent.AreaMaintenanceResumed =>
       true
     case other =>
       state.areas.get(areaId) match {
@@ -55,7 +56,8 @@ private[readside] object AreaReadSideValidator {
       AreaReadSideFolder.getActiveBatch(state, area.areaId, ev.equipmentAreaBatchId).isDefined
     case ev: EquipmentManagerEvent.AreaCapacityReleased =>
       AreaReadSideFolder.getActiveBatch(state, area.areaId, ev.equipmentAreaBatchId).isDefined
-    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced =>
+    case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGenerationSynced |
+        _: EquipmentManagerEvent.AreaMaintenanceDrainStarted | _: EquipmentManagerEvent.AreaMaintenanceResumed =>
       true
   }
 
@@ -73,7 +75,8 @@ private[readside] object AreaReadSideValidator {
     case ev: EquipmentManagerEvent.AreaCapacityReleased =>
       checkActiveBatchOrNegative(state, areaId, ev.equipmentAreaBatchId, ev.releasedItems, ev.releasedBytes)
     case _: EquipmentManagerEvent.AreaBatchRegistered | _: EquipmentManagerEvent.AreaGroupingLoaded |
-        _: EquipmentManagerEvent.AreaGenerationSynced =>
+        _: EquipmentManagerEvent.AreaGenerationSynced | _: EquipmentManagerEvent.AreaMaintenanceDrainStarted |
+        _: EquipmentManagerEvent.AreaMaintenanceResumed =>
       true
   }
 
@@ -163,7 +166,8 @@ private[readside] object AreaReadSideValidator {
     case ev: EquipmentManagerEvent.AreaGroupingLoaded =>
       validateUniqueActiveEab(state, areaId, ev.equipmentAreaBatchId)
     case _: EquipmentManagerEvent.AreaBatchUnregistered | _: EquipmentManagerEvent.AreaPrepareFailedAccounted |
-        _: EquipmentManagerEvent.AreaCapacityReleased | _: EquipmentManagerEvent.AreaGenerationSynced =>
+        _: EquipmentManagerEvent.AreaCapacityReleased | _: EquipmentManagerEvent.AreaGenerationSynced |
+        _: EquipmentManagerEvent.AreaMaintenanceDrainStarted | _: EquipmentManagerEvent.AreaMaintenanceResumed =>
       true
   }
 
@@ -199,7 +203,8 @@ private[readside] object AreaReadSideValidator {
       validatePrepareFailedQuantities(ev.action)
     case ev: EquipmentManagerEvent.AreaCapacityReleased =>
       checkDims(ev.releasedItems < 0L, negAmt = false, ev.releasedBytes < 0L)
-    case _: EquipmentManagerEvent.AreaGenerationSynced =>
+    case _: EquipmentManagerEvent.AreaGenerationSynced | _: EquipmentManagerEvent.AreaMaintenanceDrainStarted |
+        _: EquipmentManagerEvent.AreaMaintenanceResumed =>
       Right(())
   }
 

@@ -53,6 +53,9 @@ object EquipmentManagerSerializer {
   private val ActionRelease: Int    = 2
   private val ActionHold: Int       = 3
 
+  private val MaintNormal: Int   = 0
+  private val MaintDraining: Int = 1
+
   def eventToProto(event: EquipmentManagerEvent): EquipmentManagerEventPO = {
     import EquipmentManagerEvent._
     import EquipmentManagerEventPO.Event
@@ -108,6 +111,10 @@ object EquipmentManagerSerializer {
             atMillis = e.atMillis
           )
         )
+      case e: AreaMaintenanceDrainStarted =>
+        Event.MaintenanceDrainStarted(AreaMaintenanceDrainStartedPO(e.operatorId, e.reason, e.atMillis))
+      case e: AreaMaintenanceResumed =>
+        Event.MaintenanceResumed(AreaMaintenanceResumedPO(e.operatorId, e.reason, e.atMillis))
     }
     EquipmentManagerEventPO(schemaVersion = CurrentSchemaVersion, event = arm)
   }
@@ -154,13 +161,26 @@ object EquipmentManagerSerializer {
           reconciledUnstarted = p.reconciledUnstarted,
           atMillis = p.atMillis
         )
+      case other =>
+        decodeControlEvent(other)
+    }
+  }
+
+  private def decodeControlEvent(ev: EquipmentManagerEventPO.Event): EquipmentManagerEvent = {
+    import EquipmentManagerEvent._
+    import EquipmentManagerEventPO.Event
+    ev match {
       case Event.GenerationSynced(p) =>
         AreaGenerationSynced(
           command = genCmdFromProto(requireOpt(p.command, "command")),
           snappedHostIds = p.snappedHostIds.map(EquipmentId.apply).toVector,
           atMillis = p.atMillis
         )
-      case Event.Empty =>
+      case Event.MaintenanceDrainStarted(p) =>
+        AreaMaintenanceDrainStarted(p.operatorId, p.reason, p.atMillis)
+      case Event.MaintenanceResumed(p) =>
+        AreaMaintenanceResumed(p.operatorId, p.reason, p.atMillis)
+      case _ =>
         throw new IllegalArgumentException("equipment manager event with empty oneof")
     }
   }
@@ -181,7 +201,14 @@ object EquipmentManagerSerializer {
       pendingFanoutHosts = state.pendingFanoutHosts.map(_.value).toVector.sorted,
       activeFanoutGeneration = state.activeFanoutGeneration,
       activeFanoutScope = state.activeFanoutScope.map(scopeToProto),
-      batchSequence = state.batchSequence
+      batchSequence = state.batchSequence,
+      maintenanceMode = state.maintenanceMode match {
+        case AreaMaintenanceMode.Normal   => MaintNormal
+        case AreaMaintenanceMode.Draining => MaintDraining
+      },
+      maintenanceOperatorId = state.maintenanceOperatorId,
+      maintenanceReason = state.maintenanceReason,
+      maintenanceUpdatedAtMillis = state.maintenanceUpdatedAtMillis
     )
 
   def stateFromProto(po: EquipmentManagerStatePO): EquipmentManagerState = {
@@ -206,7 +233,15 @@ object EquipmentManagerSerializer {
       pendingFanoutHosts = po.pendingFanoutHosts.map(EquipmentId.apply).toSet,
       activeFanoutGeneration = po.activeFanoutGeneration,
       activeFanoutScope = po.activeFanoutScope.map(scopeFromProto),
-      batchSequence = po.batchSequence
+      batchSequence = po.batchSequence,
+      maintenanceMode = po.maintenanceMode match {
+        case MaintNormal   => AreaMaintenanceMode.Normal
+        case MaintDraining => AreaMaintenanceMode.Draining
+        case other         => throw new IllegalArgumentException(s"Unknown equipment manager maintenance_mode: $other")
+      },
+      maintenanceOperatorId = po.maintenanceOperatorId,
+      maintenanceReason = po.maintenanceReason,
+      maintenanceUpdatedAtMillis = po.maintenanceUpdatedAtMillis
     )
   }
 

@@ -101,7 +101,21 @@ private[readside] object AreaReadSideFolder {
     case ev: EquipmentManagerEvent.AreaPrepareFailedAccounted => foldPrepareFailed(state, env, areaId, ev)
     case ev: EquipmentManagerEvent.AreaCapacityReleased => foldCapacityReleased(state, env, areaId, ev)
     case ev: EquipmentManagerEvent.AreaGenerationSynced => foldGenerationSynced(state, areaId, ev)
+    case _: EquipmentManagerEvent.AreaMaintenanceDrainStarted | _: EquipmentManagerEvent.AreaMaintenanceResumed =>
+      foldMaintenanceAudit(state, env, areaId)
   }
+
+  private def foldMaintenanceAudit(
+      state: ReadSideProjectionState,
+      env: ProjectionEnvelope,
+      areaId: AreaId
+  ): ReadSideProjectionState =
+    state.areas.get(areaId) match {
+      case None => state
+      case Some(existing) =>
+        val updated = existing.copy(updatedAtMillis = env.occurredAtMillis, lastGlobalSeq = env.globalSeq)
+        state.copy(areas = state.areas.updated(areaId, updated))
+    }
 
   private def getOrUnseededArea(
       state: ReadSideProjectionState,

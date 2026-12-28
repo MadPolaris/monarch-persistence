@@ -90,7 +90,7 @@ class EquipmentManagerSerializerSpec
       }
     }
 
-    "round-trip all 7 P0 EquipmentManagerEvent variants and EquipmentManagerState snapshot" in {
+    "round-trip all 9 P0 EquipmentManagerEvent variants and EquipmentManagerState snapshot" in {
       val genAreaCmd = ControlPlaneLedger()
         .initiateRotation(RotationScope.AreaScope(areaId), Set(areaId), signer, now, proofExpiresAt = Some(now.plusSeconds(60)))
         .toOption
@@ -159,7 +159,9 @@ class EquipmentManagerSerializerSpec
         EquipmentManagerEvent.AreaGenerationSynced(genAreaCmd, Vector(eqId), 1800L),
         EquipmentManagerEvent.AreaGenerationSynced(genSysCmd, Vector(eqId), 1801L),
         EquipmentManagerEvent.AreaGenerationSynced(genWoCmd, Vector(eqId), 1802L),
-        EquipmentManagerEvent.AreaGenerationSynced(genLotCmd, Vector(eqId), 1803L)
+        EquipmentManagerEvent.AreaGenerationSynced(genLotCmd, Vector(eqId), 1803L),
+        EquipmentManagerEvent.AreaMaintenanceDrainStarted("op-maint-7", "planned-patch-window-42", 1900L),
+        EquipmentManagerEvent.AreaMaintenanceResumed("op-maint-9", "patch-verified-complete", 1950L)
       )
 
       events.foreach { ev =>
@@ -209,7 +211,11 @@ class EquipmentManagerSerializerSpec
         pendingFanoutHosts = Set(eqId),
         activeFanoutGeneration = Some(5L),
         activeFanoutScope = Some(RotationScope.LotScope(wo1, lot1)),
-        batchSequence = 7L
+        batchSequence = 7L,
+        maintenanceMode = AreaMaintenanceMode.Draining,
+        maintenanceOperatorId = Some("op-maint-7"),
+        maintenanceReason = Some("planned-patch-window-42"),
+        maintenanceUpdatedAtMillis = Some(1900L)
       )
       roundTrip(state, EquipmentManagerSerializer.StateManifest) shouldBe state
     }
@@ -233,6 +239,11 @@ class EquipmentManagerSerializerSpec
       intercept[IllegalArgumentException](
         ser.fromBinary(dupState.toByteArray, EquipmentManagerSerializer.StateManifest)
       ).getMessage shouldBe "duplicate equipment_area_batch_id in manager snapshot"
+
+      val badMaintState = EquipmentManagerStatePO(schemaVersion = 1, areaId = areaId.value, maintenanceMode = 99)
+      intercept[IllegalArgumentException](
+        ser.fromBinary(badMaintState.toByteArray, EquipmentManagerSerializer.StateManifest)
+      ).getMessage shouldBe "Unknown equipment manager maintenance_mode: 99"
 
       val badActionEvent = EquipmentManagerEventPO(
         schemaVersion = 1,

@@ -98,9 +98,9 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         fail(s"Expected envelope ${env.eventType} (seq=${env.globalSeq}) to fold cleanly, got Rejected($code)")
     }
 
-  test("P0EventRegistry and ReadSideFold register all 63 versioned events with exact 1:1 parity") {
-    assert(P0EventRegistry.AllSpecs.size == 63)
-    assert(P0EventRegistry.ByEventType.size == 63)
+  test("P0EventRegistry and ReadSideFold register all 65 versioned events with exact 1:1 parity") {
+    assert(P0EventRegistry.AllSpecs.size == 65)
+    assert(P0EventRegistry.ByEventType.size == 65)
     assert(ReadSideFold.RegisteredFoldEventTypes == P0EventRegistry.ByEventType.keySet)
     assert(P0EventRegistry.isSchemaSupported(1))
     assert(!P0EventRegistry.isSchemaSupported(2))
@@ -109,7 +109,7 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
   }
 
   test(
-    "JournalEnvelopeAdapter + ReadSideFold fold all 63 P0 §2 events across 5 aggregates with canonical 3-lane timeline and zero secret leaks"
+    "JournalEnvelopeAdapter + ReadSideFold fold all 65 P0 §2 events across 5 aggregates with canonical 3-lane timeline and zero secret leaks"
   ) {
     val conwipLimit = WorkOrderConwipLimit.create(100L, Some(10000L)).fold(e => fail(s"$e"), v => v)
     val areaOpsScope = AreaOpsTokenScope
@@ -310,7 +310,9 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         BaseTs + 36L
       ),
       EquipmentManagerEvent.AreaCapacityReleased(EabId, 4L, 200L, reconciledUnstarted = false, BaseTs + 37L),
-      EquipmentManagerEvent.AreaGenerationSynced(genCmd, Vector(EqId), BaseTs + 38L)
+      EquipmentManagerEvent.AreaGenerationSynced(genCmd, Vector(EqId), BaseTs + 38L),
+      EquipmentManagerEvent.AreaMaintenanceDrainStarted("op-maint", "planned-patch", BaseTs + 38L),
+      EquipmentManagerEvent.AreaMaintenanceResumed("op-maint", "patch-complete", BaseTs + 39L)
     )
 
     val hostEvents: Vector[EquipmentHostEvent] = Vector(

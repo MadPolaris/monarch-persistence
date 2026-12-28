@@ -33,7 +33,8 @@ object EquipmentManager {
       initialExcludedAwaitingSync: Boolean = false,
       clock: () => Instant = () => Instant.now(),
       initialActiveHosts: Map[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]] =
-        Map.empty[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]]
+        Map.empty[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]],
+      autoArmOnRecovery: Boolean = true
   ): Behavior[EquipmentManagerCommand[In, RawFeedback]] =
     Behaviors.setup { ctx =>
       Behaviors.withTimers { timers =>
@@ -44,6 +45,7 @@ object EquipmentManager {
           preAdmissionValidator = preAdmissionValidator,
           initialExcludedAwaitingSync = initialExcludedAwaitingSync,
           initialActiveHosts = initialActiveHosts,
+          autoArmOnRecovery = autoArmOnRecovery,
           clock = clock,
           ctx = ctx,
           timers = timers
@@ -90,6 +92,7 @@ object EquipmentManager {
       preAdmissionValidator: Option[PreAdmissionValidator[In]],
       initialExcludedAwaitingSync: Boolean,
       initialActiveHosts: Map[EquipmentId, ActorRef[EquipmentHostCommand[In, RawFeedback]]],
+      autoArmOnRecovery: Boolean,
       clock: () => Instant,
       ctx: ActorContext[EquipmentManagerCommand[In, RawFeedback]],
       timers: TimerScheduler[EquipmentManagerCommand[In, RawFeedback]]
@@ -130,9 +133,13 @@ object EquipmentManager {
       state.activeFanoutScope.flatMap(liveCachedProofs.get).filter(isProofUnexpired) match {
         case Some(activeCmd) =>
           livePendingFanoutHosts = stillLive
-          liveActiveFanout = Some(activeCmd)
-          dispatchFanoutToPending()
-          scheduleFanoutRetry()
+          if (autoArmOnRecovery) {
+            liveActiveFanout = Some(activeCmd)
+            dispatchFanoutToPending()
+            scheduleFanoutRetry()
+          } else {
+            liveActiveFanout = None
+          }
         case None =>
           livePendingFanoutHosts = Set.empty
           liveActiveFanout = None
@@ -157,10 +164,16 @@ object EquipmentManager {
       case c: RegisterActiveHostCommand[In, RawFeedback]       => handleRegisterActiveHost(state, c)
       case c: UnregisterActiveHostCommand[In, RawFeedback]     => handleUnregisterActiveHost(state, c)
       case c: MarkExcludedAwaitingSyncCommand[In, RawFeedback] => handleMarkExcluded(state, c)
-      case c: GetManagerSnapshot[In, RawFeedback]              => Effect.reply(c.replyTo)(viewOf(state))
-      case _: HostFanoutRetryTick[In, RawFeedback]             => handleFanoutRetryTick()
-      case c: HostGenReplyAdapted[In, RawFeedback]             => handleHostGenReplyAdapted(state, c)
-      case _                                                   => Effect.none
+      case c: DrainAreaCommand[In, RawFeedback]                => handleDrainArea(state, c)
+      case c: ResumeAreaCommand[In, RawFeedback]               => handleResumeArea(state, c)
+      case other                                               => handleInternalCommand(state, other)
+    }
+
+    private def handleInternalCommand(state: EquipmentManagerState, cmd: Cmd): MgrEf = cmd match {
+      case c: GetManagerSnapshot[In, RawFeedback]  => Effect.reply(c.replyTo)(viewOf(state))
+      case _: HostFanoutRetryTick[In, RawFeedback] => handleFanoutRetryTick()
+      case c: HostGenReplyAdapted[In, RawFeedback] => handleHostGenReplyAdapted(state, c)
+      case _                                       => Effect.none
     }
 
     private def handleRegister(state: EquipmentManagerState, cmd: RegisterBatchCommand[In, RawFeedback]): MgrEf =
@@ -180,6 +193,7 @@ object EquipmentManager {
     ): Either[RejectCode, ManagerQueuedEntry] =
       for {
         _ <- requireAreaOpen()
+        _ <- requireAreaNotDraining(state)
         _ <- runGate1(reg, targetEquipmentId)
         _ <- checkRegIdentityAndQty(state, reg)
         _ <- checkRegCapacity(state, reg)
@@ -201,6 +215,10 @@ object EquipmentManager {
     private def requireAreaOpen(): Either[RejectCode, Unit] =
       if (admissionMode == AreaAdmissionMode.Open) Right(())
       else Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaExcludedAwaitingSync))
+
+    private def requireAreaNotDraining(state: EquipmentManagerState): Either[RejectCode, Unit] =
+      if (state.maintenanceMode == AreaMaintenanceMode.Normal) Right(())
+      else Left(CoreRejectCodes.harmless(EquipmentManagerRejectCodes.AreaMaintenanceDraining))
 
     private def runGate1(reg: AreaBatchRegistration[In], equipmentId: EquipmentId): Either[RejectCode, Unit] =
       preAdmissionValidator.fold[Either[RejectCode, Unit]](Right(()))(_.validate(reg.processBatch.input, areaId, equipmentId))
@@ -638,9 +656,49 @@ object EquipmentManager {
       Effect.reply(cmd.replyTo)(viewOf(state))
     }
 
+    private def validateMaintenanceControl(
+        operatorId: String,
+        role: ControlPlaneRole,
+        reason: String
+    ): Either[RejectCode, (String, String)] = {
+      val trimmedOp     = Option(operatorId).map(_.trim).getOrElse("")
+      val trimmedReason = Option(reason).map(_.trim).getOrElse("")
+      if (!role.canOperate) Left(CoreRejectCodes.harmless(CoreRejectCodes.ControlPermissionDenied))
+      else if (trimmedOp.isEmpty || trimmedReason.isEmpty) Left(CoreRejectCodes.harmless(CoreRejectCodes.ControlAuditRequired))
+      else Right((trimmedOp, trimmedReason))
+    }
+
+    private def handleDrainArea(
+        state: EquipmentManagerState,
+        cmd: DrainAreaCommand[In, RawFeedback]
+    ): MgrEf =
+      validateMaintenanceControl(cmd.operatorId, cmd.role, cmd.reason) match {
+        case Left(err) =>
+          Effect.reply(cmd.replyTo)(Left(err))
+        case Right(_) if state.maintenanceMode == AreaMaintenanceMode.Draining =>
+          Effect.reply(cmd.replyTo)(Right(viewOf(state)))
+        case Right((opId, reason)) =>
+          val ev = AreaMaintenanceDrainStarted(opId, reason, clock().toEpochMilli)
+          Effect.persist(ev).thenReply(cmd.replyTo)(updated => Right(viewOf(updated)))
+      }
+
+    private def handleResumeArea(
+        state: EquipmentManagerState,
+        cmd: ResumeAreaCommand[In, RawFeedback]
+    ): MgrEf =
+      validateMaintenanceControl(cmd.operatorId, cmd.role, cmd.reason) match {
+        case Left(err) =>
+          Effect.reply(cmd.replyTo)(Left(err))
+        case Right(_) if state.maintenanceMode == AreaMaintenanceMode.Normal =>
+          Effect.reply(cmd.replyTo)(Right(viewOf(state)))
+        case Right((opId, reason)) =>
+          val ev = AreaMaintenanceResumed(opId, reason, clock().toEpochMilli)
+          Effect.persist(ev).thenReply(cmd.replyTo)(updated => Right(viewOf(updated)))
+      }
+
     private def viewOf(state: EquipmentManagerState): EquipmentManagerView =
       state
         .copy(pendingFanoutHosts = livePendingFanoutHosts)
-        .toView(settings.capacity, admissionMode)
+        .toView(settings.capacity, admissionMode, fanoutHookActive = liveActiveFanout.isDefined)
   }
 }

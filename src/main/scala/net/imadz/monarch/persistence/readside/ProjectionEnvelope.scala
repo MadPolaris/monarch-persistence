@@ -256,7 +256,7 @@ object P0EventRegistry {
   val LotJoinWaitRecorded: String = "lot.LotJoinWaitRecorded.v1"
   val LotReworkLooped: String = "lot.LotReworkLooped.v1"
 
-  // EquipmentManager (rows 20..26)
+  // EquipmentManager (rows 20..26, 64..65)
   val AreaBatchRegistered: String = "area.AreaBatchRegistered.v1"
   val AreaBatchUnregistered: String = "area.AreaBatchUnregistered.v1"
   val AreaGroupingLoaded: String = "area.AreaGroupingLoaded.v1"
@@ -264,6 +264,8 @@ object P0EventRegistry {
   val AreaPrepareFailedAccounted: String = "area.AreaPrepareFailedAccounted.v1"
   val AreaCapacityReleased: String = "area.AreaCapacityReleased.v1"
   val AreaGenerationSynced: String = "area.AreaGenerationSynced.v1"
+  val AreaMaintenanceDrainStarted: String = "area.AreaMaintenanceDrainStarted.v1"
+  val AreaMaintenanceResumed: String = "area.AreaMaintenanceResumed.v1"
 
   // EquipmentHost (rows 27..51)
   val HostAuthoritativeGenerationUpdated: String = "host.AuthoritativeGenerationUpdated.v1"
@@ -330,7 +332,7 @@ object P0EventRegistry {
     P0EventSpec(LotJoined, AggregateKind.Lot, v1, TimelineLane.Judgment),
     P0EventSpec(LotJoinWaitRecorded, AggregateKind.Lot, v1, TimelineLane.Judgment),
     P0EventSpec(LotReworkLooped, AggregateKind.Lot, v1, TimelineLane.Judgment),
-    // EquipmentManager (7)
+    // EquipmentManager (9)
     P0EventSpec(AreaBatchRegistered, AggregateKind.EquipmentManager, v1, TimelineLane.Physical),
     P0EventSpec(AreaBatchUnregistered, AggregateKind.EquipmentManager, v1, TimelineLane.Physical),
     P0EventSpec(AreaGroupingLoaded, AggregateKind.EquipmentManager, v1, TimelineLane.Physical),
@@ -338,6 +340,8 @@ object P0EventRegistry {
     P0EventSpec(AreaPrepareFailedAccounted, AggregateKind.EquipmentManager, v1, TimelineLane.Physical),
     P0EventSpec(AreaCapacityReleased, AggregateKind.EquipmentManager, v1, TimelineLane.Physical),
     P0EventSpec(AreaGenerationSynced, AggregateKind.EquipmentManager, v1, TimelineLane.Control),
+    P0EventSpec(AreaMaintenanceDrainStarted, AggregateKind.EquipmentManager, v1, TimelineLane.Control),
+    P0EventSpec(AreaMaintenanceResumed, AggregateKind.EquipmentManager, v1, TimelineLane.Control),
     // EquipmentHost (25)
     P0EventSpec(HostAuthoritativeGenerationUpdated, AggregateKind.EquipmentHost, v1, TimelineLane.Control),
     P0EventSpec(HostPrepareRequested, AggregateKind.EquipmentHost, v1, TimelineLane.Physical),

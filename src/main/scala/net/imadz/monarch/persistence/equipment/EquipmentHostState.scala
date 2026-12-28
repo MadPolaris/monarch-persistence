@@ -301,7 +301,9 @@ final case class EquipmentHostState(
       verificationRequired = activeTask.exists(_.verificationRequired),
       verificationReason = activeTask.flatMap(_.verificationReason),
       pendingOutboxIds = orderedOutboxEntries.map(_.feedbackId),
-      keepAliveAlert = keepAliveAlert
+      keepAliveAlert = keepAliveAlert,
+      activeWorkOrderId = activeTask.map(_.workOrderId),
+      activeLotId = activeTask.map(_.lotId)
     )
 
   def applyEvent(event: EquipmentHostEvent): EquipmentHostState = event match {

@@ -11,6 +11,7 @@ object EquipmentManagerRejectCodes {
   val InvalidManagerSettings: String      = "AREA_INVALID_SETTINGS"
   val SerializationBindingMissing: String = "AREA_SERIALIZATION_BINDING_MISSING"
   val UnknownEquipmentHost: String        = "AREA_UNKNOWN_EQUIPMENT_HOST"
+  val AreaMaintenanceDraining: String     = "AREA_MAINTENANCE_DRAINING"
 }
 
 /** Validated, fully parameterized settings for `EquipmentManager` (zero hardcoded defaults per §9.3). */
@@ -78,6 +79,19 @@ sealed trait AreaAdmissionMode
 object AreaAdmissionMode {
   case object Open                 extends AreaAdmissionMode
   case object ExcludedAwaitingSync extends AreaAdmissionMode
+}
+
+/** Orthogonal durable planned maintenance gate for `EquipmentManager` (decoupled from rotation `AreaAdmissionMode`). */
+sealed trait AreaMaintenanceMode {
+  def name: String
+}
+
+object AreaMaintenanceMode {
+  val NormalName: String   = "Normal"
+  val DrainingName: String = "Draining"
+
+  case object Normal   extends AreaMaintenanceMode { val name: String = NormalName }
+  case object Draining extends AreaMaintenanceMode { val name: String = DrainingName }
 }
 
 /** Discrete occupancy mode projected from `EquipmentManagerState` for `A x B` verification. */
@@ -165,8 +179,16 @@ final case class EquipmentManagerView(
     heldVerificationCount: Int,
     waitRatePct: Int,
     authoritativeGenerations: AuthoritativeGenerations,
-    pendingFanoutHosts: Set[EquipmentId]
-)
+    pendingFanoutHosts: Set[EquipmentId],
+    maintenanceMode: AreaMaintenanceMode = AreaMaintenanceMode.Normal,
+    maintenanceOperatorId: Option[String] = None,
+    maintenanceReason: Option[String] = None,
+    maintenanceUpdatedAtMillis: Option[Long] = None,
+    fanoutHookActive: Boolean = false
+) {
+  def safeForPatch: Boolean =
+    maintenanceMode == AreaMaintenanceMode.Draining && usedItems == 0L
+}
 
 /** Command protocol for event-sourced `EquipmentManager[In, RawFeedback]`.
   * Enforces Reading B delegate isolation: clients NEVER receive or hold raw host/delegate `ActorRef`s.
@@ -251,6 +273,22 @@ object EquipmentManagerCommand {
   /** Marks this area as `ExcludedAwaitingSync` in runtime memory (non-event gate, zero extra P0 event) until catch-up `GEN|v1` sync. */
   final case class MarkExcludedAwaitingSyncCommand[In <: BatchInputShape[_], RawFeedback](
       replyTo: ActorRef[EquipmentManagerView]
+  ) extends EquipmentManagerCommand[In, RawFeedback]
+
+  /** Starts orthogonal durable planned maintenance draining (`Normal -> Draining`, rejects new `RegisterBatch`). */
+  final case class DrainAreaCommand[In <: BatchInputShape[_], RawFeedback](
+      operatorId: String,
+      role: ControlPlaneRole,
+      reason: String,
+      replyTo: ActorRef[Either[RejectCode, EquipmentManagerView]]
+  ) extends EquipmentManagerCommand[In, RawFeedback]
+
+  /** Ends orthogonal durable planned maintenance draining (`Draining -> Normal`, never mutates rotation `admissionMode`). */
+  final case class ResumeAreaCommand[In <: BatchInputShape[_], RawFeedback](
+      operatorId: String,
+      role: ControlPlaneRole,
+      reason: String,
+      replyTo: ActorRef[Either[RejectCode, EquipmentManagerView]]
   ) extends EquipmentManagerCommand[In, RawFeedback]
 
   /** Read-only query returning current `EquipmentManagerView`. */

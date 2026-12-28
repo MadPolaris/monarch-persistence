@@ -98,7 +98,12 @@ object JournalEnvelopeAdapter {
       areaId: AreaId,
       correlationId: String,
       event: EquipmentManagerEvent
-  ): ProjectionEnvelope =
+  ): ProjectionEnvelope = {
+    val (opOpt, reasonOpt) = event match {
+      case e: EquipmentManagerEvent.AreaMaintenanceDrainStarted => (Some(e.operatorId), Some(e.reason))
+      case e: EquipmentManagerEvent.AreaMaintenanceResumed => (Some(e.operatorId), Some(e.reason))
+      case _ => (None, None)
+    }
     ProjectionEnvelope(
       globalSeq = globalSeq,
       persistenceId = persistenceId,
@@ -108,10 +113,11 @@ object JournalEnvelopeAdapter {
       aggregateId = areaId.value,
       schemaVersion = SchemaV1,
       occurredAtMillis = areaTimestamp(event),
-      operatorId = None,
-      reason = None,
+      operatorId = opOpt,
+      reason = reasonOpt,
       payload = JournalEventPayload.Area(areaId, event)
     )
+  }
 
   /** Wraps any of the 25 persisted `EquipmentHostEvent` variants (P0 §2 rows 27..51). Preserves caller-supplied
     * `persistenceId`-derived `(areaId, equipmentId)` so `HostReadSideFolder.validate` catches payload identity drift
@@ -219,6 +225,8 @@ object JournalEnvelopeAdapter {
     case e: EquipmentManagerEvent.AreaPrepareFailedAccounted => e.atMillis
     case e: EquipmentManagerEvent.AreaCapacityReleased => e.atMillis
     case e: EquipmentManagerEvent.AreaGenerationSynced => e.atMillis
+    case e: EquipmentManagerEvent.AreaMaintenanceDrainStarted => e.atMillis
+    case e: EquipmentManagerEvent.AreaMaintenanceResumed => e.atMillis
   }
 
   private def hostTimestamp(event: EquipmentHostEvent): Long = event match {

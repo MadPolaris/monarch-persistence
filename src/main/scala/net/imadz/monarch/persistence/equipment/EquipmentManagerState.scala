@@ -2,7 +2,7 @@ package net.imadz.monarch.persistence.equipment
 
 import net.imadz.monarch.domain._
 
-/** Sealed journal event hierarchy for `EquipmentManager` (strictly 1:1 with P0 §2 rows 20-26: 7 events). */
+/** Sealed journal event hierarchy for `EquipmentManager` (strictly 1:1 with P0 §2 rows 20-26, 64-65: 9 events). */
 sealed trait EquipmentManagerEvent
 
 object EquipmentManagerEvent {
@@ -61,6 +61,18 @@ object EquipmentManagerEvent {
       snappedHostIds: Vector[EquipmentId],
       atMillis: Long
   ) extends EquipmentManagerEvent
+
+  final case class AreaMaintenanceDrainStarted(
+      operatorId: String,
+      reason: String,
+      atMillis: Long
+  ) extends EquipmentManagerEvent
+
+  final case class AreaMaintenanceResumed(
+      operatorId: String,
+      reason: String,
+      atMillis: Long
+  ) extends EquipmentManagerEvent
 }
 
 /** Pure immutable event-sourced state of `EquipmentManager`. */
@@ -75,7 +87,11 @@ final case class EquipmentManagerState(
     pendingFanoutHosts: Set[EquipmentId] = Set.empty,
     activeFanoutGeneration: Option[Long] = None,
     activeFanoutScope: Option[RotationScope] = None,
-    batchSequence: Long = 0L
+    batchSequence: Long = 0L,
+    maintenanceMode: AreaMaintenanceMode = AreaMaintenanceMode.Normal,
+    maintenanceOperatorId: Option[String] = None,
+    maintenanceReason: Option[String] = None,
+    maintenanceUpdatedAtMillis: Option[Long] = None
 ) {
   import EquipmentManagerEvent._
 
@@ -106,7 +122,11 @@ final case class EquipmentManagerState(
   def nextAreaBatchId: EquipmentAreaBatchId =
     EquipmentAreaBatchId(s"eab-${areaId.value}-${batchSequence + 1L}")
 
-  def toView(capacity: Capacity, admissionMode: AreaAdmissionMode): EquipmentManagerView =
+  def toView(
+      capacity: Capacity,
+      admissionMode: AreaAdmissionMode,
+      fanoutHookActive: Boolean = false
+  ): EquipmentManagerView =
     EquipmentManagerView(
       areaId = areaId,
       capacity = capacity,
@@ -122,17 +142,24 @@ final case class EquipmentManagerState(
       heldVerificationCount = heldVerificationCount,
       waitRatePct = waitRatePct,
       authoritativeGenerations = authoritative,
-      pendingFanoutHosts = pendingFanoutHosts
+      pendingFanoutHosts = pendingFanoutHosts,
+      maintenanceMode = maintenanceMode,
+      maintenanceOperatorId = maintenanceOperatorId,
+      maintenanceReason = maintenanceReason,
+      maintenanceUpdatedAtMillis = maintenanceUpdatedAtMillis,
+      fanoutHookActive = fanoutHookActive
     )
 
   def applyEvent(event: EquipmentManagerEvent): EquipmentManagerState = event match {
-    case e: AreaBatchRegistered        => applyRegistered(e)
-    case e: AreaBatchUnregistered      => applyUnregistered(e)
-    case e: AreaGroupingLoaded         => applyGroupingLoaded(e)
-    case e: AreaBatchPulled            => applyBatchPulled(e)
-    case e: AreaPrepareFailedAccounted => applyPrepareFailed(e)
-    case e: AreaCapacityReleased       => applyCapacityReleased(e)
-    case e: AreaGenerationSynced       => applyGenerationSynced(e)
+    case e: AreaBatchRegistered         => applyRegistered(e)
+    case e: AreaBatchUnregistered       => applyUnregistered(e)
+    case e: AreaGroupingLoaded          => applyGroupingLoaded(e)
+    case e: AreaBatchPulled             => applyBatchPulled(e)
+    case e: AreaPrepareFailedAccounted  => applyPrepareFailed(e)
+    case e: AreaCapacityReleased        => applyCapacityReleased(e)
+    case e: AreaGenerationSynced        => applyGenerationSynced(e)
+    case e: AreaMaintenanceDrainStarted => applyMaintenanceDrainStarted(e)
+    case e: AreaMaintenanceResumed      => applyMaintenanceResumed(e)
   }
 
   private def applyRegistered(ev: AreaBatchRegistered): EquipmentManagerState =
@@ -228,6 +255,22 @@ final case class EquipmentManagerState(
       activeFanoutScope = if (snapped.nonEmpty) Some(cmd.scope) else None
     )
   }
+
+  private def applyMaintenanceDrainStarted(ev: AreaMaintenanceDrainStarted): EquipmentManagerState =
+    copy(
+      maintenanceMode = AreaMaintenanceMode.Draining,
+      maintenanceOperatorId = Some(ev.operatorId),
+      maintenanceReason = Some(ev.reason),
+      maintenanceUpdatedAtMillis = Some(ev.atMillis)
+    )
+
+  private def applyMaintenanceResumed(ev: AreaMaintenanceResumed): EquipmentManagerState =
+    copy(
+      maintenanceMode = AreaMaintenanceMode.Normal,
+      maintenanceOperatorId = Some(ev.operatorId),
+      maintenanceReason = Some(ev.reason),
+      maintenanceUpdatedAtMillis = Some(ev.atMillis)
+    )
 }
 
 object EquipmentManagerState {

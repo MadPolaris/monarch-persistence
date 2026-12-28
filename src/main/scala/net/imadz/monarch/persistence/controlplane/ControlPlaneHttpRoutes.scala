@@ -3,21 +3,14 @@ package net.imadz.monarch.persistence.controlplane
 import akka.actor.typed.scaladsl.AskPattern._
 import akka.actor.typed.{ActorRef, ActorSystem}
 import akka.util.Timeout
-import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneCommand._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneHttpJsonCodecs._
 import play.api.libs.json.Writes
 
-import java.io.InputStream
-import java.net.InetSocketAddress
-import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.concurrent.{ArrayBlockingQueue, Executor, ThreadFactory, ThreadPoolExecutor, TimeUnit}
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
-import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success}
 
 /** Authenticated control-plane caller resolved from an HTTP `Authorization` header. */
 final case class AuthenticatedOperator(
@@ -122,7 +115,8 @@ sealed abstract case class ControlPlaneHttpConfig private (
     askTimeout: FiniteDuration,
     maxBodyBytes: Int,
     maxWorkers: Int,
-    maxQueueSize: Int
+    maxQueueSize: Int,
+    opsTokenTtl: Option[FiniteDuration] = None
 )
 
 object ControlPlaneHttpConfig {
@@ -132,7 +126,8 @@ object ControlPlaneHttpConfig {
       askTimeout: FiniteDuration,
       maxBodyBytes: Int,
       maxWorkers: Int,
-      maxQueueSize: Int
+      maxQueueSize: Int,
+      opsTokenTtl: Option[FiniteDuration] = None
   ): Either[RejectCode, ControlPlaneHttpConfig] =
     for {
       _ <- requireNonBlankHost(host)
@@ -141,7 +136,8 @@ object ControlPlaneHttpConfig {
       _ <- requirePositiveInt("httpMaxBodyBytes", maxBodyBytes)
       _ <- requirePositiveInt("httpMaxWorkers", maxWorkers)
       _ <- requirePositiveInt("httpMaxQueueSize", maxQueueSize)
-    } yield new ControlPlaneHttpConfig(host.trim, port, askTimeout, maxBodyBytes, maxWorkers, maxQueueSize) {}
+      _ <- opsTokenTtl.fold[Either[RejectCode, Unit]](Right(()))(requireValidOpsTokenTtl)
+    } yield new ControlPlaneHttpConfig(host.trim, port, askTimeout, maxBodyBytes, maxWorkers, maxQueueSize, opsTokenTtl) {}
 
   private def requireNonBlankHost(host: String): Either[RejectCode, Unit] =
     Option(host).map(_.trim).filter(_.nonEmpty) match {
@@ -156,6 +152,10 @@ object ControlPlaneHttpConfig {
   private def requirePositiveDuration(name: String, d: FiniteDuration): Either[RejectCode, Unit] =
     if (d.toNanos > 0L) Right(())
     else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:$name"))
+
+  private def requireValidOpsTokenTtl(d: FiniteDuration): Either[RejectCode, Unit] =
+    if (d.toMillis > 0L && d <= AreaOpsTokenScope.HardMaxTtl) Right(())
+    else Left(CoreRejectCodes.harmless(s"${ControlPlaneRejectCodes.InvalidControlPlaneSettings}:opsTokenTtl"))
 
   private def requirePositiveInt(name: String, value: Int): Either[RejectCode, Unit] =
     if (value > 0) Right(())
@@ -173,11 +173,17 @@ final class ControlPlaneHttpRoutes(
     controlPlane: ActorRef[ControlPlaneCommand],
     authenticator: ControlPlaneAuthenticator,
     askTimeout: FiniteDuration,
-    lotGateway: LotControlGateway = LotControlGateway.Unavailable
+    lotGateway: LotControlGateway = LotControlGateway.Unavailable,
+    equipmentGateway: EquipmentControlGateway = EquipmentControlGateway.Unavailable,
+    opsTokenTtl: Option[FiniteDuration] = None,
+    clock: () => Instant = () => Instant.now()
 )(implicit system: ActorSystem[_]) {
 
   private implicit val timeout: Timeout     = Timeout(askTimeout)
   private implicit val ec: ExecutionContext = system.executionContext
+
+  private val equipmentSubRoutes: ControlPlaneEquipmentRoutes =
+    new ControlPlaneEquipmentRoutes(controlPlane, equipmentGateway, askTimeout, opsTokenTtl, clock, rejectResponse)
 
   private val ExactRoutes: Map[(String, String), ControlHttpRequest => Future[ControlHttpResponse]] = Map(
     ("GET", "/control/health") -> (_ => Future.successful(okJson(HealthResponse("ok", controlPlaneId)))),
@@ -216,7 +222,7 @@ final class ControlPlaneHttpRoutes(
     } else if (method == "POST" && path.startsWith("/control/lots/")) {
       routeLotBreakpoint(path, req)
     } else {
-      None
+      equipmentSubRoutes.route(method, path, req, withAuth(req))
     }
 
   private def routeLotBreakpoint(path: String, req: ControlHttpRequest): Option[Future[ControlHttpResponse]] =
@@ -434,7 +440,8 @@ final class ControlPlaneHttpRoutes(
 
   private val ForbiddenRejectCodes: Set[String] = Set(
     CoreRejectCodes.ControlPermissionDenied,
-    CoreRejectCodes.ControlAdminRequired
+    CoreRejectCodes.ControlAdminRequired,
+    EquipmentControlRejectCodes.EquipmentStartForbidden
   )
 
   private val BadRequestRejectCodes: Set[String] = Set(
@@ -442,15 +449,23 @@ final class ControlPlaneHttpRoutes(
     CoreRejectCodes.InvalidState,
     CoreRejectCodes.BreakpointGlobalScopeForbidden,
     CoreRejectCodes.BreakpointEmptyLotScope,
-    CoreRejectCodes.BreakpointEmptyNodeScope
+    CoreRejectCodes.BreakpointEmptyNodeScope,
+    EquipmentControlRejectCodes.InvalidVerificationResolution,
+    EquipmentControlRejectCodes.OpsTokenTtlNotConfigured
+  )
+
+  private val NotFoundRejectCodes: Set[String] = Set(
+    CoreRejectCodes.BreakpointHoldNotFound,
+    EquipmentControlRejectCodes.AreaNotFound
   )
 
   private def statusForReject(businessCode: String): Int =
     if (businessCode == ControlPlaneRejectCodes.UnauthorizedControlToken) 401
     else if (ForbiddenRejectCodes.contains(businessCode)) 403
     else if (BadRequestRejectCodes.contains(businessCode) || businessCode.startsWith("TOKEN_")) 400
-    else if (businessCode == CoreRejectCodes.BreakpointHoldNotFound ||
-      businessCode.startsWith(CoreRejectCodes.BreakpointRuleNotFound)) 404
+    else if (NotFoundRejectCodes.contains(businessCode) ||
+      businessCode.startsWith(CoreRejectCodes.BreakpointRuleNotFound) ||
+      businessCode.startsWith(net.imadz.monarch.persistence.equipment.EquipmentManagerRejectCodes.UnknownEquipmentHost)) 404
     else 409
 
   private def okJson[A: Writes](payload: A): ControlHttpResponse =
@@ -458,123 +473,4 @@ final class ControlPlaneHttpRoutes(
 
   private def errorResponse(status: Int, code: String, message: String): ControlHttpResponse =
     ControlHttpResponse(status, encodeResponse(ErrorResponse(code, message)))
-}
-
-/** Running JDK 11 `HttpServer` handle for standalone `monarch-control-plane` (strictly non-blocking). */
-final class ControlPlaneHttpServerHandle(
-    val boundAddress: InetSocketAddress,
-    private val server: HttpServer,
-    private val shutdownExecutor: () => Unit
-) {
-  def stop(delaySeconds: Int = 0): Unit = {
-    server.stop(delaySeconds)
-    shutdownExecutor()
-  }
-}
-
-object ControlPlaneHttpServer {
-
-  /** Starts a non-blocking JDK 11 `HttpServer` serving `ControlPlaneHttpRoutes` on `/control`. */
-  def start(
-      config: ControlPlaneHttpConfig,
-      routes: ControlPlaneHttpRoutes
-  )(implicit ec: ExecutionContext): ControlPlaneHttpServerHandle = {
-    val server = HttpServer.create(new InetSocketAddress(config.host, config.port), 0)
-    val daemonFactory: ThreadFactory = (r: Runnable) => {
-      val t = new Thread(r, "monarch-control-plane-http")
-      t.setDaemon(true)
-      t
-    }
-    val executor = new ThreadPoolExecutor(
-      1,
-      config.maxWorkers,
-      60L,
-      TimeUnit.SECONDS,
-      new ArrayBlockingQueue[Runnable](config.maxQueueSize),
-      daemonFactory,
-      new ThreadPoolExecutor.AbortPolicy()
-    )
-    server.setExecutor(executor: Executor)
-    server.createContext(
-      "/control",
-      (exchange: HttpExchange) => {
-        val headers = exchange.getRequestHeaders.asScala.map { case (k, v) =>
-          k -> v.asScala.headOption.getOrElse("")
-        }.toMap
-        readBoundedBody(exchange.getRequestBody, config.maxBodyBytes) match {
-          case Left(_) =>
-            writeExchange(exchange, ControlHttpResponse(413, """{"error":"PAYLOAD_TOO_LARGE"}"""))
-          case Right(bodyBytes) =>
-            val req = ControlHttpRequest(
-              method = exchange.getRequestMethod,
-              path = exchange.getRequestURI.getPath,
-              headers = headers,
-              body = new String(bodyBytes, UTF_8)
-            )
-            routes.handle(req).onComplete {
-              case Success(resp) => writeExchange(exchange, resp)
-              case Failure(_)    => writeExchange(exchange, ControlHttpResponse(500, """{"error":"INTERNAL_ERROR"}"""))
-            }
-        }
-      }
-    )
-    server.start()
-    new ControlPlaneHttpServerHandle(server.getAddress, server, () => executor.shutdown())
-  }
-
-  private def readBoundedBody(in: InputStream, maxBodyBytes: Int): Either[Unit, Array[Byte]] = {
-    val bytes = in.readNBytes(maxBodyBytes + 1)
-    if (bytes.length > maxBodyBytes) Left(()) else Right(bytes)
-  }
-
-  private def writeExchange(exchange: HttpExchange, resp: ControlHttpResponse): Unit = {
-    val bytes = resp.body.getBytes(UTF_8)
-    exchange.getResponseHeaders.set("Content-Type", resp.contentType)
-    exchange.sendResponseHeaders(resp.status, bytes.length.toLong)
-    val os = exchange.getResponseBody
-    try os.write(bytes)
-    finally os.close()
-  }
-}
-
-/** Standalone / embedded assembly handle for `monarch-control-plane`.
-  * Private signing key stays strictly inside `ControlPlaneActor`; ONLY `publicKeyVerifier` is exposed to consumers.
-  */
-final class ControlPlaneStandaloneHandle(
-    val controlPlaneId: String,
-    val controlPlane: ActorRef[ControlPlaneCommand],
-    val publicKeyVerifier: TokenProofVerifier,
-    val httpServer: ControlPlaneHttpServerHandle
-) {
-  def stop(): Unit = {
-    httpServer.stop(0)
-    controlPlane ! ControlPlaneCommand.StopControlPlane
-  }
-}
-
-object ControlPlaneStandaloneRuntime {
-
-  /** Validates protobuf serialization fail-closed, spawns `ControlPlaneActor` with private `signer` isolated in memory,
-    * and starts the isolated `/control` HTTP server. Exposes ONLY `publicKeyVerifier` (REQ-5.1 / REQ-5.3 / P1).
-    */
-  def start(
-      controlPlaneId: String,
-      signer: TokenProofSigner,
-      publicKeyVerifier: TokenProofVerifier,
-      settings: ControlPlaneSettings,
-      httpConfig: ControlPlaneHttpConfig,
-      authenticator: ControlPlaneAuthenticator,
-      callbacks: ControlPlaneCallbacks = ControlPlaneCallbacks(),
-      lotGateway: LotControlGateway = LotControlGateway.Unavailable,
-      clock: () => Instant = () => Instant.now()
-  )(implicit system: ActorSystem[_]): Either[RejectCode, ControlPlaneStandaloneHandle] =
-    ControlPlaneSerialization.validate(system).map { _ =>
-      val actor = system.systemActorOf(
-        ControlPlaneActor(controlPlaneId, signer, settings, callbacks, clock),
-        s"monarch-control-plane-${controlPlaneId.replaceAll("[^a-zA-Z0-9_-]", "-")}"
-      )
-      val routes = new ControlPlaneHttpRoutes(controlPlaneId, actor, authenticator, httpConfig.askTimeout, lotGateway)
-      val server = ControlPlaneHttpServer.start(httpConfig, routes)(system.executionContext)
-      new ControlPlaneStandaloneHandle(controlPlaneId, actor, publicKeyVerifier, server)
-    }
 }

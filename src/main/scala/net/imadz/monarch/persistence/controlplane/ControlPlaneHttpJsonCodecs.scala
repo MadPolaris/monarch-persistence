@@ -49,6 +49,11 @@ private[controlplane] object ControlPlaneHttpJsonCodecs {
 
   final case class ReasonOnlyRequest(reason: Option[String])
 
+  final case class EquipmentActionRequest(
+      reason: Option[String],
+      resolution: Option[String]
+  )
+
   final case class LotBreakpointReleaseRequest(
       workOrderId: WorkOrderId,
       holdId: HoldId,
@@ -299,6 +304,11 @@ private[controlplane] object ControlPlaneHttpJsonCodecs {
     case _ => JsError("object expected")
   }
 
+  implicit val equipmentActionRequestReads: Reads[EquipmentActionRequest] = Reads {
+    case obj: JsObject => JsSuccess(EquipmentActionRequest(optText(obj, "reason"), optText(obj, "resolution")))
+    case _ => JsError("object expected")
+  }
+
   implicit val lotBreakpointReleaseRequestReads: Reads[LotBreakpointReleaseRequest] = Reads {
     case obj: JsObject =>
       for {
@@ -324,6 +334,8 @@ private[controlplane] object ControlPlaneHttpJsonCodecs {
   private implicit val lotIdWrites: Writes[LotId] = Json.valueFormat[LotId]
   private implicit val holdIdWrites: Writes[HoldId] = Json.valueFormat[HoldId]
   private implicit val nodeIdWrites: Writes[NodeId] = Json.valueFormat[NodeId]
+  private implicit val areaIdWrites: Writes[AreaId] = Json.valueFormat[AreaId]
+  private implicit val equipmentIdWrites: Writes[EquipmentId] = Json.valueFormat[EquipmentId]
   private implicit val bpEscalationLevelWrites: Writes[BreakpointWaitEscalationLevel] =
     Writes(l => JsString(l.name))
 
@@ -366,6 +378,9 @@ private[controlplane] object ControlPlaneHttpJsonCodecs {
 
   implicit val breakpointWaitEntryViewWrites: OWrites[BreakpointWaitEntryView] = Json.writes[BreakpointWaitEntryView]
   implicit val lotBreakpointActionAckWrites: OWrites[LotBreakpointActionAck] = Json.writes[LotBreakpointActionAck]
+  implicit val areaMaintenanceActionAckWrites: OWrites[AreaMaintenanceActionAck] = Json.writes[AreaMaintenanceActionAck]
+  implicit val equipmentLifecycleActionAckWrites: OWrites[EquipmentLifecycleActionAck] =
+    Json.writes[EquipmentLifecycleActionAck]
   implicit val breakpointWaitsResponseWrites: OWrites[BreakpointWaitsResponse] = Json.writes[BreakpointWaitsResponse]
   implicit val tokenAuditsResponseWrites: OWrites[TokenAuditsResponse] = Json.writes[TokenAuditsResponse]
 

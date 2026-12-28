@@ -123,10 +123,14 @@ private[readside] object JournalEventMetadata {
     case _: EquipmentManagerEvent.AreaPrepareFailedAccounted => P0EventRegistry.AreaPrepareFailedAccounted
     case _: EquipmentManagerEvent.AreaCapacityReleased => P0EventRegistry.AreaCapacityReleased
     case _: EquipmentManagerEvent.AreaGenerationSynced => P0EventRegistry.AreaGenerationSynced
+    case _: EquipmentManagerEvent.AreaMaintenanceDrainStarted => P0EventRegistry.AreaMaintenanceDrainStarted
+    case _: EquipmentManagerEvent.AreaMaintenanceResumed => P0EventRegistry.AreaMaintenanceResumed
   }
 
   def areaLane(event: EquipmentManagerEvent): TimelineLane = event match {
-    case _: EquipmentManagerEvent.AreaGenerationSynced => TimelineLane.Control
+    case _: EquipmentManagerEvent.AreaGenerationSynced | _: EquipmentManagerEvent.AreaMaintenanceDrainStarted |
+        _: EquipmentManagerEvent.AreaMaintenanceResumed =>
+      TimelineLane.Control
     case _ => TimelineLane.Physical
   }
 

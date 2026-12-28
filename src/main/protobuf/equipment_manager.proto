@@ -119,6 +119,18 @@ message AreaGenerationSyncedPO {
   int64 at_millis = 3;
 }
 
+message AreaMaintenanceDrainStartedPO {
+  string operator_id = 1;
+  string reason = 2;
+  int64 at_millis = 3;
+}
+
+message AreaMaintenanceResumedPO {
+  string operator_id = 1;
+  string reason = 2;
+  int64 at_millis = 3;
+}
+
 message EquipmentManagerEventPO {
   uint32 schema_version = 1;
   oneof event {
@@ -129,6 +141,8 @@ message EquipmentManagerEventPO {
     AreaPrepareFailedAccountedPO prepare_failed_accounted = 6;
     AreaCapacityReleasedPO capacity_released = 7;
     AreaGenerationSyncedPO generation_synced = 8;
+    AreaMaintenanceDrainStartedPO maintenance_drain_started = 9;
+    AreaMaintenanceResumedPO maintenance_resumed = 10;
   }
 }
 
@@ -148,4 +162,9 @@ message EquipmentManagerStatePO {
   optional int64 active_fanout_generation = 13;
   optional ManagerRotationScopePO active_fanout_scope = 14;
   int64 batch_sequence = 15;
+  // 0 = Normal (proto3 default, backward-compatible), 1 = Draining
+  uint32 maintenance_mode = 16;
+  optional string maintenance_operator_id = 17;
+  optional string maintenance_reason = 18;
+  optional int64 maintenance_updated_at_millis = 19;
 }

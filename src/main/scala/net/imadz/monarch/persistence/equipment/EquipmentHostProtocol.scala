@@ -166,7 +166,9 @@ final case class EquipmentHostView(
     verificationRequired: Boolean,
     verificationReason: Option[String],
     pendingOutboxIds: Vector[FeedbackId],
-    keepAliveAlert: Boolean
+    keepAliveAlert: Boolean,
+    activeWorkOrderId: Option[WorkOrderId] = None,
+    activeLotId: Option[LotId] = None
 )
 
 /** Sealed command hierarchy accepted by an `EquipmentHost` entity. */
