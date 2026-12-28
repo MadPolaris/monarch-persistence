@@ -190,5 +190,13 @@
     "fix": "在 ReadSideJsonCodecs 串联 distinct 去重校验并绑定 MsgInvalidEquipmentCapabilities；在 AreaReadSideValidator.matchesAudit 强制核对 envelope 与事件体 operatorId/reason 1:1 一致；补齐 ReadSideAreaMaintenanceProjectionSpec 的 13 项边界与告警析取断言（de46c06），Fresh R2 0 缺陷通过且 --tier2 变异击杀率升至 317/364=87.09%",
     "expect": "杜绝读表与时间线审计裂脑及重复能力脏数据，ReadSideViews/JsonCodecs/ApiProtocol/ProjectionEnvelope 达到 100% 变异击杀率，真 PG 16 单槽重建零漂移",
     "after": "W2b3-02"
+  },
+  {
+    "date": "2026-12-28",
+    "link": "reviewer",
+    "problem": "W2b3-03 首轮前端对抗审查发现两类高风险边界错配：1) UI ResolveVerification 资格判定未区分 ConfirmedNotStarted 与 ConfirmedStoppedAwaitingUnload，导致非 Idle 故障滞留设备（verificationRequired/heartbeatLost）无法在前端解除验证；2) EquipmentLifecycleActionAckSchema 仅检查 tokenFingerprintSha256 非空而非 64 位小写十六进制 SHA-256，未能从 Schema 层拦截意外泄漏的原始 Bearer 令牌",
+    "fix": "在 equipmentControlStateMachine.ts 实现与 EquipmentHost.requireVerificationEligible 1:1 对齐的按决议判定并在 EquipmentAreasPanel.tsx 独立门控两颗验证按钮；在 controlPlaneClient.ts 强制 /^[0-9a-f]{64}$/ 校验并在缺失 resolution 时本地 fail-closed 拒发 fetch；在 App.tsx 编排边界统一 .trim() 审计字段（1c858b0），Fresh R2 0 缺陷通过且全仓 48/48 锁定 TCK 实现 100% 闭环",
+    "expect": "消除前端故障恢复死角与令牌指纹边界宽松风险，48/48 锁定 Contract TCK 全量接通无需 --tck-scope 豁免",
+    "after": "W2b3-03"
   }
 ]

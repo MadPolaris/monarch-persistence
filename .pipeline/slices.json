@@ -1025,7 +1025,7 @@
       "harden"
     ],
     "title": "Monitor UI Area Maintenance & Single-Equipment Lifecycle Control Panel + Playwright & Live Walkthrough",
-    "status": "pending",
+    "status": "awaiting_ring5_review",
     "depends_on": [
       "W2b3-02"
     ],
@@ -1056,13 +1056,16 @@
       "src/test/scala/net/imadz/monarch/persistence/readside/MonitorUiContractTckDriversSpec.scala"
     ],
     "ears_focus": "Wire MonitorUi.SubmitEquipmentControlAction locked TCK driver; extend EquipmentAreasPanel in CONTROL ARMED mode with per-area DRAIN/RESUME + DRAINED SAFE_FOR_PATCH badge and per-unit capability/state-gated Pause/Resume/GracefulStop/Abort/ResolveVerification actions (zero EquipmentStart); full R-30 + Vitest + Playwright + live Play/ControlPlane/Chromium walkthrough.",
-    "slice_start_sha": null,
-    "completed_stages": [],
+    "slice_start_sha": "e746375",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
     "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "pending_human_gate": "ring5_retro",
+    "retro_report": ".pipeline/retro/W2b3-03_ring5_attribution.md",
+    "round_feedback_count": 2,
+    "last_commit": "1c858b0",
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},
