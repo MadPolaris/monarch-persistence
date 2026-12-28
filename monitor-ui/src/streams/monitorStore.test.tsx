@@ -22,6 +22,7 @@ import {
   MonitorRxStore,
   type MonitorStoreEvent,
 } from "./monitorStore";
+import { executeEquipmentControlHttpAction } from "./controlPlaneClient";
 import { deriveConnectionStateFromHealth } from "./monitorStoreHelpers";
 
 function buildHealth(overrides: Record<string, unknown> = {}): MonitorHealthResponse {
@@ -141,6 +142,7 @@ function buildSnapshot(
               verificationRequired: false,
               keepAliveAlert: false,
               pendingOutboxCount: 0,
+              capabilities: ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"],
             },
             {
               equipmentId: "eq-02",
@@ -154,10 +156,12 @@ function buildSnapshot(
               verificationRequired: false,
               keepAliveAlert: false,
               pendingOutboxCount: 0,
+              capabilities: ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"],
             },
           ],
           updatedAtMillis: 1700001000000,
           lastGlobalSeq: 50,
+          maintenanceMode: "Normal",
         },
       ],
       violations: [],
@@ -408,6 +412,7 @@ describe("MonitorRxStore & Golden Exemplar UI (React + RxJS Observable)", () => 
           units: [],
           updatedAtMillis: 1700001000000,
           lastGlobalSeq: 55,
+          maintenanceMode: "Normal",
         },
       ],
     });
@@ -796,5 +801,149 @@ describe("MonitorRxStore & Golden Exemplar UI (React + RxJS Observable)", () => 
     expect(store.getSnapshot().controlPlane).toBeUndefined();
 
     store.dispose();
+  });
+
+  it("dispatches area maintenance & single-equipment HTTP actions with strict Zod decoding and forbids EquipmentStart", async () => {
+    const cfg = { baseUrl: "http://127.0.0.1:8081", controlToken: "ctrl-tok-1" };
+
+    // Manual EquipmentStart rejected locally without firing fetch
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const startRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "EquipmentStart",
+      operatorId: "op-1",
+      reason: "forbidden",
+      areaId: "AREA-01",
+      equipmentId: "DEV-01",
+    });
+    expect(startRes).toEqual({
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: MonitorRejectCodes.UI_EQUIPMENT_START_FORBIDDEN,
+      detail: "Unsupported equipment control action: EquipmentStart",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Missing verification resolution fails closed locally without firing fetch
+    const missingRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "EquipmentResolveVerification",
+      operatorId: "op-1",
+      reason: "missing-res",
+      areaId: "AREA-01",
+      equipmentId: "DEV-01",
+    });
+    expect(missingRes).toEqual({
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: MonitorRejectCodes.HOST_INVALID_VERIFICATION_RESOLUTION,
+      detail: "Missing or invalid verification resolution",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Non-64-hex tokenFingerprintSha256 (e.g. raw token leak) fails closed with UI_INVALID_SCHEMA_PAYLOAD
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          areaId: "AREA-01",
+          equipmentId: "DEV-01",
+          action: "Pause",
+          executionState: "Pausing",
+          tokenFingerprintSha256: "raw-bearer-token-leak-not-sha256",
+          operatorId: "op-1",
+          reason: "check",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    const badFpRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "EquipmentPause",
+      operatorId: "op-1",
+      reason: "check",
+      areaId: "AREA-01",
+      equipmentId: "DEV-01",
+    });
+    expect(badFpRes.type).toBe(MonitorStoreActionTypes.ControlActionResult);
+    if (badFpRes.type === MonitorStoreActionTypes.ControlActionResult) {
+      expect(badFpRes.ok).toBe(false);
+      if (!badFpRes.ok) {
+        expect(badFpRes.code).toBe(MonitorRejectCodes.UI_INVALID_SCHEMA_PAYLOAD);
+      }
+    }
+
+    // DrainArea 200 OK -> AreaMaintenanceActionAck decoded with SAFE_FOR_PATCH summary
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          areaId: "AREA-01",
+          action: "DrainArea",
+          maintenanceMode: "Draining",
+          safeForPatch: true,
+          usedItems: 0,
+          operatorId: "op-1",
+          reason: "patch",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    const drainRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "DrainArea",
+      operatorId: "op-1",
+      reason: "patch",
+      areaId: "AREA-01",
+    });
+    expect(drainRes).toEqual({
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: true,
+      summary: "DrainArea accepted for AREA-01 (Draining [SAFE_FOR_PATCH]) by op-1",
+    });
+
+    // EquipmentResolveVerification 200 OK -> EquipmentLifecycleActionAck decoded (fingerprint only)
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          areaId: "AREA-01",
+          equipmentId: "DEV-01",
+          action: "ResolveVerification",
+          executionState: "Idle",
+          tokenFingerprintSha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+          operatorId: "op-1",
+          reason: "checked-empty",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    const verifRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "EquipmentResolveVerification",
+      operatorId: "op-1",
+      reason: "checked-empty",
+      areaId: "AREA-01",
+      equipmentId: "DEV-01",
+      resolution: "ConfirmedNotStarted",
+    });
+    expect(verifRes).toEqual({
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: true,
+      summary: "ResolveVerification accepted for DEV-01@AREA-01 → Idle (fp:abcdef012345)",
+    });
+
+    // 404 Error response decoded cleanly
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "AREA_NOT_FOUND", message: "AREA_NOT_FOUND" }), {
+        status: 404,
+      })
+    );
+    const notFoundRes = await executeEquipmentControlHttpAction(cfg, {
+      equipActionKind: "ResumeArea",
+      operatorId: "op-1",
+      reason: "done",
+      areaId: "AREA-MISSING",
+    });
+    expect(notFoundRes).toEqual({
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: MonitorRejectCodes.UI_CONTROL_ACTION_FAILED,
+      detail: "HTTP 404: AREA_NOT_FOUND",
+    });
+
+    fetchSpy.mockRestore();
   });
 });

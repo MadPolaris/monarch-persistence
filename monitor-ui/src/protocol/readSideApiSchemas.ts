@@ -96,6 +96,7 @@ export const AreaDetailResponseSchema = z.object({
   busyUnits: NonNegIntSchema,
   alertUnits: NonNegIntSchema,
   waitRatePct: NonNegIntSchema,
+  safeForPatch: z.boolean(),
   units: z.array(EquipmentUnitRowSchema),
   queuedBatches: z.array(AreaQueuedBatchRowSchema),
   limit: NonNegIntSchema,
@@ -285,6 +286,7 @@ export interface DerivedAreaMetrics {
   readonly busyUnits: number;
   readonly alertUnits: number;
   readonly waitRatePct: number;
+  readonly safeForPatch: boolean;
 }
 
 export function deriveAreaMetrics(area: EquipmentAreaView): DerivedAreaMetrics {
@@ -305,5 +307,9 @@ export function deriveAreaMetrics(area: EquipmentAreaView): DerivedAreaMetrics {
           (area.queuedItems * MonitorThresholds.PercentScale) /
             area.allocatedItems
         );
-  return { totalUnits, availableUnits, busyUnits, alertUnits, waitRatePct };
+  const safeForPatch =
+    area.maintenanceMode === MonitorStatusLabels.MaintenanceDraining &&
+    area.allocatedItems === 0 &&
+    busyUnits === 0;
+  return { totalUnits, availableUnits, busyUnits, alertUnits, waitRatePct, safeForPatch };
 }

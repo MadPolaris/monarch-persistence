@@ -18,8 +18,10 @@ import {
 } from "../protocol/monitorConstants";
 import {
   executeControlHttpAction,
+  executeEquipmentControlHttpAction,
   type ControlHttpDispatchPayload,
   type ControlPlaneConfig,
+  type EquipmentControlHttpDispatchPayload,
 } from "./controlPlaneClient";
 import type { AuxTargetSnapshot } from "./monitorAuxHydration";
 import {
@@ -123,20 +125,45 @@ export class MonitorRxStore {
     cfg: ControlPlaneConfig,
     payload: ControlHttpDispatchPayload
   ): void {
+    this.dispatchAsyncControl(() =>
+      new Observable<MonitorStoreEvent>((subscriber) => {
+        const controller = new AbortController();
+        void executeControlHttpAction(cfg, payload, controller.signal).then((evt) => {
+          if (!controller.signal.aborted) {
+            subscriber.next(evt);
+          }
+          subscriber.complete();
+        });
+        return (): void => {
+          controller.abort();
+        };
+      })
+    );
+  }
+
+  public submitEquipmentControlHttp(
+    cfg: ControlPlaneConfig,
+    payload: EquipmentControlHttpDispatchPayload
+  ): void {
+    this.dispatchAsyncControl(() =>
+      new Observable<MonitorStoreEvent>((subscriber) => {
+        const controller = new AbortController();
+        void executeEquipmentControlHttpAction(cfg, payload, controller.signal).then((evt) => {
+          if (!controller.signal.aborted) {
+            subscriber.next(evt);
+          }
+          subscriber.complete();
+        });
+        return (): void => {
+          controller.abort();
+        };
+      })
+    );
+  }
+
+  private dispatchAsyncControl(buildRequest$: () => Observable<MonitorStoreEvent>): void {
     this.ensureStarted();
-    const request$ = new Observable<MonitorStoreEvent>((subscriber) => {
-      const controller = new AbortController();
-      void executeControlHttpAction(cfg, payload, controller.signal).then((evt) => {
-        if (!controller.signal.aborted) {
-          subscriber.next(evt);
-        }
-        subscriber.complete();
-      });
-      return (): void => {
-        controller.abort();
-      };
-    });
-    const sub = request$
+    const sub = buildRequest$()
       .pipe(
         catchError((err: unknown) =>
           of<MonitorStoreEvent>({

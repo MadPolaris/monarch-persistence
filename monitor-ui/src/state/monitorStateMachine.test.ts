@@ -4,13 +4,18 @@ import {
   INITIAL_MONITOR_UI_STATE,
   applyProjectionPatch,
   configureSplitMergeDrawer,
+  isUnitCapableForAction,
+  isUnitStateEligibleForAction,
   submitControlAction,
+  submitEquipmentControlAction,
   switchMode,
   type ApplyProjectionPatchCommand,
   type ConfigureSplitMergeDrawerCommand,
   type MonitorUiState,
   type SubmitControlActionCommand,
+  type SubmitEquipmentControlActionCommand,
 } from "./monitorStateMachine";
+import { EquipmentUnitRowSchema, decodeValue } from "../protocol/readSideSchemas";
 
 function basePatch(
   overrides: Partial<ApplyProjectionPatchCommand> = {}
@@ -45,7 +50,7 @@ function liveControlState(): MonitorUiState {
   return res.nextState;
 }
 
-describe("monitorStateMachine — Golden Exemplar (44 EARS rules)", () => {
+describe("monitorStateMachine — Golden Exemplar (62 EARS rules)", () => {
   it("enforces LIVE <-> REPLAY mutual exclusion and disables Control channel in Replay", () => {
     const armed = liveControlState();
     expect(armed.authzMode).toBe("Control");
@@ -274,5 +279,271 @@ describe("monitorStateMachine — Golden Exemplar (44 EARS rules)", () => {
       code: MonitorRejectCodes.UI_INVALID_BRANCH_COUNT,
       nextState: INITIAL_MONITOR_UI_STATE,
     });
+  });
+
+  it("enforces all 18 SubmitEquipmentControlAction rules (forbids manual Start, cap-first Pause/Resume/Stop, state-first Abort, ResolveVerification)", () => {
+    const armed = liveControlState();
+    const baseEquipCmd: SubmitEquipmentControlActionCommand = {
+      equipActionKind: "DrainArea",
+      operatorPresent: true,
+      reasonPresent: true,
+      targetEntryExists: true,
+      identityMatches: true,
+      capabilitySupported: true,
+      equipmentStateEligible: true,
+      verificationResolutionValid: true,
+    };
+
+    // Accepted paths: DrainArea, ResumeArea, Pause/Resume/GracefulStop, Abort, ResolveVerification
+    for (const kind of [
+      "DrainArea",
+      "ResumeArea",
+      "EquipmentPause",
+      "EquipmentResume",
+      "EquipmentGracefulStop",
+      "EquipmentAbort",
+      "EquipmentResolveVerification",
+    ] as const) {
+      expect(submitEquipmentControlAction(armed, { ...baseEquipCmd, equipActionKind: kind })).toEqual({
+        kind: "SucceededEmpty",
+        nextState: armed,
+      });
+    }
+
+    // Channel gate & audit guards
+    const replayState = switchMode(INITIAL_MONITOR_UI_STATE, {
+      modeAction: "EnterReplay",
+      targetReplaySeq: 10,
+      controlTokenValid: false,
+      controlTokenRoleMatches: false,
+    }).nextState;
+    expect(submitEquipmentControlAction(replayState, baseEquipCmd)).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_CONTROL_DISABLED_IN_REPLAY,
+      nextState: replayState,
+    });
+    expect(submitEquipmentControlAction(INITIAL_MONITOR_UI_STATE, baseEquipCmd)).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_CONTROL_REQUIRES_CONTROL_MODE,
+      nextState: INITIAL_MONITOR_UI_STATE,
+    });
+    const haltedState: MonitorUiState = {
+      ...armed,
+      connectionState: "ProjectionHalted",
+      controlChannelEnabled: false,
+    };
+    expect(submitEquipmentControlAction(haltedState, baseEquipCmd)).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_CONTROL_BLOCKED_BY_PROJECTION_HALT,
+      nextState: haltedState,
+    });
+    expect(
+      submitEquipmentControlAction(armed, { ...baseEquipCmd, operatorPresent: false })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_AUDIT_OPERATOR_REQUIRED,
+      nextState: armed,
+    });
+    expect(
+      submitEquipmentControlAction(armed, { ...baseEquipCmd, reasonPresent: false })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_AUDIT_REASON_REQUIRED,
+      nextState: armed,
+    });
+
+    // Manual EquipmentStart ALWAYS forbidden
+    expect(
+      submitEquipmentControlAction(armed, { ...baseEquipCmd, equipActionKind: "EquipmentStart" })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_EQUIPMENT_START_FORBIDDEN,
+      nextState: armed,
+    });
+
+    // Capability-first vs State-first ordering
+    expect(
+      submitEquipmentControlAction(armed, {
+        ...baseEquipCmd,
+        equipActionKind: "EquipmentPause",
+        capabilitySupported: false,
+        equipmentStateEligible: false,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.CAPABILITY_NOT_SUPPORTED,
+      nextState: armed,
+    });
+    expect(
+      submitEquipmentControlAction(armed, {
+        ...baseEquipCmd,
+        equipActionKind: "EquipmentAbort",
+        capabilitySupported: false,
+        equipmentStateEligible: false,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.INVALID_STATE,
+      nextState: armed,
+    });
+    expect(
+      submitEquipmentControlAction(armed, {
+        ...baseEquipCmd,
+        equipActionKind: "EquipmentAbort",
+        capabilitySupported: false,
+        equipmentStateEligible: true,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.CAPABILITY_NOT_SUPPORTED,
+      nextState: armed,
+    });
+
+    // ResolveVerification: no capability check, resolution before state eligibility
+    expect(
+      submitEquipmentControlAction(armed, {
+        ...baseEquipCmd,
+        equipActionKind: "EquipmentResolveVerification",
+        capabilitySupported: false,
+        verificationResolutionValid: false,
+        equipmentStateEligible: false,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.HOST_INVALID_VERIFICATION_RESOLUTION,
+      nextState: armed,
+    });
+    expect(
+      submitEquipmentControlAction(armed, {
+        ...baseEquipCmd,
+        equipActionKind: "EquipmentResolveVerification",
+        capabilitySupported: false,
+        verificationResolutionValid: true,
+        equipmentStateEligible: false,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.HOST_NOT_IN_VERIFICATION,
+      nextState: armed,
+    });
+
+    // Unit eligibility helpers + duplicate capability schema fail-closed
+    const unitRes = decodeValue(
+      {
+        equipmentId: "DEV-X",
+        areaId: "AREA-X",
+        executionState: "Idle",
+        occupancyPhase: "Occupied",
+        taskRunEpoch: 2,
+        transitionEpoch: 2,
+        heartbeatLost: false,
+        verificationRequired: true,
+        keepAliveAlert: false,
+        pendingOutboxCount: 0,
+        capabilities: ["Prepare", "Start", "Abort"],
+      },
+      EquipmentUnitRowSchema
+    );
+    expect(unitRes.ok).toBe(true);
+    if (unitRes.ok) {
+      expect(isUnitCapableForAction(unitRes.value, "EquipmentPause")).toBe(false);
+      expect(isUnitCapableForAction(unitRes.value, "EquipmentAbort")).toBe(true);
+      expect(isUnitStateEligibleForAction(unitRes.value, "EquipmentAbort")).toBe(false);
+      expect(
+        isUnitStateEligibleForAction(
+          unitRes.value,
+          "EquipmentResolveVerification",
+          "ConfirmedNotStarted"
+        )
+      ).toBe(true);
+      expect(
+        isUnitStateEligibleForAction(
+          unitRes.value,
+          "EquipmentResolveVerification",
+          "ConfirmedStoppedAwaitingUnload"
+        )
+      ).toBe(true);
+      expect(isUnitStateEligibleForAction(unitRes.value, "EquipmentResolveVerification")).toBe(false);
+      expect(isUnitStateEligibleForAction(unitRes.value, "EquipmentStart")).toBe(false);
+
+      // Non-Idle Occupied units with verificationRequired=true or heartbeatLost=true:
+      // ConfirmedNotStarted is ineligible, ConfirmedStoppedAwaitingUnload is eligible (matches EquipmentHost.requireVerificationEligible)
+      const stuckStoppingUnit = {
+        ...unitRes.value,
+        executionState: "Stopping" as const,
+        occupancyPhase: "Occupied" as const,
+        verificationRequired: true,
+        heartbeatLost: false,
+      };
+      expect(
+        isUnitStateEligibleForAction(
+          stuckStoppingUnit,
+          "EquipmentResolveVerification",
+          "ConfirmedNotStarted"
+        )
+      ).toBe(false);
+      expect(
+        isUnitStateEligibleForAction(
+          stuckStoppingUnit,
+          "EquipmentResolveVerification",
+          "ConfirmedStoppedAwaitingUnload"
+        )
+      ).toBe(true);
+
+      const hbLostRunningUnit = {
+        ...unitRes.value,
+        executionState: "Running" as const,
+        occupancyPhase: "Occupied" as const,
+        verificationRequired: false,
+        heartbeatLost: true,
+      };
+      expect(
+        isUnitStateEligibleForAction(
+          hbLostRunningUnit,
+          "EquipmentResolveVerification",
+          "ConfirmedNotStarted"
+        )
+      ).toBe(false);
+      expect(
+        isUnitStateEligibleForAction(
+          hbLostRunningUnit,
+          "EquipmentResolveVerification",
+          "ConfirmedStoppedAwaitingUnload"
+        )
+      ).toBe(true);
+
+      const healthyRunningUnit = {
+        ...unitRes.value,
+        executionState: "Running" as const,
+        occupancyPhase: "Occupied" as const,
+        verificationRequired: false,
+        heartbeatLost: false,
+      };
+      expect(
+        isUnitStateEligibleForAction(
+          healthyRunningUnit,
+          "EquipmentResolveVerification",
+          "ConfirmedStoppedAwaitingUnload"
+        )
+      ).toBe(false);
+    }
+
+    const dupUnitRes = decodeValue(
+      {
+        equipmentId: "DEV-DUP",
+        areaId: "AREA-X",
+        executionState: "Idle",
+        occupancyPhase: "Available",
+        taskRunEpoch: 1,
+        transitionEpoch: 1,
+        heartbeatLost: false,
+        verificationRequired: false,
+        keepAliveAlert: false,
+        pendingOutboxCount: 0,
+        capabilities: ["Pause", "Pause"],
+      },
+      EquipmentUnitRowSchema
+    );
+    expect(dupUnitRes.ok).toBe(false);
   });
 });

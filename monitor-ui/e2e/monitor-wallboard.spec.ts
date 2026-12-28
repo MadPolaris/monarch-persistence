@@ -103,6 +103,58 @@ test.describe("Monarch v0.4 4K & 1080p Real-Chromium Visual & Functional E2E (W2
       "REJECTED: UI_AUDIT_OPERATOR_REQUIRED"
     );
 
+    // Wave 2b3 Equipment Control & Planned Maintenance E2E against mocked /control/areas/* endpoints
+    const postedControlUrls: string[] = [];
+    await page.route("**/control/areas/**", async (route) => {
+      const url = route.request().url();
+      postedControlUrls.push(url);
+      if (url.endsWith("/drain")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            areaId: "AREA-03",
+            action: "DrainArea",
+            maintenanceMode: "Draining",
+            safeForPatch: true,
+            usedItems: 0,
+            operatorId: "op-e2e",
+            reason: "patch-e2e",
+          }),
+        });
+      } else if (url.endsWith("/pause")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            areaId: "AREA-01",
+            equipmentId: "DEV-01",
+            action: "Pause",
+            executionState: "Paused",
+            tokenFingerprintSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            operatorId: "op-e2e",
+            reason: "patch-e2e",
+          }),
+        });
+      } else {
+        await route.fulfill({ status: 404, body: '{"error":"NOT_FOUND"}' });
+      }
+    });
+
+    await expect(page.getByTestId("equipment-control-audit-bar")).toBeVisible();
+    await page.getByTestId("equip-ctrl-operator").fill("op-e2e");
+    await page.getByTestId("equip-ctrl-reason").fill("patch-e2e");
+    await page.getByTestId("btn-area-drain-AREA-03").click();
+    await expect(page.getByTestId("control-notice-banner")).toContainText(
+      "DrainArea accepted for AREA-03 (Draining [SAFE_FOR_PATCH])"
+    );
+    await page.getByTestId("btn-eq-pause-DEV-01").click();
+    await expect(page.getByTestId("control-notice-banner")).toContainText(
+      "Pause accepted for DEV-01@AREA-01 → Paused (fp:0123456789ab)"
+    );
+    expect(postedControlUrls.some((u) => u.endsWith("/control/areas/AREA-03/drain"))).toBe(true);
+    expect(postedControlUrls.some((u) => u.endsWith("/control/areas/AREA-01/equipment/DEV-01/pause"))).toBe(true);
+
     expect(errors).toEqual([]);
   });
 

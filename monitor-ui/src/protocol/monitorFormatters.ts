@@ -1,4 +1,4 @@
-import { MonitorThresholds } from "./monitorConstants";
+import { MonitorStatusLabels, MonitorThresholds } from "./monitorConstants";
 import type { EquipmentAreaView, LotView } from "./readSideSchemas";
 
 /**
@@ -56,7 +56,12 @@ export function computeAreaIsAbnormal(area: EquipmentAreaView): boolean {
     area.maxItems > 0 &&
     (area.allocatedItems * MonitorThresholds.PercentScale) / area.maxItems >=
       MonitorThresholds.AreaNearFullPct;
-  return hasAlertUnit || nearFull || area.queuedItems > 0;
+  return (
+    hasAlertUnit ||
+    nearFull ||
+    area.queuedItems > 0 ||
+    area.maintenanceMode === MonitorStatusLabels.MaintenanceDraining
+  );
 }
 
 export interface ProvenanceAuditSummary {

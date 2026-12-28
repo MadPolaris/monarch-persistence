@@ -32,6 +32,13 @@ export const MonitorRejectCodes = {
   UI_TARGET_IDENTITY_MISMATCH: "UI_TARGET_IDENTITY_MISMATCH",
   BREAKPOINT_HOLD_NOT_FOUND: "BREAKPOINT_HOLD_NOT_FOUND",
 
+  // MonitorUi.SubmitEquipmentControlAction (18 rules — Wave 2b3)
+  UI_EQUIPMENT_START_FORBIDDEN: "UI_EQUIPMENT_START_FORBIDDEN",
+  CAPABILITY_NOT_SUPPORTED: "CAPABILITY_NOT_SUPPORTED",
+  INVALID_STATE: "INVALID_STATE",
+  HOST_INVALID_VERIFICATION_RESOLUTION: "HOST_INVALID_VERIFICATION_RESOLUTION",
+  HOST_NOT_IN_VERIFICATION: "HOST_NOT_IN_VERIFICATION",
+
   // MonitorUi.ConfigureSplitMergeDrawer (6 rules)
   UI_DUAL_BANDWIDTH_ENCODING_FORBIDDEN: "UI_DUAL_BANDWIDTH_ENCODING_FORBIDDEN",
   UI_CROSS_WO_MERGE_EDGE_FORBIDDEN: "UI_CROSS_WO_MERGE_EDGE_FORBIDDEN",
@@ -86,6 +93,7 @@ export const ControlEndpoints = {
   Policies: "/control/breakpoints/policies",
   RotationsInitiate: "/control/rotations/initiate",
   LotsPrefix: "/control/lots",
+  AreasPrefix: "/control/areas",
   DefaultDispositionSummary: "OPERATOR_DISPOSITION",
 } as const;
 
@@ -107,6 +115,7 @@ export const MonitorThresholds = {
   AreaNearFullPct: 90,
   HttpOkMin: 200,
   HttpOkMax: 299,
+  FingerprintPreviewLength: 12,
 } as const;
 
 export const MonitorStoreActionTypes = {
@@ -116,6 +125,7 @@ export const MonitorStoreActionTypes = {
   SseMessage: "SSE_MESSAGE",
   SwitchMode: "SWITCH_MODE",
   SubmitControl: "SUBMIT_CONTROL",
+  SubmitEquipmentControl: "SUBMIT_EQUIPMENT_CONTROL",
   ControlActionResult: "CONTROL_ACTION_RESULT",
   ConfigureSplitMerge: "CONFIGURE_SPLIT_MERGE",
 } as const;
@@ -124,7 +134,14 @@ export const MonitorStatusLabels = {
   InvariantPass: "PASS",
   InvariantFailHalted: "FAIL_HALTED",
   ExecIdle: "Idle",
+  ExecRunning: "Running",
+  ExecPaused: "Paused",
   OccAvailable: "Available",
+  OccOccupied: "Occupied",
+  MaintenanceNormal: "Normal",
+  MaintenanceDraining: "Draining",
+  VerificationConfirmedNotStarted: "ConfirmedNotStarted",
+  VerificationConfirmedStoppedAwaitingUnload: "ConfirmedStoppedAwaitingUnload",
   PhaseRunning: "Running",
   PhaseHalted: "Halted",
   PhaseRebuilding: "Rebuilding",

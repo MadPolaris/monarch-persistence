@@ -74,6 +74,19 @@ export const OccupancyPhaseSchema = z.enum([
   "StoppedAwaitingUnload",
   "PostConditioning",
 ]);
+export const AreaMaintenanceModeSchema = z.enum(["Normal", "Draining"]);
+export const LifecycleCommandKindSchema = z.enum([
+  "Prepare",
+  "Start",
+  "Pause",
+  "Resume",
+  "GracefulStop",
+  "Abort",
+]);
+export const VerificationResolutionSchema = z.enum([
+  "ConfirmedNotStarted",
+  "ConfirmedStoppedAwaitingUnload",
+]);
 export const TimelineLaneSchema = z.enum(["PHYSICAL", "JUDGMENT", "CONTROL"]);
 export const SplitMergeEdgeKindSchema = z.enum([
   "Split",
@@ -102,6 +115,9 @@ export type BandwidthEncoding = z.infer<typeof BandwidthEncodingSchema>;
 export type UiEscalationLevel = z.infer<typeof UiEscalationLevelSchema>;
 export type TimelineLane = z.infer<typeof TimelineLaneSchema>;
 export type SplitMergeEdgeKind = z.infer<typeof SplitMergeEdgeKindSchema>;
+export type AreaMaintenanceMode = z.infer<typeof AreaMaintenanceModeSchema>;
+export type LifecycleCommandKind = z.infer<typeof LifecycleCommandKindSchema>;
+export type VerificationResolution = z.infer<typeof VerificationResolutionSchema>;
 
 // --- 3. Sub-DTO & Read-Table Schemas (exact Scala play-json wire layout) ---
 
@@ -310,6 +326,11 @@ export const EquipmentUnitRowSchema = z.object({
   keepAliveAlert: z.boolean(),
   pendingOutboxCount: NonNegIntSchema,
   lastProvenanceAnchor: ProvenanceAnchorDtoSchema.optional(),
+  capabilities: z
+    .array(LifecycleCommandKindSchema)
+    .refine((items) => new Set(items).size === items.length, {
+      message: "duplicate equipment capabilities",
+    }),
 }).strict();
 
 export const EquipmentAreaViewSchema = z.object({
@@ -326,6 +347,10 @@ export const EquipmentAreaViewSchema = z.object({
   units: z.array(EquipmentUnitRowSchema),
   updatedAtMillis: IntSchema,
   lastGlobalSeq: IntSchema,
+  maintenanceMode: AreaMaintenanceModeSchema,
+  maintenanceOperatorId: z.string().optional(),
+  maintenanceReason: z.string().optional(),
+  maintenanceUpdatedAtMillis: NonNegIntSchema.optional(),
 }).strict();
 
 export const TimelineViewSchema = z.object({

@@ -14,13 +14,14 @@ import {
   applyProjectionPatch,
   configureSplitMergeDrawer,
   submitControlAction,
+  submitEquipmentControlAction,
   switchMode,
   type MonitorUiState,
   type UiTransitionOutcome,
 } from "../state/monitorStateMachine";
 
 /**
- * Single-Source Node CLI Bridge for all 4 locked Scala `MonitorUi*EarsContractSpec.scala` TCKs.
+ * Single-Source Node CLI Bridge for all 5 locked Scala `MonitorUi*EarsContractSpec.scala` TCKs.
  *
  * Reads newline-delimited JSON witness requests from stdin, validates strictly via Zod,
  * executes the REAL TypeScript `monitorStateMachine.ts`, and emits JSON results on stdout.
@@ -100,6 +101,28 @@ const SubmitControlActionRequestSchema = z.object({
   storedHoldIsBreakpoint: z.boolean(),
 }).strict();
 
+const SubmitEquipmentControlActionRequestSchema = z.object({
+  slice: z.literal("SubmitEquipmentControlAction"),
+  state: PartialStateSchema,
+  equipActionKind: z.enum([
+    "DrainArea",
+    "ResumeArea",
+    "EquipmentStart",
+    "EquipmentPause",
+    "EquipmentResume",
+    "EquipmentGracefulStop",
+    "EquipmentAbort",
+    "EquipmentResolveVerification",
+  ]),
+  operatorPresent: z.boolean(),
+  reasonPresent: z.boolean(),
+  targetEntryExists: z.boolean(),
+  identityMatches: z.boolean(),
+  capabilitySupported: z.boolean(),
+  equipmentStateEligible: z.boolean(),
+  verificationResolutionValid: z.boolean(),
+}).strict();
+
 const ConfigureSplitMergeDrawerRequestSchema = z.object({
   slice: z.literal("ConfigureSplitMergeDrawer"),
   state: PartialStateSchema,
@@ -116,6 +139,7 @@ const BridgeRequestSchema = z.discriminatedUnion("slice", [
   SwitchModeRequestSchema,
   ApplyProjectionPatchRequestSchema,
   SubmitControlActionRequestSchema,
+  SubmitEquipmentControlActionRequestSchema,
   ConfigureSplitMergeDrawerRequestSchema,
 ]);
 
@@ -160,6 +184,8 @@ function executeRequest(req: BridgeRequest): {
       return { before, outcome: applyProjectionPatch(before, req) };
     case "SubmitControlAction":
       return { before, outcome: submitControlAction(before, req) };
+    case "SubmitEquipmentControlAction":
+      return { before, outcome: submitEquipmentControlAction(before, req) };
     case "ConfigureSplitMergeDrawer":
       return { before, outcome: configureSplitMergeDrawer(before, req) };
   }

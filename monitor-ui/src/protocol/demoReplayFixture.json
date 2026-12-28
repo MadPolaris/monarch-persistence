@@ -379,7 +379,8 @@
               "equipmentAreaBatchId": "EAB-400",
               "enteredAtMillis": 1700001010000,
               "departedAtMillis": 1700001045000
-            }
+            },
+            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"]
           },
           {
             "equipmentId": "DEV-02",
@@ -398,11 +399,13 @@
               "equipmentAreaBatchId": "EAB-398",
               "enteredAtMillis": 1700001005000,
               "departedAtMillis": 1700001032000
-            }
+            },
+            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"]
           }
         ],
         "updatedAtMillis": 1700002200000,
-        "lastGlobalSeq": 482
+        "lastGlobalSeq": 482,
+        "maintenanceMode": "Normal"
       },
       {
         "areaId": "AREA-02",
@@ -453,11 +456,13 @@
               "equipmentAreaBatchId": "EAB-388",
               "enteredAtMillis": 1700001012000,
               "departedAtMillis": 1700001055000
-            }
+            },
+            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"]
           }
         ],
         "updatedAtMillis": 1700002140000,
-        "lastGlobalSeq": 481
+        "lastGlobalSeq": 481,
+        "maintenanceMode": "Normal"
       },
       {
         "areaId": "AREA-03",
@@ -488,11 +493,13 @@
               "equipmentAreaBatchId": "EAB-310",
               "enteredAtMillis": 1700001002000,
               "departedAtMillis": 1700001014000
-            }
+            },
+            "capabilities": ["Abort", "Prepare", "Start"]
           }
         ],
         "updatedAtMillis": 1700002080000,
-        "lastGlobalSeq": 470
+        "lastGlobalSeq": 470,
+        "maintenanceMode": "Normal"
       }
     ],
     "violations": [],

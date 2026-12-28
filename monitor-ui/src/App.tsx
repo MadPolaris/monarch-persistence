@@ -1,7 +1,10 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { AdaptiveViewport, type ViewportScaleMode } from "./components/AdaptiveViewport";
 import { ControlPlaneAndViolationsPanel } from "./components/ControlPlaneAndViolationsPanel";
-import { EquipmentAreasPanel } from "./components/EquipmentAreasPanel";
+import {
+  EquipmentAreasPanel,
+  type EquipmentControlDispatchRequest,
+} from "./components/EquipmentAreasPanel";
 import { HoldAndSplitMergeColumn } from "./components/HoldAndSplitMergeColumn";
 import {
   RouteAndInspectorColumn,
@@ -13,7 +16,16 @@ import { WorkOrderColumn } from "./components/WorkOrderColumn";
 import { loadBuiltInReplayFixture } from "./protocol/demoReplayFixture";
 import { MonitorStoreActionTypes } from "./protocol/monitorConstants";
 import type { MonarchReplayFixture } from "./protocol/readSideApiSchemas";
-import type { BandwidthEncoding, TimelineAxisMode } from "./protocol/readSideSchemas";
+import {
+  VerificationResolutionSchema,
+  type BandwidthEncoding,
+  type TimelineAxisMode,
+} from "./protocol/readSideSchemas";
+import {
+  isUnitCapableForAction,
+  isUnitStateEligibleForAction,
+  type SubmitEquipmentControlActionCommand,
+} from "./state/monitorStateMachine";
 import {
   useMonitorSession,
   useMonitorStoreState,
@@ -82,6 +94,75 @@ function buildControlHttpPayload(
     holdId: req.holdId ?? "",
     targetNodeId: req.targetNodeId ?? "",
     expectedAreas: storeState.areas.map((a) => a.areaId),
+  };
+}
+
+function isAreaMaintenanceKind(
+  kind: EquipmentControlDispatchRequest["equipActionKind"]
+): boolean {
+  return kind === "DrainArea" || kind === "ResumeArea";
+}
+
+function resolveEquipmentTarget(
+  req: EquipmentControlDispatchRequest,
+  storeState: MonitorStoreState
+): {
+  readonly isAreaAction: boolean;
+  readonly targetExists: boolean;
+  readonly identityMatches: boolean;
+  readonly unit: MonitorStoreState["areas"][number]["units"][number] | undefined;
+} {
+  const isAreaAction = isAreaMaintenanceKind(req.equipActionKind);
+  const area = storeState.areas.find((a) => a.areaId === req.areaId);
+  if (isAreaAction) {
+    const exists = area !== undefined;
+    return {
+      isAreaAction: true,
+      targetExists: exists,
+      identityMatches: exists && area.areaId === req.areaId,
+      unit: undefined,
+    };
+  }
+  const unit =
+    area === undefined || req.equipmentId === undefined
+      ? undefined
+      : area.units.find((u) => u.equipmentId === req.equipmentId);
+  return {
+    isAreaAction: false,
+    targetExists: unit !== undefined,
+    identityMatches:
+      unit !== undefined &&
+      unit.areaId === req.areaId &&
+      unit.equipmentId === req.equipmentId,
+    unit,
+  };
+}
+
+function evaluateEquipmentControlCommand(
+  req: EquipmentControlDispatchRequest,
+  storeState: MonitorStoreState
+): SubmitEquipmentControlActionCommand {
+  const target = resolveEquipmentTarget(req, storeState);
+  const trimmedOperator = req.operatorId.trim();
+  const trimmedReason = req.reason.trim();
+  const resolutionValid =
+    req.equipActionKind !== "EquipmentResolveVerification" ||
+    VerificationResolutionSchema.safeParse(req.resolution).success;
+  return {
+    equipActionKind: req.equipActionKind,
+    operatorPresent: trimmedOperator.length > 0,
+    reasonPresent: trimmedReason.length > 0,
+    targetEntryExists: target.targetExists,
+    identityMatches: target.identityMatches,
+    capabilitySupported:
+      target.unit === undefined
+        ? target.isAreaAction
+        : isUnitCapableForAction(target.unit, req.equipActionKind),
+    equipmentStateEligible:
+      target.unit === undefined
+        ? target.isAreaAction
+        : isUnitStateEligibleForAction(target.unit, req.equipActionKind, req.resolution),
+    verificationResolutionValid: resolutionValid,
   };
 }
 
@@ -185,6 +266,8 @@ export function App({
   };
 
   const handleSubmitControl = (req: ControlDispatchRequest): void => {
+    const trimmedOperator = req.operatorId.trim();
+    const trimmedReason = req.reason.trim();
     const resolvedWoId = resolveWorkOrderId(req, storeState, effectiveLot?.workOrderId);
     const policyWoValid =
       req.actionKind !== "UpsertBreakpointPolicy" || resolvedWoId.length > 0;
@@ -197,8 +280,8 @@ export function App({
       type: MonitorStoreActionTypes.SubmitControl,
       cmd: {
         actionKind: req.actionKind,
-        operatorPresent: req.operatorId.length > 0,
-        reasonPresent: req.reason.length > 0,
+        operatorPresent: trimmedOperator.length > 0,
+        reasonPresent: trimmedReason.length > 0,
         targetEntryExists: targetNonEmpty,
         identityMatches: targetNonEmpty,
         storedHoldIsBreakpoint: req.storedHoldIsBreakpoint,
@@ -210,13 +293,47 @@ export function App({
     if (controlConfig !== undefined) {
       activeStore.submitControlHttp(
         controlConfig,
-        buildControlHttpPayload(req, storeState, effectiveLot?.lotId, effectiveLot?.workOrderId)
+        buildControlHttpPayload(
+          { ...req, operatorId: trimmedOperator, reason: trimmedReason },
+          storeState,
+          effectiveLot?.lotId,
+          effectiveLot?.workOrderId
+        )
       );
     } else {
       activeStore.dispatch({
         type: MonitorStoreActionTypes.ControlActionResult,
         ok: true,
         summary: `${req.actionKind} validated locally (no control endpoint configured)`,
+      });
+    }
+  };
+
+  const handleSubmitEquipmentControl = (req: EquipmentControlDispatchRequest): void => {
+    const trimmedOperator = req.operatorId.trim();
+    const trimmedReason = req.reason.trim();
+    const cmd = evaluateEquipmentControlCommand(req, storeState);
+    activeStore.dispatch({
+      type: MonitorStoreActionTypes.SubmitEquipmentControl,
+      cmd,
+    });
+    if (activeStore.getSnapshot().lastRejectCode !== undefined) {
+      return;
+    }
+    if (controlConfig !== undefined) {
+      activeStore.submitEquipmentControlHttp(controlConfig, {
+        equipActionKind: req.equipActionKind,
+        operatorId: trimmedOperator,
+        reason: trimmedReason,
+        areaId: req.areaId,
+        ...(req.equipmentId === undefined ? {} : { equipmentId: req.equipmentId }),
+        ...(req.resolution === undefined ? {} : { resolution: req.resolution }),
+      });
+    } else {
+      activeStore.dispatch({
+        type: MonitorStoreActionTypes.ControlActionResult,
+        ok: true,
+        summary: `${req.equipActionKind} validated locally (no control endpoint configured)`,
       });
     }
   };
@@ -294,9 +411,11 @@ export function App({
 
         <div className="col-span-4 flex flex-col gap-3 min-h-0 overflow-hidden">
           <EquipmentAreasPanel
+            ui={storeState.ui}
             areas={storeState.areas}
             selectedAreaId={selectedAreaId}
             onSelectArea={setSelectedAreaId}
+            onSubmitEquipmentControl={handleSubmitEquipmentControl}
           />
           <ControlPlaneAndViolationsPanel
             ui={storeState.ui}

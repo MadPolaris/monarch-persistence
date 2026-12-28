@@ -9,7 +9,7 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.{Callable, Executors, TimeUnit}
 
 /** Single-source Node bridge invoking the real TypeScript `monitor-ui/src/state/monitorStateMachine.ts` via
-  * `monitor-ui/src/bridge/earsContractCli.ts` for all 4 locked `MonitorUi*EarsContractSpec` suites (zero duplicate
+  * `monitor-ui/src/bridge/earsContractCli.ts` for all 5 locked `MonitorUi*EarsContractSpec` suites (zero duplicate
   * Scala UI state-machine logic; fail-closed non-optional response schema & bounded read timeout).
   */
 private[readside] object MonitorUiNodeBridge {
@@ -117,6 +117,19 @@ private[readside] object MonitorUiNodeBridge {
       storedHoldIsBreakpoint: Boolean
   )
 
+  final case class SubmitEquipmentControlBridgeReq(
+      slice: String,
+      state: RequestStatePayload,
+      equipActionKind: String,
+      operatorPresent: Boolean,
+      reasonPresent: Boolean,
+      targetEntryExists: Boolean,
+      identityMatches: Boolean,
+      capabilitySupported: Boolean,
+      equipmentStateEligible: Boolean,
+      verificationResolutionValid: Boolean
+  )
+
   final case class ConfigureSplitMergeBridgeReq(
       slice: String,
       state: RequestStatePayload,
@@ -136,6 +149,8 @@ private[readside] object MonitorUiNodeBridge {
   implicit val switchModeReqFormat: OFormat[SwitchModeBridgeReq] = Json.format[SwitchModeBridgeReq]
   implicit val applyPatchReqFormat: OFormat[ApplyPatchBridgeReq] = Json.format[ApplyPatchBridgeReq]
   implicit val submitControlReqFormat: OFormat[SubmitControlBridgeReq] = Json.format[SubmitControlBridgeReq]
+  implicit val submitEquipControlReqFormat: OFormat[SubmitEquipmentControlBridgeReq] =
+    Json.format[SubmitEquipmentControlBridgeReq]
   implicit val configureSmReqFormat: OFormat[ConfigureSplitMergeBridgeReq] = Json.format[ConfigureSplitMergeBridgeReq]
 
   private val monitorUiDir: Path = {
@@ -500,11 +515,77 @@ final class MonitorUiConfigureSplitMergeDrawerDriverSpec extends MonitorUiConfig
   }
 }
 
-/** Umbrella suite running all 4 locked `MonitorUi` EARS Contract TCKs against the real TypeScript state machine. */
+final class MonitorUiSubmitEquipmentControlActionDriverSpec
+    extends MonitorUiSubmitEquipmentControlActionEarsContractSpec {
+  import MonitorUiNodeBridge._
+  import MonitorUiSubmitEquipmentControlActionEarsContract._
+
+  private def toSnapshot(p: FullBridgeStatePayload): StateSnapshot = StateSnapshot(
+    authzMode = p.authzMode,
+    availableUnits = p.availableUnits,
+    busyUnits = p.busyUnits,
+    connectionState = p.connectionState,
+    controlChannelEnabled = p.controlChannelEnabled,
+    conwipActiveWipItems = p.conwipActiveWipItems,
+    dataSourceMode = p.dataSourceMode,
+    inFlightItems = p.inFlightItems,
+    liveBadgeVisible = p.liveBadgeVisible,
+    pendingBreakpointItems = p.pendingBreakpointItems,
+    replayBadgeVisible = p.replayBadgeVisible,
+    replaySeq = p.replaySeq,
+    totalUnits = p.totalUnits,
+    uncertainHeldItems = p.uncertainHeldItems
+  )
+
+  override protected def driveSubmitEquipmentControlAction(w: Witness): ExecutionResult = {
+    val s = w.state
+    val resp = call(
+      SubmitEquipmentControlBridgeReq(
+        slice = "SubmitEquipmentControlAction",
+        state = RequestStatePayload(
+          authzMode = s.authzMode,
+          availableUnits = s.availableUnits,
+          bandwidthEncoding = None,
+          busyUnits = s.busyUnits,
+          connectionState = s.connectionState,
+          conservationDeltaAmountMinor = None,
+          conservationDeltaItems = None,
+          conservationRedAlert = None,
+          controlChannelEnabled = s.controlChannelEnabled,
+          conwipActiveWipItems = s.conwipActiveWipItems,
+          dataSourceMode = s.dataSourceMode,
+          escalationAlertLevel = None,
+          inFlightItems = s.inFlightItems,
+          liveBadgeVisible = s.liveBadgeVisible,
+          pendingBreakpointItems = s.pendingBreakpointItems,
+          replayBadgeVisible = s.replayBadgeVisible,
+          replaySeq = s.replaySeq,
+          timelineAxisMode = None,
+          totalUnits = s.totalUnits,
+          uncertainHeldItems = s.uncertainHeldItems
+        ),
+        equipActionKind = w.equipActionKind,
+        operatorPresent = w.operatorPresent,
+        reasonPresent = w.reasonPresent,
+        targetEntryExists = w.targetEntryExists,
+        identityMatches = w.identityMatches,
+        capabilitySupported = w.capabilitySupported,
+        equipmentStateEligible = w.equipmentStateEligible,
+        verificationResolutionValid = w.verificationResolutionValid
+      )
+    )
+    val outcome =
+      mapOutcome(resp.outcome, Outcome.Rejected, Outcome.Transitioned, Outcome.SucceededEmpty, Outcome.Other)
+    ExecutionResult(toSnapshot(resp.before), outcome, toSnapshot(resp.after))
+  }
+}
+
+/** Umbrella suite running all 5 locked `MonitorUi` EARS Contract TCKs against the real TypeScript state machine. */
 final class MonitorUiContractTckDriversSpec
     extends Suites(
       new MonitorUiSwitchModeDriverSpec,
       new MonitorUiApplyProjectionPatchDriverSpec,
       new MonitorUiSubmitControlActionDriverSpec,
+      new MonitorUiSubmitEquipmentControlActionDriverSpec,
       new MonitorUiConfigureSplitMergeDrawerDriverSpec
     )

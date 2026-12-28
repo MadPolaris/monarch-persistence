@@ -12,11 +12,21 @@ import type {
   UiEscalationLevel,
 } from "../protocol/readSideSchemas";
 
+export {
+  isUnitCapableForAction,
+  isUnitStateEligibleForAction,
+  isUnitVerificationEligible,
+  submitEquipmentControlAction,
+  type EquipmentControlActionKind,
+  type SubmitEquipmentControlActionCommand,
+} from "./equipmentControlStateMachine";
+
 /**
- * Pure Immutable State Machine for ALL 44 locked `MonitorUi` EARS rules:
+ * Pure Immutable State Machine for ALL 62 locked `MonitorUi` EARS rules:
  *   - MonitorUi.SwitchMode (10 rules)
  *   - MonitorUi.ApplyProjectionPatch (16 rules)
  *   - MonitorUi.SubmitControlAction (12 rules)
+ *   - MonitorUi.SubmitEquipmentControlAction (18 rules)
  *   - MonitorUi.ConfigureSplitMergeDrawer (6 rules)
  *
  * Strictly zero React/RxJS/DOM imports, zero `let`, zero `throw`, zero `Date.now()`,

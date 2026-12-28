@@ -4,9 +4,19 @@ import {
   MonitorRejectCodes,
   MonitorStoreActionTypes,
   MonitorThresholds,
+  type MonitorRejectCode,
 } from "../protocol/monitorConstants";
-import { decodeJson } from "../protocol/readSideSchemas";
-import type { ControlActionKind } from "../state/monitorStateMachine";
+import {
+  AreaMaintenanceModeSchema,
+  ExecutionStateSchema,
+  VerificationResolutionSchema,
+  decodeJson,
+  type VerificationResolution,
+} from "../protocol/readSideSchemas";
+import type {
+  ControlActionKind,
+  EquipmentControlActionKind,
+} from "../state/monitorStateMachine";
 import type { MonitorStoreEvent } from "./monitorStoreReducer";
 
 /**
@@ -33,6 +43,15 @@ export interface ControlHttpDispatchPayload {
   readonly expectedAreas: ReadonlyArray<string>;
 }
 
+export interface EquipmentControlHttpDispatchPayload {
+  readonly equipActionKind: EquipmentControlActionKind;
+  readonly operatorId: string;
+  readonly reason: string;
+  readonly areaId: string;
+  readonly equipmentId?: string;
+  readonly resolution?: VerificationResolution;
+}
+
 const ControlErrorResponseSchema = z.object({
   error: z.string().min(1),
   message: z.string().optional(),
@@ -57,6 +76,28 @@ const RotationInitiatedResponseSchema = z.object({
   newGeneration: z.number().int().positive(),
   issuerId: z.string().min(1),
   keyId: z.string().min(1),
+}).strict();
+
+const AreaMaintenanceActionAckSchema = z.object({
+  areaId: z.string().min(1),
+  action: z.string().min(1),
+  maintenanceMode: AreaMaintenanceModeSchema,
+  safeForPatch: z.boolean(),
+  usedItems: z.number().int().nonnegative(),
+  operatorId: z.string().min(1),
+  reason: z.string().min(1),
+}).strict();
+
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+const EquipmentLifecycleActionAckSchema = z.object({
+  areaId: z.string().min(1),
+  equipmentId: z.string().min(1),
+  action: z.string().min(1),
+  executionState: ExecutionStateSchema,
+  tokenFingerprintSha256: z.string().regex(SHA256_HEX_REGEX),
+  operatorId: z.string().min(1),
+  reason: z.string().min(1),
 }).strict();
 
 interface PreparedControlRequest {
@@ -240,6 +281,190 @@ export async function executeControlHttpAction(
       res.status <= MonitorThresholds.HttpOkMax;
     return isOk
       ? summarizeSuccessResponse(payload.actionKind, rawBody, prepared.label)
+      : decodeControlError(res.status, rawBody);
+  } catch (err: unknown) {
+    return {
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: MonitorRejectCodes.UI_CONTROL_ACTION_FAILED,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function equipmentActionSegment(kind: EquipmentControlActionKind): string | undefined {
+  switch (kind) {
+    case "EquipmentPause":
+      return "pause";
+    case "EquipmentResume":
+      return "resume";
+    case "EquipmentGracefulStop":
+      return "graceful-stop";
+    case "EquipmentAbort":
+      return "abort";
+    case "EquipmentResolveVerification":
+      return "resolve-verification";
+    case "DrainArea":
+    case "ResumeArea":
+    case "EquipmentStart":
+      return undefined;
+  }
+}
+
+type PrepareEquipmentResult =
+  | { readonly ok: true; readonly request: PreparedControlRequest }
+  | { readonly ok: false; readonly code: MonitorRejectCode; readonly detail: string };
+
+function prepareUnitLifecycleRequest(
+  cfg: ControlPlaneConfig,
+  payload: EquipmentControlHttpDispatchPayload
+): PrepareEquipmentResult {
+  const seg = equipmentActionSegment(payload.equipActionKind);
+  if (seg === undefined) {
+    return {
+      ok: false,
+      code:
+        payload.equipActionKind === "EquipmentStart"
+          ? MonitorRejectCodes.UI_EQUIPMENT_START_FORBIDDEN
+          : MonitorRejectCodes.UI_CONTROL_ACTION_FAILED,
+      detail: `Unsupported equipment control action: ${payload.equipActionKind}`,
+    };
+  }
+  if (payload.equipmentId === undefined || payload.equipmentId.length === 0) {
+    return {
+      ok: false,
+      code: MonitorRejectCodes.UI_TARGET_ENTRY_NOT_FOUND,
+      detail: `Missing equipmentId for ${payload.equipActionKind}`,
+    };
+  }
+  const encArea = encodeURIComponent(payload.areaId);
+  const encEq = encodeURIComponent(payload.equipmentId);
+  const url = `${cfg.baseUrl}${ControlEndpoints.AreasPrefix}/${encArea}/equipment/${encEq}/${seg}`;
+  const label = `${payload.equipActionKind} ${payload.areaId}/${payload.equipmentId}`;
+  if (payload.equipActionKind === "EquipmentResolveVerification") {
+    const parsedRes = VerificationResolutionSchema.safeParse(payload.resolution);
+    if (!parsedRes.success) {
+      return {
+        ok: false,
+        code: MonitorRejectCodes.HOST_INVALID_VERIFICATION_RESOLUTION,
+        detail: "Missing or invalid verification resolution",
+      };
+    }
+    return {
+      ok: true,
+      request: {
+        url,
+        body: JSON.stringify({ resolution: parsedRes.data, reason: payload.reason }),
+        label,
+      },
+    };
+  }
+  return {
+    ok: true,
+    request: { url, body: JSON.stringify({ reason: payload.reason }), label },
+  };
+}
+
+function prepareEquipmentControlRequest(
+  cfg: ControlPlaneConfig,
+  payload: EquipmentControlHttpDispatchPayload
+): PrepareEquipmentResult {
+  const encArea = encodeURIComponent(payload.areaId);
+  if (payload.equipActionKind === "DrainArea") {
+    return {
+      ok: true,
+      request: {
+        url: `${cfg.baseUrl}${ControlEndpoints.AreasPrefix}/${encArea}/drain`,
+        body: JSON.stringify({ reason: payload.reason }),
+        label: `DRAIN ${payload.areaId}`,
+      },
+    };
+  }
+  if (payload.equipActionKind === "ResumeArea") {
+    return {
+      ok: true,
+      request: {
+        url: `${cfg.baseUrl}${ControlEndpoints.AreasPrefix}/${encArea}/resume`,
+        body: JSON.stringify({ reason: payload.reason }),
+        label: `RESUME ${payload.areaId}`,
+      },
+    };
+  }
+  return prepareUnitLifecycleRequest(cfg, payload);
+}
+
+function summarizeEquipmentSuccessResponse(
+  actionKind: EquipmentControlActionKind,
+  rawBody: string
+): MonitorStoreEvent {
+  if (actionKind === "DrainArea" || actionKind === "ResumeArea") {
+    const parsed = decodeJson(rawBody, AreaMaintenanceActionAckSchema);
+    if (!parsed.ok) {
+      return {
+        type: MonitorStoreActionTypes.ControlActionResult,
+        ok: false,
+        code: parsed.code,
+        detail: parsed.detail,
+      };
+    }
+    const patchBadge = parsed.value.safeForPatch ? " [SAFE_FOR_PATCH]" : "";
+    return {
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: true,
+      summary: `${parsed.value.action} accepted for ${parsed.value.areaId} (${parsed.value.maintenanceMode}${patchBadge}) by ${parsed.value.operatorId}`,
+    };
+  }
+  const parsed = decodeJson(rawBody, EquipmentLifecycleActionAckSchema);
+  if (!parsed.ok) {
+    return {
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: parsed.code,
+      detail: parsed.detail,
+    };
+  }
+  const shortFp = parsed.value.tokenFingerprintSha256.slice(
+    0,
+    MonitorThresholds.FingerprintPreviewLength
+  );
+  return {
+    type: MonitorStoreActionTypes.ControlActionResult,
+    ok: true,
+    summary: `${parsed.value.action} accepted for ${parsed.value.equipmentId}@${parsed.value.areaId} → ${parsed.value.executionState} (fp:${shortFp})`,
+  };
+}
+
+export async function executeEquipmentControlHttpAction(
+  cfg: ControlPlaneConfig,
+  payload: EquipmentControlHttpDispatchPayload,
+  signal?: AbortSignal
+): Promise<MonitorStoreEvent> {
+  const prepared = prepareEquipmentControlRequest(cfg, payload);
+  if (!prepared.ok) {
+    return {
+      type: MonitorStoreActionTypes.ControlActionResult,
+      ok: false,
+      code: prepared.code,
+      detail: prepared.detail,
+    };
+  }
+  const init: RequestInit = {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cfg.controlToken}`,
+      "Content-Type": "application/json",
+    },
+    body: prepared.request.body,
+    ...(signal === undefined ? {} : { signal }),
+  };
+  try {
+    const res = await fetch(prepared.request.url, init);
+    const rawBody = await res.text();
+    const isOk =
+      res.status >= MonitorThresholds.HttpOkMin &&
+      res.status <= MonitorThresholds.HttpOkMax;
+    return isOk
+      ? summarizeEquipmentSuccessResponse(payload.equipActionKind, rawBody)
       : decodeControlError(res.status, rawBody);
   } catch (err: unknown) {
     return {

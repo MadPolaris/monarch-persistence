@@ -29,10 +29,12 @@ import {
   applyProjectionPatch,
   configureSplitMergeDrawer,
   submitControlAction,
+  submitEquipmentControlAction,
   switchMode,
   type ConfigureSplitMergeDrawerCommand,
   type MonitorUiState,
   type SubmitControlActionCommand,
+  type SubmitEquipmentControlActionCommand,
   type SwitchModeCommand,
   type UiTransitionOutcome,
 } from "../state/monitorStateMachine";
@@ -118,6 +120,10 @@ export type MonitorStoreEvent =
   | {
       readonly type: typeof MonitorStoreActionTypes.SubmitControl;
       readonly cmd: SubmitControlActionCommand;
+    }
+  | {
+      readonly type: typeof MonitorStoreActionTypes.SubmitEquipmentControl;
+      readonly cmd: SubmitEquipmentControlActionCommand;
     }
   | {
       readonly type: typeof MonitorStoreActionTypes.ControlActionResult;
@@ -508,6 +514,8 @@ export function reduceMonitorStore(
       return reduceSwitchMode(state, event.cmd);
     case MonitorStoreActionTypes.SubmitControl:
       return applyUiOutcome(state, submitControlAction(state.ui, event.cmd));
+    case MonitorStoreActionTypes.SubmitEquipmentControl:
+      return applyUiOutcome(state, submitEquipmentControlAction(state.ui, event.cmd));
     case MonitorStoreActionTypes.ControlActionResult:
       return reduceControlActionResult(state, event);
     case MonitorStoreActionTypes.ConfigureSplitMerge:
