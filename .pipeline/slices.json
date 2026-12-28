@@ -875,7 +875,7 @@
       "harden"
     ],
     "title": "Write-Side Area Planned Maintenance (DrainArea/ResumeArea + Protobuf) & ControlPlane Equipment Gateway (/control/areas/* + 7 Equipment TCK Drivers)",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b3-00"
     ],
@@ -928,13 +928,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_retro",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b3-01_ring5_attribution.md",
     "round_feedback_count": 2,
     "last_commit": "c680d00",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-28T00:50:00+00:00",
+        "gate": "ring5_retro",
+        "note": "W2b3-01 approved by Barry (c680d00 / ee42390 / aeff15b: Fresh R2 APPROVE/0, --tier2 GATE PASSED 487/487 tests+PG16+MiMa, 96.82%/93.48% cov, max CCN=10/CRAP=10.50, 345/400=86.25% mutation kill rate, R-31 /learn persisted)"
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   },
