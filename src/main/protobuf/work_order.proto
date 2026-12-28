@@ -1,0 +1,140 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.workorder.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 WorkOrderEntity (P3 activation/tombstone,
+// passive Feeder cursor, unified conservation counters & CONWIP ledger).
+// Serializer ID: 77102174, manifests: "WOE1" (events), "WOS1" (snapshots).
+
+message WoConwipLimitPO {
+  int64 max_in_flight_items = 1;
+  optional int64 max_in_flight_bytes = 2;
+}
+
+message WoPhasePO {
+  // 1 = Active, 2 = Held, 3 = Terminal
+  uint32 kind = 1;
+  string stage = 2;
+  string reason_code = 3;
+  string receipt_ref = 4;
+  int64 terminal_at_millis = 5;
+}
+
+message WoActivationRecordPO {
+  string activation_key = 1;
+  string work_order_id = 2;
+  string param_fingerprint = 3;
+  WoPhasePO phase = 4;
+  optional string parent_activation_key = 5;
+}
+
+message WoActivationTombstonePO {
+  string activation_key = 1;
+  string work_order_id = 2;
+  string param_fingerprint = 3;
+  string terminal_receipt_ref = 4;
+  int64 terminal_at_millis = 5;
+}
+
+message WoFeederCursorPO {
+  string sort_key = 1;
+  int64 epoch = 2;
+}
+
+message WoWorkOrderActivatedPO {
+  string activation_key = 1;
+  string work_order_id = 2;
+  string param_fingerprint = 3;
+  optional string parent_activation_key = 4;
+  WoConwipLimitPO conwip_limit = 5;
+  optional int64 total_registered_items = 6;
+  optional int64 total_registered_amount_minor = 7;
+  int64 activated_at_millis = 8;
+}
+
+message WoWorkOrderPhaseChangedPO {
+  WoPhasePO new_phase = 1;
+  int64 changed_at_millis = 2;
+}
+
+message WoWorkOrderTombstonedPO {
+  WoActivationTombstonePO tombstone = 1;
+  int64 tombstoned_at_millis = 2;
+}
+
+message WoFeederCursorAdvancedPO {
+  // 1 = Dispatched, 2 = BusinessRejected, 3 = NotAccepted, 4 = Starved
+  uint32 outcome_kind = 1;
+  // 1 = None, 2 = Conwip, 3 = FirstAreaFull, 4 = Starved
+  uint32 feeder_blocked_by = 2;
+  WoFeederCursorPO next_cursor = 3;
+  optional string process_batch_id = 4;
+  optional string item_key = 5;
+  int64 item_count = 6;
+  int64 amount_minor = 7;
+  int64 byte_size = 8;
+  optional string reject_disposition = 9;
+  optional string reject_business_code = 10;
+  int64 at_millis = 11;
+}
+
+message WoWorkOrderConwipUpdatedPO {
+  int64 delta_in_flight_items = 1;
+  int64 delta_uncertain_held_items = 2;
+  int64 delta_pending_breakpoint_items = 3;
+  int64 delta_completed_items = 4;
+  int64 delta_failed_items = 5;
+  int64 delta_in_flight_amount_minor = 6;
+  int64 delta_uncertain_held_amount_minor = 7;
+  int64 delta_pending_breakpoint_amount_minor = 8;
+  int64 delta_completed_amount_minor = 9;
+  int64 delta_failed_amount_minor = 10;
+  int64 delta_active_wip_bytes = 11;
+  // 1 = None, 2 = Conwip, 3 = FirstAreaFull, 4 = Starved
+  uint32 next_feeder_blocked_by = 12;
+  int64 at_millis = 13;
+}
+
+message WorkOrderEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    WoWorkOrderActivatedPO work_order_activated = 2;
+    WoWorkOrderPhaseChangedPO work_order_phase_changed = 3;
+    WoWorkOrderTombstonedPO work_order_tombstoned = 4;
+    WoFeederCursorAdvancedPO feeder_cursor_advanced = 5;
+    WoWorkOrderConwipUpdatedPO work_order_conwip_updated = 6;
+  }
+}
+
+message WorkOrderStatePO {
+  uint32 schema_version = 1;
+  string work_order_id = 2;
+  optional WoActivationRecordPO activation_record = 3;
+  optional WoActivationTombstonePO tombstone = 4;
+  WoConwipLimitPO conwip_limit = 5;
+  WoFeederCursorPO feeder_cursor = 6;
+  // 1 = None, 2 = Conwip, 3 = FirstAreaFull, 4 = Starved
+  uint32 feeder_blocked_by = 7;
+  repeated string processed_item_keys = 8;
+  optional int64 total_registered_items = 9;
+  optional int64 total_registered_amount_minor = 10;
+  int64 scanned_items = 11;
+  int64 scanned_amount_minor = 12;
+  int64 dispatched_items = 13;
+  int64 dispatched_amount_minor = 14;
+  int64 business_rejected_items = 15;
+  int64 business_rejected_amount_minor = 16;
+  int64 completed_items = 17;
+  int64 completed_amount_minor = 18;
+  int64 failed_items = 19;
+  int64 failed_amount_minor = 20;
+  int64 in_flight_items = 21;
+  int64 in_flight_amount_minor = 22;
+  int64 uncertain_held_items = 23;
+  int64 uncertain_held_amount_minor = 24;
+  int64 pending_breakpoint_items = 25;
+  int64 pending_breakpoint_amount_minor = 26;
+  int64 active_wip_bytes = 27;
+  int64 updated_at_millis = 28;
+}

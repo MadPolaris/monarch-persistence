@@ -1,0 +1,42 @@
+[
+ {
+  "date": "2026-12-24",
+  "link": "specifier",
+  "problem": "维度投影丢失：SettleFeedback 漏 amount 维，TCK 与代码同源全绿",
+  "fix": "26 行维度覆盖表 + EARS 回补 + reviewer 不变量攻击",
+  "expect": "specify/code 良率↑，返工↓",
+  "after": "W2b1-02"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "specifier",
+  "problem": "R-14 维度对齐晚于规格锁定，未回溯复查",
+  "fix": "specifier/reviewer prompt 增强，origin 标签",
+  "expect": "漏检在 specify 阶段暴露，不拖到 code",
+  "after": "W2b1-02"
+ },
+ {
+  "date": "2026-12-24",
+  "link": "ledger",
+  "problem": "slice→EARS 靠文件名猜，口径漂移",
+  "fix": "ears_files 账本 + 启动校验 (99719f7)",
+  "expect": "问题规模口径可信，min/rule 可横比",
+  "after": "W2b1-02"
+ },
+ {
+  "date": "2026-12-25",
+  "link": "gate",
+  "problem": "sbt-protoc 1.0.6 FIFO 死锁，tier2 gate 卡 30 分钟",
+  "fix": "升级 sbt-protoc（修复中）",
+  "expect": "cycle↓，harden 不再多烧半小时",
+  "after": "W2b1-03"
+ },
+ {
+  "date": "2026-12-25",
+  "link": "gate",
+  "problem": "magic number / hard code 字符串 / 错误码散落无人拦",
+  "fix": "搬 metarch 脚手架检查套件（已提需求）",
+  "expect": "良率↑，reviewer 少抓低级问题",
+  "after": "W2b1-03"
+ }
+]

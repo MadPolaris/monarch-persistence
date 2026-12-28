@@ -5,3 +5,10 @@ project/project/
 .idea/
 .DS_Store
 *.log
+.pipeline/runtime/
+.pipeline/logs/
+.pipeline/round_feedback/
+.pipeline/feedback.md
+.pipeline/slice_packet.md
+__pycache__/
+*.pyc
