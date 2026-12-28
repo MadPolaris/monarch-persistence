@@ -955,7 +955,7 @@
       "harden"
     ],
     "title": "Read-Side Projection & REST/SSE Exposure for Area Maintenance State & safeForPatch",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b3-01"
     ],
@@ -998,13 +998,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_retro",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b3-02_ring5_attribution.md",
     "round_feedback_count": 2,
     "last_commit": "de46c06",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-28T10:39:00+00:00",
+        "gate": "ring5_retro",
+        "note": "W2b3-02 approved by Barry (de46c06 / b29e4e8: Fresh R2 APPROVE/0, --tier2 GATE PASSED 334/334 tests+PG16+MiMa, 96.03%/92.36% cov, max CCN=10/CRAP=10.50, 317/364=87.09% mutation kill rate, R-32 /learn persisted)"
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   },
