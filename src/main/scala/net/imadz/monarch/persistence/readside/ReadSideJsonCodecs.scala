@@ -114,16 +114,26 @@ private[readside] object ReadSideJsonCodecs {
       ReadSideConstants.ValidBarrierPhases.contains(b.phase)
     )
 
-  implicit val equipmentUnitRowFormat: Format[EquipmentUnitRow] =
-    validatedFormat(Json.format[EquipmentUnitRow], ReadSideMessages.MsgInvalidExecutionState)(u =>
+  implicit val equipmentUnitRowFormat: Format[EquipmentUnitRow] = {
+    val base = Json.format[EquipmentUnitRow]
+    val stateChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidExecutionState))(u =>
       ReadSideConstants.ValidExecutionStates.contains(u.executionState) &&
         ReadSideConstants.ValidOccupancyPhases.contains(u.occupancyPhase)
     )
+    val capChecked = stateChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidEquipmentCapabilities))(u =>
+      u.capabilities.forall(ReadSideConstants.ValidLifecycleCapabilities.contains) &&
+        u.capabilities.distinct.size == u.capabilities.size
+    )
+    Format(capChecked, base)
+  }
 
   // --- 4. Core View Macro Formats (<= 22 fields direct; > 22 fields via compact sub-records + Json.format) ---
 
   implicit val controlPlaneViewFormat: OFormat[ControlPlaneView] = Json.format[ControlPlaneView]
-  implicit val equipmentAreaViewFormat: OFormat[EquipmentAreaView] = Json.format[EquipmentAreaView]
+  implicit val equipmentAreaViewFormat: Format[EquipmentAreaView] =
+    validatedFormat(Json.format[EquipmentAreaView], ReadSideMessages.MsgInvalidMaintenanceMode)(a =>
+      ReadSideConstants.ValidMaintenanceModes.contains(a.maintenanceMode)
+    )
   implicit val timelineViewFormat: OFormat[TimelineView] = Json.format[TimelineView]
   implicit val splitMergeEdgeFormat: OFormat[SplitMergeEdge] = Json.format[SplitMergeEdge]
 

@@ -3,7 +3,7 @@ package net.imadz.monarch.persistence.readside
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.equipment.EquipmentManagerEvent
 
-/** Pure fail-closed precondition validator for all 7 canonical `EquipmentManagerEvent` variants (`R-21` / `R-22`). */
+/** Pure fail-closed precondition validator for all 9 canonical `EquipmentManagerEvent` variants (`R-21` / `R-22`). */
 private[readside] object AreaReadSideValidator {
 
   def validate(
@@ -12,7 +12,7 @@ private[readside] object AreaReadSideValidator {
       areaId: AreaId,
       event: EquipmentManagerEvent
   ): Either[RejectCode, Unit] =
-    if (areaId.value != envelope.aggregateId) {
+    if (areaId.value != envelope.aggregateId || !hasValidMaintenanceAudit(envelope, event)) {
       Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidEnvelopeIdentity))
     } else if (!targetExists(state, areaId, event)) {
       Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionTargetEntryNotFound))
@@ -23,6 +23,21 @@ private[readside] object AreaReadSideValidator {
     } else {
       validateQuantities(event)
     }
+
+  private def hasValidMaintenanceAudit(envelope: ProjectionEnvelope, event: EquipmentManagerEvent): Boolean =
+    event match {
+      case ev: EquipmentManagerEvent.AreaMaintenanceDrainStarted =>
+        matchesAudit(envelope, ev.operatorId, ev.reason)
+      case ev: EquipmentManagerEvent.AreaMaintenanceResumed =>
+        matchesAudit(envelope, ev.operatorId, ev.reason)
+      case _ => true
+    }
+
+  private def matchesAudit(envelope: ProjectionEnvelope, operatorId: String, reason: String): Boolean =
+    operatorId.trim.nonEmpty &&
+      reason.trim.nonEmpty &&
+      envelope.operatorId.contains(operatorId) &&
+      envelope.reason.contains(reason)
 
   private def targetExists(
       state: ReadSideProjectionState,

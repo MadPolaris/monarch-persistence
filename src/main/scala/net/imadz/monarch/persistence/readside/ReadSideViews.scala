@@ -313,7 +313,8 @@ final case class EquipmentUnitRow(
     verificationReason: Option[String],
     keepAliveAlert: Boolean,
     pendingOutboxCount: Int,
-    lastProvenanceAnchor: Option[ProvenanceAnchorDto]
+    lastProvenanceAnchor: Option[ProvenanceAnchorDto],
+    capabilities: Vector[String] = Vector.empty
 )
 
 /** Read table 4 (`EquipmentAreaView`, P0 §4.2.4 + Must-Fix 3 & WAIT RATE formula). */
@@ -330,7 +331,11 @@ final case class EquipmentAreaView(
     queuedBatches: Vector[AreaQueuedBatchRow],
     units: Vector[EquipmentUnitRow],
     updatedAtMillis: Long,
-    lastGlobalSeq: Long
+    lastGlobalSeq: Long,
+    maintenanceMode: String = ReadSideConstants.MaintenanceNormal,
+    maintenanceOperatorId: Option[String] = None,
+    maintenanceReason: Option[String] = None,
+    maintenanceUpdatedAtMillis: Option[Long] = None
 ) {
   def waitRatePct: Int =
     if (allocatedItems == 0L) 0
@@ -347,6 +352,9 @@ final case class EquipmentAreaView(
 
   def alertUnits: Int =
     units.count(u => u.heartbeatLost || u.verificationRequired || u.keepAliveAlert)
+
+  def safeForPatch: Boolean =
+    maintenanceMode == ReadSideConstants.MaintenanceDraining && allocatedItems == 0L && busyUnits == 0
 }
 
 /** Read table 5 (`TimelineView`, P0 §4.3.5). */

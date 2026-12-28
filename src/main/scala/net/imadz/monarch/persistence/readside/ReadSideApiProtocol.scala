@@ -446,6 +446,7 @@ final case class AreaDetailResponse(
     busyUnits: Int,
     alertUnits: Int,
     waitRatePct: Int,
+    safeForPatch: Boolean,
     units: Vector[EquipmentUnitRow],
     queuedBatches: Vector[AreaQueuedBatchRow],
     limit: Int,

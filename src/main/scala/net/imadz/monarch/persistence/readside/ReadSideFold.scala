@@ -74,7 +74,7 @@ object RebuildAction {
   final case class Complete(replayVerified: Boolean) extends RebuildAction
 }
 
-/** Pure 63-event projection coordinator & Statechart ADT kernel (`R-21` / `R-22`, <= 600 LOC, zero untyped JSON DOM,
+/** Pure 65-event projection coordinator & Statechart ADT kernel (`R-21` / `R-22`, <= 600 LOC, zero untyped JSON DOM,
   * zero mirror events). Dispatches exhaustively on `JournalEventPayload` wrapping the 5 canonical Protobuf-persisted
   * write-side Event ADTs (`WorkOrderEvent`, `LotEvent`, `EquipmentManagerEvent`, `EquipmentHostEvent`,
   * `ControlPlaneEvent`) to dedicated per-aggregate folders and halts fail-closed on `JournalEventPayload.Unknown`.
@@ -82,7 +82,7 @@ object RebuildAction {
 object ReadSideFold {
   private val ProjectionPhaseTarget: String = "projectionPhase"
 
-  /** Canonical 63 P0 §2 event types covered exhaustively by `JournalEventPayload` (compile-time verified). */
+  /** Canonical 65 P0 §2 event types covered exhaustively by `JournalEventPayload` (compile-time verified). */
   val RegisteredFoldEventTypes: Set[String] = P0EventRegistry.ByEventType.keySet
 
   /** Registers an explicit configured `Capacity` for an `EquipmentAreaView` (§9.3: zero invented defaults). */
@@ -126,6 +126,67 @@ object ReadSideFold {
         )
         state.copy(areas = state.areas.updated(areaId, created))
     }
+
+  /** Registers configured `LifecycleCommandKind` capabilities for an `EquipmentUnitRow` (§9.3: zero invented defaults).
+    * Preserves live execution/occupancy/epoch state when the unit already exists.
+    */
+  def seedUnitCapabilities(
+      state: ReadSideProjectionState,
+      areaId: AreaId,
+      equipmentId: EquipmentId,
+      capabilities: Set[LifecycleCommandKind],
+      atMillis: Long
+  ): ReadSideProjectionState = {
+    val canonical = capabilities.toVector.map(_.toString).sorted
+    val area = state.areas.get(areaId) match {
+      case Some(existing) => existing
+      case None =>
+        EquipmentAreaView(
+          areaId = areaId,
+          maxItems = 0L,
+          maxBytes = 0L,
+          maxBatchItems = 0L,
+          maxConcurrentBatches = 0,
+          allocatedItems = 0L,
+          queuedItems = 0L,
+          inFlightItems = 0L,
+          usedBytes = 0L,
+          queuedBatches = Vector.empty,
+          units = Vector.empty,
+          updatedAtMillis = atMillis,
+          lastGlobalSeq = state.lastGlobalSeq
+        )
+    }
+    area.units.find(_.equipmentId == equipmentId) match {
+      case Some(u) if u.capabilities == canonical => state
+      case Some(u) =>
+        val updatedUnits =
+          area.units.map(row => if (row.equipmentId == equipmentId) u.copy(capabilities = canonical) else row)
+        state.copy(areas = state.areas.updated(areaId, area.copy(units = updatedUnits, updatedAtMillis = atMillis)))
+      case None =>
+        val createdUnit = EquipmentUnitRow(
+          equipmentId = equipmentId,
+          areaId = areaId,
+          executionState = ReadSideConstants.ExecIdle,
+          occupancyPhase = ReadSideConstants.OccAvailable,
+          activeAreaBatchId = None,
+          taskRunEpoch = 0L,
+          transitionEpoch = 0L,
+          externalTicketRef = None,
+          heartbeatLost = false,
+          heartbeatLostReason = None,
+          verificationRequired = false,
+          verificationReason = None,
+          keepAliveAlert = false,
+          pendingOutboxCount = 0,
+          lastProvenanceAnchor = None,
+          capabilities = canonical
+        )
+        state.copy(areas =
+          state.areas.updated(areaId, area.copy(units = area.units :+ createdUnit, updatedAtMillis = atMillis))
+        )
+    }
+  }
 
   /** Ingests one typed `ProjectionEnvelope` with strict contiguous `globalSeq == lastGlobalSeq + 1` semantics (locked
     * EARS contract).

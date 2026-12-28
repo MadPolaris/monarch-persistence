@@ -86,6 +86,9 @@ object ReadSideConstants {
   val OccStoppedAwaitingUnload: String = "StoppedAwaitingUnload"
   val OccPostConditioning: String = "PostConditioning"
 
+  val MaintenanceNormal: String = "Normal"
+  val MaintenanceDraining: String = "Draining"
+
   val BranchStatusActive: String = "Active"
   val BranchStatusWaitingJoin: String = "WaitingJoin"
   val BranchStatusHeld: String = "Held"
@@ -143,6 +146,12 @@ object ReadSideConstants {
 
   val ValidOccupancyPhases: Set[String] =
     Set(OccAvailable, OccOccupied, OccStoppedAwaitingUnload, OccPostConditioning)
+
+  val ValidMaintenanceModes: Set[String] =
+    Set(MaintenanceNormal, MaintenanceDraining)
+
+  val ValidLifecycleCapabilities: Set[String] =
+    LifecycleCommandKind.all.map(_.toString)
 
   val ValidBarrierPhases: Set[String] =
     Set(BarrierPhaseActive, BarrierPhaseStuck, BarrierPhaseEscalated)

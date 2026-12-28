@@ -69,6 +69,11 @@ final class MonarchReadSideHandle(
   */
 object MonarchReadSideBootstrap {
 
+  private final case class TopologySeed(
+      areaCapacities: Map[AreaId, Capacity],
+      unitCapabilities: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]]
+  )
+
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val DefaultQueryPoolMaxSize: Int = 8
   private val DefaultCloseTimeoutMillis: Long = 10000L
@@ -93,7 +98,8 @@ object MonarchReadSideBootstrap {
       fdcSampler: FdcProgressSampler = HeartbeatOnlyFdcSampler,
       journalHeadProvider: Option[JournalHeadSeqProvider] = None,
       autoCreateTables: Boolean = false,
-      clockMillis: () => Long = () => System.currentTimeMillis()
+      clockMillis: () => Long = () => System.currentTimeMillis(),
+      configuredUnitCapabilities: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]] = Map.empty
   ): Either[RejectCode, MonarchReadSideHandle] =
     assembleAndStart(
       system = system,
@@ -104,7 +110,7 @@ object MonarchReadSideBootstrap {
       authenticator = authenticator,
       tag = tag,
       projectionName = projectionName,
-      configuredAreaCapacities = configuredAreaCapacities,
+      topologySeed = TopologySeed(configuredAreaCapacities, configuredUnitCapabilities),
       fdcSampler = fdcSampler,
       journalHeadProvider = journalHeadProvider,
       autoCreateTables = autoCreateTables,
@@ -131,7 +137,8 @@ object MonarchReadSideBootstrap {
       fdcSampler: FdcProgressSampler = HeartbeatOnlyFdcSampler,
       journalHeadProvider: Option[JournalHeadSeqProvider] = None,
       autoCreateTables: Boolean = false,
-      clockMillis: () => Long = () => System.currentTimeMillis()
+      clockMillis: () => Long = () => System.currentTimeMillis(),
+      configuredUnitCapabilities: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]] = Map.empty
   ): Either[RejectCode, MonarchReadSideHandle] =
     for {
       _ <- validatePoolSize(queryPoolMaxSize)
@@ -157,7 +164,7 @@ object MonarchReadSideBootstrap {
         authenticator = authenticator,
         tag = tag,
         projectionName = projectionName,
-        configuredAreaCapacities = configuredAreaCapacities,
+        topologySeed = TopologySeed(configuredAreaCapacities, configuredUnitCapabilities),
         fdcSampler = fdcSampler,
         journalHeadProvider = journalHeadProvider,
         autoCreateTables = autoCreateTables,
@@ -182,7 +189,7 @@ object MonarchReadSideBootstrap {
       authenticator: ReadSideAuthenticator,
       tag: String,
       projectionName: String,
-      configuredAreaCapacities: Map[AreaId, Capacity],
+      topologySeed: TopologySeed,
       fdcSampler: FdcProgressSampler,
       journalHeadProvider: Option[JournalHeadSeqProvider],
       autoCreateTables: Boolean,
@@ -210,7 +217,7 @@ object MonarchReadSideBootstrap {
         authenticator = authenticator,
         tag = tag,
         projectionName = projectionName,
-        configuredAreaCapacities = configuredAreaCapacities,
+        topologySeed = topologySeed,
         fdcSampler = fdcSampler,
         journalHeadProvider = journalHeadProvider,
         closeOwnedPools = closeOwnedPools,
@@ -228,7 +235,7 @@ object MonarchReadSideBootstrap {
       authenticator: ReadSideAuthenticator,
       tag: String,
       projectionName: String,
-      configuredAreaCapacities: Map[AreaId, Capacity],
+      topologySeed: TopologySeed,
       fdcSampler: FdcProgressSampler,
       journalHeadProvider: Option[JournalHeadSeqProvider],
       closeOwnedPools: () => Unit,
@@ -264,7 +271,7 @@ object MonarchReadSideBootstrap {
           server = startedServer,
           tag = tag,
           projectionName = projectionName,
-          configuredAreaCapacities = configuredAreaCapacities,
+          topologySeed = topologySeed,
           cleanupOnce = cleanupOnce
         )
         Right(
@@ -310,7 +317,7 @@ object MonarchReadSideBootstrap {
       server: ReadSideServer,
       tag: String,
       projectionName: String,
-      configuredAreaCapacities: Map[AreaId, Capacity],
+      topologySeed: TopologySeed,
       cleanupOnce: () => Unit
   ): Option[ActorRef[ReadSideSupervisorCommand]] =
     recovered.lifecycle match {
@@ -326,7 +333,7 @@ object MonarchReadSideBootstrap {
           server = server,
           tag = tag,
           projectionName = projectionName,
-          configuredAreaCapacities = configuredAreaCapacities,
+          topologySeed = topologySeed,
           cleanupOnce = cleanupOnce
         )
         val actorName = s"monarch-readside-sup-${UUID.randomUUID().toString}"
@@ -344,7 +351,7 @@ object MonarchReadSideBootstrap {
       server: ReadSideServer,
       tag: String,
       projectionName: String,
-      configuredAreaCapacities: Map[AreaId, Capacity],
+      topologySeed: TopologySeed,
       cleanupOnce: () => Unit
   ): Behavior[ReadSideSupervisorCommand] =
     Behaviors.setup { ctx =>
@@ -357,9 +364,10 @@ object MonarchReadSideBootstrap {
         store = projectionStore,
         tag = tag,
         projectionName = projectionName,
-        configuredAreaCapacities = configuredAreaCapacities,
+        configuredAreaCapacities = topologySeed.areaCapacities,
         afterCommit = Some(postCommitHook),
-        onHalted = Some(haltHook)
+        onHalted = Some(haltHook),
+        configuredUnitCapabilities = topologySeed.unitCapabilities
       )
       val child = ctx.spawn(ProjectionBehavior(projection), "monarch-readside-projection")
       ctx.watch(child)

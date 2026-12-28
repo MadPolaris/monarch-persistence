@@ -12,6 +12,8 @@ object ReadSideMessages {
   val MsgInvalidBarrierPhase: String = "invalid barrier phase"
   val MsgInvalidExecutionState: String = "invalid executionState"
   val MsgInvalidOccupancyPhase: String = "invalid occupancyPhase"
+  val MsgInvalidMaintenanceMode: String = "invalid maintenanceMode"
+  val MsgInvalidEquipmentCapabilities: String = "invalid equipment capabilities"
   val MsgInvalidWorkOrderPhase: String = "invalid workOrder phase"
   val MsgInvalidFeederBlockedBy: String = "invalid feederBlockedBy"
   val MsgInvalidLotPhase: String = "invalid lotPhase"
@@ -22,7 +24,7 @@ object ReadSideMessages {
   val FormulaSchemaVersionSupported: String =
     s"schemaVersion == ${ReadSideConstants.SupportedSchemaVersion}"
   val FormulaEventRegistered: String =
-    "eventType in P0EventRegistry (63 registered events)"
+    "eventType in P0EventRegistry (65 registered events)"
 
   // --- Invariant Formulas (I-1..I-10) ---
   val FormulaI1WoNonNegativeItems: String = "all WorkOrder item conservation counters >= 0"

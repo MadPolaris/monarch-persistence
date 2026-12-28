@@ -120,6 +120,7 @@ private[readside] final class ReadSideQueryHandler(
       busyUnits = area.busyUnits,
       alertUnits = area.alertUnits,
       waitRatePct = area.waitRatePct,
+      safeForPatch = area.safeForPatch,
       units = area.units.slice(offset, offset + limit),
       queuedBatches = area.queuedBatches.slice(offset, offset + limit),
       limit = limit,

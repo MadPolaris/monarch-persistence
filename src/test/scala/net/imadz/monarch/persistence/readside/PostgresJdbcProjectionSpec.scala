@@ -931,4 +931,173 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       projectionDs.close()
     }
   }
+
+  test(
+    "W2b3-02 PG 16 Area Maintenance & Unit Capabilities Projection: DrainArea -> safeForPatch -> ResumeArea + single-slot rebuild fidelity"
+  ) {
+    val jdbcUrl = createIsolatedDatabase("monarch_pg_maint_w2b3_02")
+    runPreProvisionMigrations(jdbcUrl)
+
+    val pgSettings = ReadSideProjectionSettings
+      .create(30, 50, 5000, 50, jdbcPoolMaxSize = 4, jdbcDialect = JdbcSqlDialect.Postgres)
+      .fold(e => fail(s"$e"), s => s)
+    val projectionDs = openPgPool(jdbcUrl, 4, "pg-maint-proj")
+    val queryDs = openPgPool(jdbcUrl, 4, "pg-maint-query")
+    val projStore =
+      JdbcReadSideStore.open(projectionDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), s => s)
+    val queryStore =
+      JdbcReadSideStore.open(queryDs, pgSettings, autoCreateTables = false).fold(e => fail(s"$e"), s => s)
+    val testKit = ActorTestKit("monarch-pg-maint-w2b3-02", buildPgAkkaConfig(jdbcUrl))
+    try {
+      val areaId = AreaId("area-pg-maint-1")
+      val eqId = EquipmentId("eq-pg-maint-1")
+      val woId = WorkOrderId("wo-pg-maint-1")
+      val lotId = LotId("lot-pg-maint-1")
+      val origLot = OriginalLotId("orig-pg-maint-1")
+      val pbId = ProcessBatchId("pb-pg-maint-1")
+      val cap = Capacity.create(100L, 16384L, 50L, 2).fold(e => fail(s"$e"), c => c)
+      val (_, pubEntry) = JcaAsymmetricProof.generateEcdsaP256("cp-pg-m", "k1").fold(e => fail(s"$e"), kp => kp)
+      val verifier = new KeyRingProofVerifier("cp-pg-m", Vector(pubEntry))
+      val mgrSettings = EquipmentManagerSettings
+        .create(cap, GroupingPolicy.WithinWorkOrder(), 0, 5.seconds, 5.seconds, 50, 2)
+        .fold(e => fail(s"$e"), s => s)
+      val mgr = testKit.spawn(
+        EquipmentManager[WholeBatchInput[String], String](
+          areaId,
+          mgrSettings,
+          verifier,
+          clock = () => Instant.ofEpochMilli(BaseTs + 200L)
+        )
+      )
+
+      val unitCaps: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]] = Map(
+        (areaId, eqId) -> Set[LifecycleCommandKind](
+          LifecycleCommandKind.Prepare,
+          LifecycleCommandKind.Start,
+          LifecycleCommandKind.Pause,
+          LifecycleCommandKind.Resume,
+          LifecycleCommandKind.Abort
+        )
+      )
+      val projection = MonarchJdbcProjection.exactlyOnce(
+        system = testKit.system,
+        dataSource = projectionDs,
+        store = projStore,
+        configuredAreaCapacities = Map(areaId -> cap),
+        configuredUnitCapabilities = unitCaps
+      )
+      val liveActor = testKit.spawn(ProjectionBehavior(projection), "pg-maint-live")
+
+      val regProbe = testKit.createTestProbe[Either[RejectCode, EquipmentManagerView]]()
+      val manifest = BatchManifest(pbId, origLot, lotId, 12L, 1200L, Vector.empty)
+      val pb = ProcessBatch[WholeBatchInput[String], String](
+        pbId,
+        woId,
+        origLot,
+        lotId,
+        areaId,
+        WholeBatchInput("pg", manifest)
+      )
+      mgr ! EquipmentManagerCommand.RegisterBatchCommand(
+        AreaBatchRegistration(pb, 512L, GroupKey("gk")),
+        eqId,
+        regProbe.ref
+      )
+      assert(regProbe.receiveMessage(10.seconds).map(_.usedItems) == Right(12L))
+
+      mgr ! EquipmentManagerCommand.DrainAreaCommand(
+        "op-pg-maint",
+        ControlPlaneRole.ControlOperator,
+        "pg-patch-start",
+        regProbe.ref
+      )
+      assert(regProbe.receiveMessage(10.seconds).map(_.maintenanceMode) == Right(AreaMaintenanceMode.Draining))
+
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          queryStore
+            .getEquipmentArea(areaId)
+            .fold(_ => false, _.exists(_.maintenanceMode == ReadSideConstants.MaintenanceDraining))
+        }
+      )
+      val drainingArea = queryStore.getEquipmentArea(areaId).fold(e => fail(s"$e"), _.getOrElse(fail("Missing area")))
+      assert(!drainingArea.safeForPatch)
+      assert(drainingArea.maintenanceOperatorId == Some("op-pg-maint"))
+      assert(drainingArea.maintenanceReason == Some("pg-patch-start"))
+      assert(
+        drainingArea.units.find(_.equipmentId == eqId).map(_.capabilities) == Some(
+          Vector("Abort", "Pause", "Prepare", "Resume", "Start")
+        )
+      )
+
+      // Drain remaining work -> safeForPatch becomes true on PG 16
+      val pullProbe = testKit.createTestProbe[Either[RejectCode, AreaPullResult]]()
+      mgr ! EquipmentManagerCommand.PullBatchCommand(eqId, grouped = false, customBuilder = None, pullProbe.ref)
+      val pulled = pullProbe.receiveMessage(10.seconds).fold(e => fail(s"$e"), p => p)
+      mgr ! EquipmentManagerCommand.ReleaseCapacityCommand(
+        pulled.equipmentAreaBatchId,
+        reconcileUnstarted = false,
+        regProbe.ref
+      )
+      assert(regProbe.receiveMessage(10.seconds).map(_.safeForPatch) == Right(true))
+
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          queryStore.getEquipmentArea(areaId).fold(_ => false, _.exists(_.safeForPatch))
+        }
+      )
+
+      // ResumeArea -> maintenanceMode returns to Normal on PG 16
+      mgr ! EquipmentManagerCommand.ResumeAreaCommand(
+        "op-pg-maint",
+        ControlPlaneRole.ControlOperator,
+        "pg-patch-done",
+        regProbe.ref
+      )
+      assert(regProbe.receiveMessage(10.seconds).map(_.maintenanceMode) == Right(AreaMaintenanceMode.Normal))
+
+      assert(
+        pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+          queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 5L)
+        }
+      )
+      val beforeRebuild = queryStore.loadState().fold(e => fail(s"$e"), s => s)
+      val resumedPg = beforeRebuild.areas(areaId)
+      assert(resumedPg.maintenanceMode == ReadSideConstants.MaintenanceNormal)
+      assert(resumedPg.maintenanceReason == Some("pg-patch-done"))
+      assert(!resumedPg.safeForPatch)
+      val pgMaintTimeline = beforeRebuild.timeline.filter(_.lane == TimelineLane.Control)
+      assert(
+        pgMaintTimeline.map(_.eventType) == Vector(
+          P0EventRegistry.AreaMaintenanceDrainStarted,
+          P0EventRegistry.AreaMaintenanceResumed
+        )
+      )
+      testKit.stop(liveActor)
+
+      // Single-slot rebuild on PG 16 reproduces identical maintenance state & capabilities
+      val _ = projStore.beginRebuild("op-pg-sre", "pg-maint-rebuild").fold(e => fail(s"$e"), s => s)
+      assert(
+        Await.result(MonarchJdbcProjection.clearStoppedOffset(testKit.system, projectionDs), 10.seconds) == akka.Done
+      )
+      val rebActor = testKit.spawn(ProjectionBehavior(projection), "pg-maint-rebuild")
+      try {
+        assert(
+          pollUntil(System.nanoTime() + 15.seconds.toNanos) {
+            queryStore.loadState().fold(_ => false, _.lastGlobalSeq == 5L)
+          }
+        )
+        assert(projStore.verifyRebuildState() == Right(true))
+        assert(projStore.completeRebuild(replayVerified = true).map(_.lifecycle) == Right(ProjectionLifecycle.Running))
+        val afterRebuild = queryStore.loadState().fold(e => fail(s"$e"), s => s)
+        assert(afterRebuild.areas(areaId) == resumedPg)
+      } finally testKit.stop(rebActor)
+    } finally {
+      testKit.shutdownTestKit()
+      queryStore.close()
+      projStore.close()
+      queryDs.close()
+      projectionDs.close()
+    }
+  }
 }

@@ -101,21 +101,31 @@ private[readside] object AreaReadSideFolder {
     case ev: EquipmentManagerEvent.AreaPrepareFailedAccounted => foldPrepareFailed(state, env, areaId, ev)
     case ev: EquipmentManagerEvent.AreaCapacityReleased => foldCapacityReleased(state, env, areaId, ev)
     case ev: EquipmentManagerEvent.AreaGenerationSynced => foldGenerationSynced(state, areaId, ev)
-    case _: EquipmentManagerEvent.AreaMaintenanceDrainStarted | _: EquipmentManagerEvent.AreaMaintenanceResumed =>
-      foldMaintenanceAudit(state, env, areaId)
+    case ev: EquipmentManagerEvent.AreaMaintenanceDrainStarted =>
+      foldMaintenance(state, env, areaId, ReadSideConstants.MaintenanceDraining, ev.operatorId, ev.reason)
+    case ev: EquipmentManagerEvent.AreaMaintenanceResumed =>
+      foldMaintenance(state, env, areaId, ReadSideConstants.MaintenanceNormal, ev.operatorId, ev.reason)
   }
 
-  private def foldMaintenanceAudit(
+  private def foldMaintenance(
       state: ReadSideProjectionState,
       env: ProjectionEnvelope,
-      areaId: AreaId
-  ): ReadSideProjectionState =
-    state.areas.get(areaId) match {
-      case None => state
-      case Some(existing) =>
-        val updated = existing.copy(updatedAtMillis = env.occurredAtMillis, lastGlobalSeq = env.globalSeq)
-        state.copy(areas = state.areas.updated(areaId, updated))
-    }
+      areaId: AreaId,
+      mode: String,
+      operatorId: String,
+      reason: String
+  ): ReadSideProjectionState = {
+    val area = getOrUnseededArea(state, areaId, env)
+    val updated = area.copy(
+      maintenanceMode = mode,
+      maintenanceOperatorId = Some(operatorId),
+      maintenanceReason = Some(reason),
+      maintenanceUpdatedAtMillis = Some(env.occurredAtMillis),
+      updatedAtMillis = env.occurredAtMillis,
+      lastGlobalSeq = env.globalSeq
+    )
+    state.copy(areas = state.areas.updated(areaId, updated))
+  }
 
   private def getOrUnseededArea(
       state: ReadSideProjectionState,

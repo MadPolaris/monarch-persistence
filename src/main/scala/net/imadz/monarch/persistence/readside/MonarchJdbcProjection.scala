@@ -130,7 +130,8 @@ final class MonarchJdbcProjectionHandler(
     configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
     afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None,
     afterCommit: Option[ProjectionEnvelope => Unit] = None,
-    onHalted: Option[RejectCode => Unit] = None
+    onHalted: Option[RejectCode => Unit] = None,
+    configuredUnitCapabilities: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]] = Map.empty
 ) extends JdbcHandler[EventEnvelope[AnyRef], MonarchJdbcSession] {
 
   private val AlreadyHaltedErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionHalted)
@@ -241,10 +242,14 @@ final class MonarchJdbcProjectionHandler(
   private def seedAreaCapacities(
       state: ReadSideProjectionState,
       atMillis: Long
-  ): ReadSideProjectionState =
-    configuredAreaCapacities.foldLeft(state) { case (acc, (areaId, cap)) =>
+  ): ReadSideProjectionState = {
+    val withAreas = configuredAreaCapacities.foldLeft(state) { case (acc, (areaId, cap)) =>
       ReadSideFold.seedAreaCapacity(acc, areaId, cap, atMillis)
     }
+    configuredUnitCapabilities.foldLeft(withAreas) { case (acc, ((areaId, eqId), caps)) =>
+      ReadSideFold.seedUnitCapabilities(acc, areaId, eqId, caps, atMillis)
+    }
+  }
 
   private def buildHaltedAuditState(
       prior: ReadSideProjectionState,
@@ -304,7 +309,8 @@ object MonarchJdbcProjection {
       configuredAreaCapacities: Map[AreaId, Capacity] = Map.empty,
       afterSaveInTx: Option[(Connection, ProjectionEnvelope) => Either[RejectCode, Unit]] = None,
       afterCommit: Option[ProjectionEnvelope => Unit] = None,
-      onHalted: Option[RejectCode => Unit] = None
+      onHalted: Option[RejectCode => Unit] = None,
+      configuredUnitCapabilities: Map[(AreaId, EquipmentId), Set[LifecycleCommandKind]] = Map.empty
   ): ExactlyOnceProjection[Offset, EventEnvelope[AnyRef]] = {
     val sourceProvider: SourceProvider[Offset, EventEnvelope[AnyRef]] =
       EventSourcedProvider.eventsByTag[AnyRef](
@@ -323,7 +329,8 @@ object MonarchJdbcProjection {
             configuredAreaCapacities,
             afterSaveInTx,
             afterCommit,
-            onHalted
+            onHalted,
+            configuredUnitCapabilities
           )
       )(system)
       .withRecoveryStrategy(HandlerRecoveryStrategy.fail)
