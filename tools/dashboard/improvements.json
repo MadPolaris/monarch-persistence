@@ -174,5 +174,13 @@
     "fix": "以 takeWhile(..., true) + finalize 替代 tap 互取消并补齐 monitorTransport.test.ts 回归探针；useMonitorSession 按 isLiveMode 严格启停 SSE 并打通真实 /control/* 与 /monitor/timeline?aggregateId 联调（203c543）；输出四层设备侧 EARS 核查报告（c03877e）留待独立切片从 Ring 0 补齐",
     "expect": "LIVE/REPLAY/Rebuilding 切换零串流、零吞帧，后续设备控制与区域维护切片严格从 Ring 0 EARS 契约起步",
     "after": "W2b2-04"
+  },
+  {
+    "date": "2026-12-27",
+    "link": "reviewer",
+    "problem": "W2b3-01 首轮审查揪出三类隐蔽缺陷：1) 控制面网关在校验目标 Area/Host 存在前先行签发 AreaOpsTokenScope 导致 404/Unavailable 污染 TokenIssuedAudit 与 tokenExpiryBounds；2) opsTokenTtl 缺少 AreaOpsTokenScope.HardMaxTtl 上限及亚毫秒截断校验；3) 维护 TCK 驱动按前态推算 SucceededEmpty 而非直查真实 Journal 事件",
+    "fix": "在 EquipmentControlGateway 增加 verifyTargetExists 并前置到 IssueTokenCommand 之前，统一先查 manager 再查 host；在 ControlPlaneHttpConfig 与 ControlPlaneEquipmentRoutes 双端强制 1ms <= opsTokenTtl <= HardMaxTtl；全部 7 份 Wave 2b3 锁定 TCK 驱动接入 PersistenceTestKit 真实 Journal 事件增量校验；拆分高分支方法将全量变更文件压至 CCN <= 10（c680d00）",
+    "expect": "零幽灵令牌审计与过期边界污染，TCK 驱动杜绝前态推断假绿，--tier2（487/487 单测+PG16+MiMa、96.82%/93.48% 覆盖率、345/400=86.25% 变异击杀）一次全绿",
+    "after": "W2b3-01"
   }
 ]

@@ -875,7 +875,7 @@
       "harden"
     ],
     "title": "Write-Side Area Planned Maintenance (DrainArea/ResumeArea + Protobuf) & ControlPlane Equipment Gateway (/control/areas/* + 7 Equipment TCK Drivers)",
-    "status": "pending",
+    "status": "awaiting_ring5_review",
     "depends_on": [
       "W2b3-00"
     ],
@@ -914,18 +914,25 @@
       "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerState.scala",
       "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManager.scala",
       "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManagerSerializer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/EquipmentControlGateway.scala",
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneEquipmentRoutes.scala",
       "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpRoutes.scala",
       "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpJsonCodecs.scala",
-      "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentWave2b3ContractTckDriversSpec.scala"
+      "src/main/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneHttpServer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/equipment/EquipmentWave2b3ContractTckDriversSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/controlplane/ControlPlaneEquipmentRoutesSpec.scala"
     ],
     "ears_focus": "Persist AreaMaintenanceDrainStarted & AreaMaintenanceResumed in Protobuf; enforce AREA_MAINTENANCE_DRAINING in RegisterBatch while allowing PullBatch drain; wire ControlPlane EquipmentControlGateway (/control/areas/{id}/{drain|resume} and /control/areas/{id}/equipment/{id}/{pause|resume|graceful-stop|abort|resolve-verification}) issuing short-TTL AreaOpsTokenScope (or task-scoped LotTokenScope for Resume) internally with zero raw token exposure; wire all 7 EquipmentHost/EquipmentManager locked TCK drivers.",
-    "slice_start_sha": null,
-    "completed_stages": [],
+    "slice_start_sha": "52f6ca0",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
     "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "pending_human_gate": "ring5_retro",
+    "retro_report": ".pipeline/retro/W2b3-01_ring5_attribution.md",
+    "round_feedback_count": 2,
+    "last_commit": "c680d00",
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},
