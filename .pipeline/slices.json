@@ -1025,7 +1025,7 @@
       "harden"
     ],
     "title": "Monitor UI Area Maintenance & Single-Equipment Lifecycle Control Panel + Playwright & Live Walkthrough",
-    "status": "awaiting_ring5_review",
+    "status": "done",
     "depends_on": [
       "W2b3-02"
     ],
@@ -1061,13 +1061,21 @@
       "code",
       "harden"
     ],
-    "approved_gates": [],
-    "pending_human_gate": "ring5_retro",
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
     "retro_report": ".pipeline/retro/W2b3-03_ring5_attribution.md",
     "round_feedback_count": 2,
     "last_commit": "1c858b0",
     "blocked_reason": null,
-    "human_signoff_log": [],
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-28T15:01:00+00:00",
+        "gate": "ring5_retro",
+        "note": "W2b3-03 approved by Barry after Bank 6-Area live Play/ControlPlane/Chromium walkthrough (1c858b0 / f6dafec: Fresh R2 APPROVE/0, --tier2 GATE PASSED 48/48 locked TCKs wired=48 with zero deferred, 66/66 MonitorUi TCKs, 372/372 readside+PG16+MiMa, 96.03%/92.36% cov, Vitest 29/29, Playwright 2/2; spatial buffer & extension ergonomics pre-study logged to knowledge_base/monarch/spatial_buffer_and_ergonomics_gap_audit_2026_12_28.md); Wave 2b3 closed."
+      }
+    ],
     "worker_sessions": {},
     "worker_session_usage": {}
   }
