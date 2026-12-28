@@ -182,5 +182,13 @@
     "fix": "在 EquipmentControlGateway 增加 verifyTargetExists 并前置到 IssueTokenCommand 之前，统一先查 manager 再查 host；在 ControlPlaneHttpConfig 与 ControlPlaneEquipmentRoutes 双端强制 1ms <= opsTokenTtl <= HardMaxTtl；全部 7 份 Wave 2b3 锁定 TCK 驱动接入 PersistenceTestKit 真实 Journal 事件增量校验；拆分高分支方法将全量变更文件压至 CCN <= 10（c680d00）",
     "expect": "零幽灵令牌审计与过期边界污染，TCK 驱动杜绝前态推断假绿，--tier2（487/487 单测+PG16+MiMa、96.82%/93.48% 覆盖率、345/400=86.25% 变异击杀）一次全绿",
     "after": "W2b3-01"
+  },
+  {
+    "date": "2026-12-28",
+    "link": "reviewer",
+    "problem": "W2b3-02 首轮审查发现两类读侧边界缺口：1) EquipmentUnitRow JSON 编解码接受重复 capabilities（如 [\"Pause\",\"Pause\"]）且遗留未用错误常量；2) AreaReadSideValidator 未核对维护事件的 envelope.operatorId/reason 与事件体一致，存在 EquipmentAreaView 与 TimelineView 审计裂脑风险；且首轮变异测试 84.07% 差 4 个变异体未过 85%",
+    "fix": "在 ReadSideJsonCodecs 串联 distinct 去重校验并绑定 MsgInvalidEquipmentCapabilities；在 AreaReadSideValidator.matchesAudit 强制核对 envelope 与事件体 operatorId/reason 1:1 一致；补齐 ReadSideAreaMaintenanceProjectionSpec 的 13 项边界与告警析取断言（de46c06），Fresh R2 0 缺陷通过且 --tier2 变异击杀率升至 317/364=87.09%",
+    "expect": "杜绝读表与时间线审计裂脑及重复能力脏数据，ReadSideViews/JsonCodecs/ApiProtocol/ProjectionEnvelope 达到 100% 变异击杀率，真 PG 16 单槽重建零漂移",
+    "after": "W2b3-02"
   }
 ]

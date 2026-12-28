@@ -955,7 +955,7 @@
       "harden"
     ],
     "title": "Read-Side Projection & REST/SSE Exposure for Area Maintenance State & safeForPatch",
-    "status": "pending",
+    "status": "awaiting_ring5_review",
     "depends_on": [
       "W2b3-01"
     ],
@@ -978,19 +978,31 @@
     ],
     "ears_files": [],
     "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/readside/ProjectionEnvelope.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideMessages.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
-      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
       "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideJsonCodecs.scala",
-      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideHttpRoutes.scala"
+      "src/main/scala/net/imadz/monarch/persistence/readside/AreaReadSideValidator.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/AreaReadSideFolder.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/MonarchJdbcProjection.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/MonarchReadSideBootstrap.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideApiProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideQueryHandler.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/ReadSideAreaMaintenanceProjectionSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/readside/PostgresJdbcProjectionSpec.scala"
     ],
-    "ears_focus": "Fold AreaMaintenanceDrainStarted & AreaMaintenanceResumed into EquipmentAreaView (maintenanceMode, maintenanceOperatorId, maintenanceReason, maintenanceUpdatedAtMillis, safeForPatch) and TimelineView (CONTROL lane); expose cleanly in GET /monitor/areas, /monitor/snapshot, and SSE patches; verify on H2 + real PostgreSQL 16.",
-    "slice_start_sha": null,
-    "completed_stages": [],
+    "ears_focus": "Fold AreaMaintenanceDrainStarted & AreaMaintenanceResumed into EquipmentAreaView (maintenanceMode, maintenanceOperatorId, maintenanceReason, maintenanceUpdatedAtMillis, safeForPatch), seed EquipmentUnitRow.capabilities, and record TimelineView (CONTROL lane); expose cleanly in GET /monitor/areas/{id}, /monitor/snapshot, /monitor/timeline, and SSE patches; verify on H2 + real PostgreSQL 16.",
+    "slice_start_sha": "634a8ec",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
     "approved_gates": [],
-    "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "pending_human_gate": "ring5_retro",
+    "retro_report": ".pipeline/retro/W2b3-02_ring5_attribution.md",
+    "round_feedback_count": 2,
+    "last_commit": "de46c06",
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},
