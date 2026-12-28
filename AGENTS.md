@@ -72,4 +72,5 @@
 - **`R-29`**：嵌入式 Play 生产禁 `Environment.simple(`，须显式传 `this.getClass.getClassLoader` 给 `Environment` 与 `ConfigFactory.load`；路由守卫收敛重复哑布尔防等价变异。
 - **`R-30`**：前端 React+RxJS+TS 四层门禁（`tsconfig` 严苛 + `eslint --max-warnings 0` + `ts-hygiene-gate.mjs` + 44 探针）；按 `LIVE/REPLAY` 启停 SSE；RxJS 7 禁在 `tap` 同步触发上游 `takeUntil`（改 `takeWhile(..., true)` + `finalize`）。
 - **`R-31`**：控制面网关凡内部签发 `IssueTokenCommand`，须先校验网关可用性与目标 `(areaId, equipmentId)` 存在（先 Manager 后 Host）防 404/`Unavailable` 污染 `TokenIssuedAudit` 与 `tokenExpiryBounds`；`opsTokenTtl` 双端强校 `1ms <= ttl <= HardMaxTtl`；路径分段拒空/含 `/` 返 404，`/start` 禁令排在 RBAC 后；ES TCK 驱动须查 `PersistenceTestKit` 真实 Journal 增量判定 `SucceededEmpty`/`Emitted`；新 `*EarsContractSpec.scala` 先加入 `.scalafmt.conf` 排除再跑 `scalafmtAll`。
+- **`R-32`（读侧审计信封↔事件体防裂脑 + 集合语义编解码去重）**：凡同时写入物化读表与 `TimelineView` 的管控/审计事件，读侧校验器须强校非空且 `envelope.operatorId`/`reason` 与事件体 1:1 相等（违背拒 `PROJECTION_INVALID_ENVELOPE_IDENTITY`），杜绝读表与时间线审计裂脑；`play-json` 中具集合语义的枚举数组字段（如 `capabilities`）须经独立 `.filter(JsonValidationError(...))` 同时校成员合法性与 `distinct.size == size` 去重，且严禁遗留未引用错误常量。
 - **门禁优先原则（Harness Discipline）**：凡违例 ≥ 2 次的规则必须下沉 Tier-0 确定性传感器而非扩写散文，严禁复制冗余样板副本。
