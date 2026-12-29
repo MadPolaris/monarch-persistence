@@ -750,6 +750,84 @@ VERDICT: REJECT
             self.assertEqual(w_done[0]["usage"]["input_tokens"], 0, "rc=3 zero-turn crash must not inflate usage delta")
             self.assertEqual(w_done[1]["usage"]["input_tokens"], 120000)
 
+    def test_validate_ears_infra_and_cross_wave_partition(self) -> None:
+        """Ring 5 regression: infra slices allow empty ears_files and cross-wave EARS updates enforce specify<->impl parity without dragging unrelated old-wave files."""
+        with tempfile.TemporaryDirectory() as td:
+            specs = pathlib.Path(td) / "slice_specs"
+            (specs / "wave_2a1").mkdir(parents=True)
+            (specs / "wave_2b4").mkdir(parents=True)
+            (specs / "wave_2a1" / "host_depart.ears").write_text("# @req: REQ-5.1\n", encoding="utf-8")
+            (specs / "wave_2a1" / "host_unrelated.ears").write_text("# @req: REQ-5.1\n", encoding="utf-8")
+            (specs / "wave_2b4" / "custody_reserve.ears").write_text("# @req: REQ-5.1\n", encoding="utf-8")
+
+            with mock.patch.object(mp, "SLICE_SPECS_DIR", specs):
+                # 1. infra empty ears_files allowed; rules empty ears_files rejected
+                infra_errs = mp.validate_slice_ears_files(
+                    {"id": "W2b3-02", "slice_kind": "infra", "ears_files": []},
+                    require_tck_match=False,
+                )
+                self.assertEqual(infra_errs, [])
+                rules_errs = mp.validate_slice_ears_files(
+                    {"id": "W2b4-01a", "slice_kind": "rules", "ears_files": []},
+                    require_tck_match=False,
+                )
+                self.assertTrue(any("EARS_FILES_EMPTY" in e for e in rules_errs))
+
+                # 2. Clean cross-wave update passes without demanding wave_2a1/host_unrelated.ears
+                clean_slices = [
+                    {
+                        "id": "W2b4-00",
+                        "stages": ["specify"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears", "wave_2a1/host_depart.ears"],
+                    },
+                    {
+                        "id": "W2b4-01a",
+                        "stages": ["code", "harden"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears", "wave_2a1/host_depart.ears"],
+                    },
+                ]
+                errs, summaries = mp.validate_wave_ears_partition(clean_slices)
+                self.assertEqual(errs, [])
+                self.assertEqual(len(summaries), 1)
+                self.assertIn("1/1 .ears + 1 cross-wave", summaries[0])
+
+                # 3. Cross-wave file in specify but unassigned to any impl slice fails closed
+                missing_impl = [
+                    {
+                        "id": "W2b4-00",
+                        "stages": ["specify"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears", "wave_2a1/host_depart.ears"],
+                    },
+                    {
+                        "id": "W2b4-01a",
+                        "stages": ["code", "harden"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears"],
+                    },
+                ]
+                errs_missing, _ = mp.validate_wave_ears_partition(missing_impl)
+                self.assertTrue(any("CROSS_WAVE_EARS_UNASSIGNED" in e for e in errs_missing))
+
+                # 4. Cross-wave file claimed by two impl slices fails closed
+                overlap_impl = [
+                    {
+                        "id": "W2b4-00",
+                        "stages": ["specify"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears", "wave_2a1/host_depart.ears"],
+                    },
+                    {
+                        "id": "W2b4-01a",
+                        "stages": ["code", "harden"],
+                        "ears_files": ["wave_2b4/custody_reserve.ears", "wave_2a1/host_depart.ears"],
+                    },
+                    {
+                        "id": "W2b4-02",
+                        "stages": ["code", "harden"],
+                        "ears_files": ["wave_2a1/host_depart.ears"],
+                    },
+                ]
+                errs_overlap, _ = mp.validate_wave_ears_partition(overlap_impl)
+                self.assertTrue(any("CROSS_WAVE_EARS_OVERLAP" in e for e in errs_overlap))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

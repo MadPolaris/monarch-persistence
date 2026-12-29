@@ -998,7 +998,7 @@ def validate_slice_ears_files(
     slice_kind = slice_obj.get("slice_kind")
     ears_files = slice_obj.get("ears_files")
     errors: list[str] = []
-    if slice_kind == "e2e" and (not ears_files):
+    if slice_kind in ("e2e", "infra") and (not ears_files):
         return errors
     if not isinstance(ears_files, list) or len(ears_files) == 0:
         errors.append(f"[{sid}] EARS_FILES_EMPTY: slice must declare a non-empty 'ears_files' list in .pipeline/slices.json.")
@@ -1054,23 +1054,26 @@ def validate_slice_ears_files(
     return errors
 
 
+def _slice_primary_wave(slice_id: str) -> Optional[str]:
+    m = re.match(r"^W([0-9]+[a-z0-9]*)-", slice_id or "")
+    if not m:
+        return None
+    return f"wave_{m.group(1)}"
+
+
 def validate_wave_ears_partition(slices: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """Verify per-wave EARS partition completeness: union(non-specify slices) == all <wave>/*.ears (excl .zh.ears), zero overlap/omission."""
+    """Verify per-wave EARS partition completeness: union(non-specify slices) == all <wave>/*.ears (excl .zh.ears), zero overlap/omission, plus cross-wave updated slice parity."""
     errors: list[str] = []
     summaries: list[str] = []
 
-    waves: set[str] = set()
+    primary_waves: set[str] = set()
     for s in slices:
-        for rel in s.get("ears_files") or []:
-            parts = pathlib.Path(rel).parts
-            if len(parts) >= 2:
-                waves.add(parts[0])
+        pw = _slice_primary_wave(s.get("id", ""))
+        if pw and (SLICE_SPECS_DIR / pw).is_dir():
+            primary_waves.add(pw)
 
-    for wave in sorted(waves):
+    for wave in sorted(primary_waves):
         wave_dir = SLICE_SPECS_DIR / wave
-        if not wave_dir.is_dir():
-            errors.append(f"[{wave}] WAVE_DIR_MISSING: {wave_dir} does not exist.")
-            continue
         disk_set = {
             p.relative_to(SLICE_SPECS_DIR).as_posix()
             for p in sorted(wave_dir.glob("*.ears"))
@@ -1080,13 +1083,31 @@ def validate_wave_ears_partition(slices: list[dict[str, Any]]) -> tuple[list[str
         impl_owner: dict[str, str] = {}
         impl_slices_in_wave: list[str] = []
         spec_slices_in_wave: list[tuple[str, set[str]]] = []
+        cross_spec_files: set[str] = set()
+        cross_impl_owner: dict[str, str] = {}
 
         for s in slices:
             sid = s.get("id", "<unknown>")
-            ef_wave = [r for r in (s.get("ears_files") or []) if pathlib.Path(r).parts[:1] == (wave,)]
+            ef_all = list(s.get("ears_files") or [])
+            ef_wave = [r for r in ef_all if pathlib.Path(r).parts[:1] == (wave,)]
+            is_member = _slice_primary_wave(sid) == wave
+            stages = list(s.get("stages") or STAGES_ORDER)
+
+            if is_member:
+                ef_cross = [r for r in ef_all if pathlib.Path(r).parts[:1] != (wave,)]
+                if stages == ["specify"]:
+                    cross_spec_files.update(ef_cross)
+                else:
+                    for rel in ef_cross:
+                        if rel in cross_impl_owner:
+                            errors.append(
+                                f"[{wave}] CROSS_WAVE_EARS_OVERLAP: '{rel}' claimed by both {cross_impl_owner[rel]} and {sid}."
+                            )
+                        else:
+                            cross_impl_owner[rel] = sid
+
             if not ef_wave:
                 continue
-            stages = list(s.get("stages") or STAGES_ORDER)
             if stages == ["specify"]:
                 spec_slices_in_wave.append((sid, set(ef_wave)))
                 continue
@@ -1115,10 +1136,23 @@ def validate_wave_ears_partition(slices: list[dict[str, Any]]) -> tuple[list[str
             if spec_extra:
                 errors.append(f"[{wave}:{sid}] SPECIFY_SLICE_EXTRA: unknown {len(spec_extra)} file(s): {', '.join(spec_extra)}")
 
-        if not missing and not extra:
+        cross_impl_set = set(cross_impl_owner.keys())
+        cross_missing = sorted(cross_spec_files - cross_impl_set)
+        cross_extra = sorted(cross_impl_set - cross_spec_files)
+        if cross_missing:
+            errors.append(
+                f"[{wave}] CROSS_WAVE_EARS_UNASSIGNED: {len(cross_missing)} cross-wave file(s) in specify slice not assigned to any impl slice: {', '.join(cross_missing)}"
+            )
+        if cross_extra:
+            errors.append(
+                f"[{wave}] CROSS_WAVE_SPECIFY_MISSING: {len(cross_extra)} cross-wave file(s) in impl slice(s) omitted from specify slice: {', '.join(cross_extra)}"
+            )
+
+        if not missing and not extra and not cross_missing and not cross_extra:
+            cross_note = f" + {len(cross_spec_files)} cross-wave" if cross_spec_files else ""
             summaries.append(
-                f"{wave}: {len(impl_union)}/{len(disk_set)} .ears partitioned cleanly across {', '.join(impl_slices_in_wave)}"
-                + (f" (specify: {', '.join(f'{sid}({len(ss)})' for sid, ss in spec_slices_in_wave)})" if spec_slices_in_wave else "")
+                f"{wave}: {len(impl_union)}/{len(disk_set)} .ears{cross_note} partitioned cleanly across {', '.join(impl_slices_in_wave)}"
+                + (f" (specify: {', '.join(f'{sid}({len(ss) + len(cross_spec_files)})' for sid, ss in spec_slices_in_wave)})" if spec_slices_in_wave else "")
             )
 
     return errors, summaries
