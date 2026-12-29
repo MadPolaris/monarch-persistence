@@ -645,12 +645,17 @@ final class DeliveryTransferSpec extends AnyFunSuite with BeforeAndAfterAll {
       if (enterStage == DeliveryTransferStageNames.Depositing) {
         val _ = expectRight(send(ref, r => BeginDepositCommand(tId, CustodyKey("ckey-f"), r)))
       }
+      val expectedEpoch = if (enterStage == DeliveryTransferStageNames.Depositing) 3L else 2L
       val probe = testKit.createTestProbe[DeliveryTransferView]()
       var settledView: Option[DeliveryTransferView] = None
       probe.awaitAssert(
         {
           val v = query(ref)
-          assert(v.verificationStatus == TransferVerificationStatusNames.VerificationRequired && !v.driverHookActive)
+          assert(
+            v.verificationStatus == TransferVerificationStatusNames.VerificationRequired &&
+              !v.driverHookActive &&
+              v.attemptEpoch == expectedEpoch
+          )
           settledView = Some(v)
         },
         3.seconds
@@ -842,6 +847,7 @@ final class DeliveryTransferSpec extends AnyFunSuite with BeforeAndAfterAll {
       {
         val v = query(recRef)
         assert(v.verificationStatus == TransferVerificationStatusNames.VerificationRequired)
+        assert(v.attemptEpoch == 2L && !v.driverHookActive)
         assert(v.faultDetail.map(_.reason) == Some("sync-recovery-boom"))
       },
       3.seconds
@@ -910,6 +916,7 @@ final class DeliveryTransferSpec extends AnyFunSuite with BeforeAndAfterAll {
       {
         val v = query(acqRef)
         assert(v.verificationStatus == TransferVerificationStatusNames.VerificationRequired)
+        assert(v.attemptEpoch == 2L && !v.driverHookActive)
         assert(v.faultDetail.map(_.reason) == Some(DeliveryTransfer.AcquireTimeoutFaultReason))
       },
       3.seconds
@@ -956,6 +963,7 @@ final class DeliveryTransferSpec extends AnyFunSuite with BeforeAndAfterAll {
       {
         val v = query(depRef)
         assert(v.verificationStatus == TransferVerificationStatusNames.VerificationRequired)
+        assert(v.attemptEpoch == 3L && !v.driverHookActive)
         assert(v.faultDetail.map(_.reason) == Some(DeliveryTransfer.DepositTimeoutFaultReason))
       },
       3.seconds

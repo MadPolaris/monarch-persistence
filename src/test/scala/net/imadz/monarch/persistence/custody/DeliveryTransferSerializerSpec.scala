@@ -309,6 +309,72 @@ final class DeliveryTransferSerializerSpec extends AnyFunSuite {
     }
   }
 
+  test("event and state decoders accept exact lower-bound valid values (itemCount=1, amountMinor=0, divertCount=1)") {
+    val boundaryEvents: Vector[DeliveryTransferEvent] = Vector(
+      TransferPlanned(
+        transferId = transferId,
+        processBatchId = pbId,
+        workOrderId = woId,
+        lotId = lotId,
+        itemCount = 1L,
+        amountMinor = 0L,
+        sourceLocation = srcLoc,
+        destLocation = dstLoc1,
+        reservationId = resId1,
+        leaseExpiresAtMillis = 1L,
+        conveyanceUnitId = None,
+        atMillis = 0L
+      ),
+      TransferDivertedReservationBound(
+        transferId = transferId,
+        newDestLocation = dstLoc2,
+        newReservationId = resId2,
+        newLeaseExpiresAtMillis = 1L,
+        divertCount = 1L,
+        atMillis = 0L
+      )
+    )
+    boundaryEvents.foreach { ev =>
+      assert(roundTripEvent(ev) == ev)
+    }
+
+    val boundaryPlanInfo = TransferPlanInfo(
+      transferId = transferId,
+      processBatchId = pbId,
+      workOrderId = woId,
+      lotId = lotId,
+      itemCount = 1L,
+      amountMinor = 0L,
+      sourceLocation = srcLoc,
+      conveyanceUnitId = None,
+      plannedAtMillis = 0L
+    )
+    val boundaryRes = DestinationReservation(dstLoc2, resId2, 1L)
+    val boundaryStates: Vector[DeliveryTransferState] = Vector(
+      Planned(boundaryPlanInfo, boundaryRes, 0L),
+      InTransit(
+        boundaryPlanInfo,
+        TransferDestBinding.Reserved(boundaryRes),
+        TransferVerificationState.Clear,
+        1L,
+        1L,
+        1L
+      ),
+      Depositing(
+        boundaryPlanInfo,
+        boundaryRes,
+        custodyKey,
+        TransferVerificationState.Clear,
+        2L,
+        1L,
+        1L
+      )
+    )
+    boundaryStates.foreach { st =>
+      assert(roundTripState(st) == st)
+    }
+  }
+
   test("serializer rejects unknown manifests, unsupported classes, bad schema versions, and empty oneof") {
     intercept[IllegalArgumentException](serializer.manifest("unsupported-string"))
     intercept[IllegalArgumentException](serializer.toBinary("unsupported-string"))
@@ -606,6 +672,14 @@ final class DeliveryTransferSerializerSpec extends AnyFunSuite {
       transitResPo.copy(activeReservation =
         transitResPo.activeReservation.map(_.copy(leaseExpiresAtMillis = plannedAt - 1L))
       ),
+      transitResPo.copy(
+        divertCount = 1L,
+        activeReservation = transitResPo.activeReservation.map(_.copy(leaseExpiresAtMillis = 0L))
+      ),
+      transitResPo.copy(
+        divertCount = 1L,
+        activeReservation = transitResPo.activeReservation.map(_.copy(leaseExpiresAtMillis = -1L))
+      ),
       transitUnbPo.copy(activeReservation = Some(DestinationReservationPO(dstLoc1.value, "r", 10L))),
       transitUnbPo.copy(lastDestLocation = None),
       transitUnbPo.copy(lastDestLocation = Some("  ")),
@@ -620,6 +694,14 @@ final class DeliveryTransferSerializerSpec extends AnyFunSuite {
       depPo.copy(attemptEpoch = 1L),
       depPo.copy(activeReservation = depPo.activeReservation.map(_.copy(leaseExpiresAtMillis = plannedAt))),
       depPo.copy(activeReservation = depPo.activeReservation.map(_.copy(leaseExpiresAtMillis = plannedAt - 1L))),
+      depPo.copy(
+        divertCount = 1L,
+        activeReservation = depPo.activeReservation.map(_.copy(leaseExpiresAtMillis = 0L))
+      ),
+      depPo.copy(
+        divertCount = 1L,
+        activeReservation = depPo.activeReservation.map(_.copy(leaseExpiresAtMillis = -1L))
+      ),
       delPo.copy(destBinding = 2),
       delPo.copy(verificationStatus = 2),
       delPo.copy(divertCount = -1L),
