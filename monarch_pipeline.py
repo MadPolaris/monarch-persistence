@@ -1532,6 +1532,7 @@ def run_gate(
     profile_name: str = "",
     phase: str = "gate",
     attempt: int = 1,
+    run_id: Optional[str] = None,
 ) -> tuple[bool, str, float, str, dict[str, Any]]:
     """Run an authoritative gate command and record fail-closed per-step accounting.
 
@@ -1579,7 +1580,7 @@ def run_gate(
     is_monarch_gate_script = any(
         pathlib.Path(tok).name == "monarch-persistence-gate.sh" for tok in cmd[:2]
     )
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}"
+    run_id = run_id or (dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}")
     safe_slice = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(slice_obj.get("id", "unknown")))
     step_log_dir = GATE_STEPS_DIR / f"{run_id}_{safe_slice}_{stage_name}_{phase}_a{attempt}"
     tmp_steps_file: Optional[pathlib.Path] = None
@@ -2673,6 +2674,7 @@ def run_stage(
                 profile_name=profile_name,
                 phase="pre_gate_baseline",
                 attempt=0,
+                run_id=stage_run_id,
             )
             append_audit(
                 {
@@ -2943,6 +2945,7 @@ def run_stage(
                     profile_name=profile_name,
                     phase="gate",
                     attempt=attempt,
+                    run_id=stage_run_id,
                 )
                 append_audit(
                     {
@@ -3120,24 +3123,30 @@ def run_ring5_retrospective(
         else collect_cross_repo_diff(config, base_ref=base_sha)
     )
 
-    def _compact_feedback_items(items: list[dict[str, Any]], per_item_excerpt_cap: int = 2500) -> list[dict[str, Any]]:
+    def _compact_feedback_items(items: list[dict[str, Any]], per_item_excerpt_cap: int = 8000) -> list[dict[str, Any]]:
         compacted: list[dict[str, Any]] = []
         for item in items[-20:]:
             entry = dict(item)
             excerpt = entry.get("excerpt")
-            if isinstance(excerpt, str) and len(excerpt) > per_item_excerpt_cap:
-                entry["excerpt"] = (
-                    excerpt[: per_item_excerpt_cap // 2]
-                    + f"\n... [EXCERPT TRUNCATED: {len(excerpt)} chars -> {per_item_excerpt_cap}] ...\n"
-                    + excerpt[-(per_item_excerpt_cap // 2) :]
-                )
+            if isinstance(excerpt, str):
+                # R-37: Strip verbose File Audit Coverage markdown tables so Findings #1..#N are never truncated away
+                if entry.get("source") == "reviewer_reject" and len(excerpt) > per_item_excerpt_cap:
+                    kept_lines = [ln for ln in excerpt.splitlines() if not ln.lstrip().startswith("|")]
+                    excerpt = "\n".join(kept_lines)
+                if len(excerpt) > per_item_excerpt_cap:
+                    excerpt = (
+                        excerpt[: per_item_excerpt_cap // 2]
+                        + f"\n... [EXCERPT TRUNCATED: {len(excerpt)} chars -> {per_item_excerpt_cap}] ...\n"
+                        + excerpt[-(per_item_excerpt_cap // 2) :]
+                    )
+                entry["excerpt"] = excerpt
             compacted.append(entry)
         return compacted
 
     compact_fb = _compact_feedback_items(feedback_items)
     feedback_json = json.dumps(compact_fb, indent=2, ensure_ascii=False)
-    if len(feedback_json) > 36_000:
-        compact_fb = _compact_feedback_items(feedback_items, per_item_excerpt_cap=1000)
+    if len(feedback_json) > 48_000:
+        compact_fb = _compact_feedback_items(feedback_items, per_item_excerpt_cap=3000)
         feedback_json = json.dumps(compact_fb, indent=2, ensure_ascii=False)
     feedback_markdown = (
         feedback_json

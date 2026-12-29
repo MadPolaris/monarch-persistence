@@ -318,5 +318,45 @@
     "fix": "在 monarch_pipeline.py 审计写入入口为所有 worker 与 reviewer 事件强制补齐 run_id 字段",
     "expect": "ledger 跨重启轮次可审计性达 100%，自动化看板指标归因零手工拼接",
     "after": "W2b4-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "回填 W2b4-03 门禁硬化：Scoverage OOM 归零(2/2 --tier2 零 tool_fault)、R-35 单文件变异底线在 pre_gate_baseline 前置拦截 2 项缺陷促成 harden 审查 100%(1/1) 一次通过、--tier1 维持 100%(2/2, 均 4.74m) 已兑现；新暴露 W2b4-04 在 HostMaterialDepartedPO 将密封 ADT 拍平为 6 个可选字符串列+判别符，致 decodeHandoffRecord 滋生 10+ 交叉守卫并在 code Att1 漏测 3 处 requireAbsentOpt 与 R-35 下边界/对称负向探针(Finding #5 REJECT)",
+    "fix": "在 scripts/monarch-persistence-gate.sh 与 scripts/scala-hygiene-gate.mjs 增加 HYGIENE_PROTO_FLAT_DISCRIMINATOR_COLUMNS(强制多变体用 Protobuf oneof)、祖父大文件只降不增上限及 *SerializerSpec 下边界/空白负向静态探针，并在 AGENTS.md 与 monarch_guardrails_catalog.md 登记 R-37",
+    "expect": "yield(code reviewer approve率)↑（向 >=60% 收敛），消除序列化器交叉字段漏测与冗余变异体，cost(tok/rule)↓",
+    "after": "W2b4-04"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "specifier",
+    "problem": "W2b4-04 作为 Glue Slice 向既有聚合 EquipmentHost/EquipmentManager 新增 4 个拒码、8 个持久化 proto 字段及 CustodyHandoffProof/BatchDispatchComparator 接线，但跳过 specify 阶段仅复用旧 wave_2a1/equipment_host_material_departed.ears(knowledge_base/monarch 0 变更)，致新守卫无 EARS/Z3/锁定 TCK 覆盖，code Att1 发生 5 项 REJECT(2 code-defect + 3 test-gap, 耗 365.3k tok)",
+    "fix": "在 ../.agents/skills/ub-mode-workflow/SKILL.md、scripts/verify-p0-contract.mjs 与 ../knowledge_base/monarch/slice_specs/verify-slice-traceability.mjs 强制新增 *RejectCodes 或持久化事件字段的 Glue Slice 补齐增量 .ears、P0 契约字段登记与锁定 TCK，并在 ../metarch-truthsrc/lib/ears/ 支持同聚合增量切片合并校验",
+    "expect": "yield(code reviewer approve率)↑，消除 Glue Slice 规约盲区与 code-defect 逃逸，cost(tok/rule)↓",
+    "after": "W2b4-04"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "pipeline",
+    "problem": "回填 W2b4-03 pipeline 修复：worker rc=124 维持 0.0%(0/3) 且 rc=3 归零实现单次无人值守跑通(104.64m)已兑现，但 harden worker <=5m 目标未兑现——W2b4-04 harden Att1 仅产出 13.8k output tok(140.1k total)却耗时 17.61m(较 W2b4-03 的 14.06m 反升 +25.2%)，叠加上下游两次 --tier2(16.39m+15.68m)致 harden 占 52.06m(49.8%)，且修改 1222-LOC EquipmentHost.scala 放大了全文件变异耗时",
+    "fix": "在 monarch_pipeline.py 将 pre_gate_baseline 解析出的精确存活变异体列表与单文件 --targets 命令直接注入 harden worker 上下文，在 .pipeline/prompts/harden.md 硬禁 worker 内跑 --tier2/全量变异，并配合祖父大文件只降不增上限强制新校验逻辑拆入独立 <=300 LOC 纯模块",
+    "expect": "cycle(min/rule)↓（harden worker 由 17.6m 压至 <=5m，单轮总耗时由 105m 降至 <=75m）",
+    "after": "W2b4-04"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "ledger",
+    "problem": "回填 W2b4-03 ledger 修复：全量 10/10 审计行补齐 run_id 已 100% 兑现；新暴露 W2b4-04 code Att1 REJECT 的 22,696 字符评审报告写入 Feedback Ledger 时被机械头尾截断至 2,500 字符，完整丢失前 4 项缺陷正文(含全部 2 项 code-defect)，且 slices.json 的 round_feedback_count 仍为 0、gate 与 pipeline run_id 时间戳前缀未对齐",
+    "fix": "在 monarch_pipeline.py 改为按结构化 Finding 段落提取写入 Feedback Ledger(剥离长文件覆盖表、完整保留全部 Finding 标题/位置/根因)，同步修正 round_feedback_count 累加并将 PIPELINE_RUN_ID 透传至 scripts/monarch-persistence-gate.sh",
+    "expect": "Ring 5 归因缺陷原文覆盖率由 20%(1/5) 升至 100%，ledger 跨阶段指标一致性与自动复盘可信度↑",
+    "after": "W2b4-04"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "reviewer",
+    "problem": "回填 W2b4-03 审查改进：W2b4-04 code approve 率由 33.3%(1/3) 升至 50.0%(1/2) 首次达标、harden approve 率达 100%(1/1)、code 审查消耗由 897k 降至 729k tok(-18.7%) 且零 R-36 弱断言逃逸已兑现；但全轮审查仍占总 token 52.6%(955.9k/1.82M)，且 code Att2 复审 0 缺陷仍消耗 363.8k tok(几乎与首审 365.3k tok 持平)",
+    "fix": "在 .pipeline/prompts/code_reviewer.md 与 monarch_pipeline.py 为 attempt>=2 复审启用增量核验模式(聚焦 Att1 Findings 清单与 Att1->Att2 增量 diff，免重读已 PASS 的未改动大文件)，并对 0-finding harden 环节试点低成本路由阶梯",
+    "expect": "cost(tok/rule)↓（复审 token 下降 40%-50%，审查总占比由 52.6% 降至 <=38%），同时保持 yield >= 50%",
+    "after": "W2b4-04"
   }
 ]

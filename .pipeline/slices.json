@@ -1612,7 +1612,7 @@
       "harden"
     ],
     "title": "Slice 4 [Glue 1 · Equipment Boundary] EquipmentHost CustodyHandoffProof + EquipmentManager BatchDispatchComparator Pull + Write-Side Unload/AreaOutput/Direct-Transport Wiring",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-03"
     ],
@@ -1650,17 +1650,57 @@
       "src/test/scala/net/imadz/monarch/persistence/custody/EquipmentCustodyHandoffIntegrationSpec.scala"
     ],
     "ears_focus": "Glue EquipmentHost + EquipmentManager to CustodyPool & DeliveryTransfer: add fail-closed CustodyHandoffProof (ReservedDestination vs RBAC/operator-audited TerminalVerifiedExit, requireCustodyReservation=true default in prod) to ReportMaterialDeparted, carry active itemCount into HostActiveTaskContext (for UX-1), wire BatchDispatchComparator into EquipmentManager.PullBatch selection, wire EquipmentHostReportMaterialDepartedEarsContractSpec (all 8/8 Equipment TCKs wired), and prove GracefulStop unload -> CustodyPool, normal completion -> AreaOutput, and direct transport write-side loops.",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "4eb9f49",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-04_ring5_attribution.md",
+    "round_feedback_count": 1,
+    "last_commit": "25d9ef8",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-29T23:16:34.007787+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 approved: W2b4-04 EquipmentHost CustodyHandoffProof + EquipmentManager BatchDispatchComparator pull (86/88 TCKs, code 1/2, harden 1/1) + R-37 Feedback Ledger finding preservation & stage_run_id propagation landed"
+      }
+    ],
+    "worker_sessions": {
+      "code": "f6d81605-a8e8-4485-9b2f-0e354a2f6d94",
+      "harden": "4e6427f0-5441-4ff2-a387-2855fb83e961"
+    },
+    "worker_session_usage": {
+      "f57cb12e-dd89-460e-9bb7-a89622cd32bf": {
+        "input_tokens": 416836,
+        "output_tokens": 94900,
+        "thinking_tokens": 38804,
+        "cache_read_tokens": 13282894,
+        "total_tokens": 511736
+      },
+      "f6d81605-a8e8-4485-9b2f-0e354a2f6d94": {
+        "input_tokens": 176772,
+        "output_tokens": 32337,
+        "thinking_tokens": 11427,
+        "cache_read_tokens": 2559738,
+        "total_tokens": 209109
+      },
+      "4e6427f0-5441-4ff2-a387-2855fb83e961": {
+        "input_tokens": 126264,
+        "output_tokens": 13833,
+        "thinking_tokens": 7212,
+        "cache_read_tokens": 1758812,
+        "total_tokens": 140097
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
   },
   {
     "id": "W2b4-05",
