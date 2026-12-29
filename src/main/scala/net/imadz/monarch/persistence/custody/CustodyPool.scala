@@ -27,14 +27,26 @@ object CustodyPool {
   private final case class LeaseTimerKey(slotId: CustodySlotId)
   private final case class DwellTimerKey(slotId: CustodySlotId)
 
-  private val MaxTimerDelayMillis: Long = CustodyPoolCommandLogic.MaxFiniteDurationMillis
+  private[custody] val MaxTimerDelayMillis: Long = 1.day.toMillis
 
-  private def safeDelayMillis(targetAtMs: Long, nowMs: Long): Long =
+  private[custody] def safeDelayMillis(targetAtMs: Long, nowMs: Long): Long =
     if (targetAtMs <= nowMs) 1L
     else {
       val diff = targetAtMs - nowMs
-      if (diff <= 0L || diff > MaxTimerDelayMillis) MaxTimerDelayMillis else diff
+      if (diff < 0L || diff > MaxTimerDelayMillis) MaxTimerDelayMillis else diff
     }
+
+  private[custody] def dwellTargetAtMillis(
+      storedAtMillis: Long,
+      level: DwellAlertLevel,
+      settings: CustodyPoolSettings
+  ): Long = {
+    val targetMs =
+      if (level == DwellAlertLevel.None) settings.dwellWarningThreshold.toMillis
+      else settings.dwellEscalationThreshold.toMillis
+    if (storedAtMillis > Long.MaxValue - targetMs) Long.MaxValue
+    else storedAtMillis + targetMs
+  }
 
   def apply(
       poolId: CustodyPoolId,
@@ -92,16 +104,16 @@ object CustodyPool {
 
     def onRecoveryCompleted(state: CustodyPoolState): Unit = {
       lastComparisonRef.set(None)
-      reconcileAllTimers(state)
+      reconcileAfterDecision(state, None)
     }
 
     def handleCommand(state: CustodyPoolState, cmd: CustodyPoolCommand): PoolEffect = cmd match {
       case c: CustodyPoolLifecycleCommand =>
         val decision = CustodyPoolCommandLogic.decideLifecycle(entityPoolId, state, c, clock().toEpochMilli)
-        applyDecision(state, decision, lifecycleReplyTo(c))
+        applyDecision(state, decision, c.replyTo)
       case c: CustodyPoolSlotCommand =>
         val decision = CustodyPoolCommandLogic.decideSlot(entityPoolId, settings, state, c, clock().toEpochMilli)
-        applyDecision(state, decision, slotReplyTo(c))
+        applyDecision(state, decision, c.replyTo)
       case c: CustodyPoolQueryOrTimerCommand =>
         handleQueryOrTimer(state, c)
     }
@@ -114,7 +126,7 @@ object CustodyPool {
       case Left(err) =>
         Effect.reply(replyTo)(Left(err))
       case Right(NoOp(slotOpt)) =>
-        slotOpt.foreach(sId => reconcileSlotTimer(state, sId))
+        slotOpt.foreach(sId => reconcileAfterDecision(state, Some(sId)))
         Effect.reply(replyTo)(Right(viewOf(state)))
       case Right(Emit(event, slotOpt)) =>
         persistAndReconcile(event, slotOpt, replyTo)
@@ -126,10 +138,7 @@ object CustodyPool {
         replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
     ): PoolEffect =
       Effect.persist(event).thenReply(replyTo) { updated =>
-        slotToReconcile match {
-          case Some(sId) => reconcileSlotTimer(updated, sId)
-          case None => reconcileAllTimers(updated)
-        }
+        reconcileAfterDecision(updated, slotToReconcile)
         notifyCallbacks(event)
         Right(viewOf(updated))
       }
@@ -177,7 +186,7 @@ object CustodyPool {
                   nowMs
                 )
                 Effect.persist(ev).thenRun { updated =>
-                  reconcileSlotTimer(updated, tick.slotId)
+                  reconcileAfterDecision(updated, Some(tick.slotId))
                   callbacks.onReservationExpired(ev)
                 }
               }
@@ -198,14 +207,18 @@ object CustodyPool {
           op.ledger.entriesBySlot.get(tick.slotId) match {
             case Some(mat) if mat.baseEntry.entryId == tick.entryId =>
               val nowMs = clock().toEpochMilli
-              val storedAt = mat.baseEntry.storedAtMillis
-              val warnHit = nowMs >= storedAt && (nowMs - storedAt) >= settings.dwellWarningThreshold.toMillis
-              val escHit = nowMs >= storedAt && (nowMs - storedAt) >= settings.dwellEscalationThreshold.toMillis
-              CustodyPoolCommandLogic.nextDwellLevel(mat.dwellAlertLevel, warnHit, escHit) match {
+              val nextOpt = CustodyPoolCommandLogic.evaluateDwellNextLevel(
+                mat.dwellAlertLevel,
+                mat.baseEntry.storedAtMillis,
+                nowMs,
+                settings.dwellWarningThreshold.toMillis,
+                settings.dwellEscalationThreshold.toMillis
+              )
+              nextOpt match {
                 case Some(nextLvl) =>
                   val ev = CustodyDwellAlertEscalated(entityPoolId, tick.slotId, mat.baseEntry.entryId, nextLvl, nowMs)
                   Effect.persist(ev).thenRun { updated =>
-                    reconcileSlotTimer(updated, tick.slotId)
+                    reconcileAfterDecision(updated, Some(tick.slotId))
                     callbacks.onDwellAlertEscalated(ev)
                   }
                 case None =>
@@ -223,49 +236,47 @@ object CustodyPool {
           Effect.none
       }
 
-    private def reconcileAllTimers(state: CustodyPoolState): Unit = {
+    private def reconcileAfterDecision(state: CustodyPoolState, slotOpt: Option[CustodySlotId]): Unit =
+      state match {
+        case op: Operational =>
+          slotOpt match {
+            case Some(sId) => reconcileSlotTimer(op, sId)
+            case None => reconcileAllTimers(op)
+          }
+        case _: Uninitialized | _: Closed =>
+          timers.cancelAll()
+      }
+
+    private def reconcileAllTimers(op: Operational): Unit = {
       timers.cancelAll()
       if (autoArmTimers) {
-        state match {
-          case op: Operational =>
-            op.ledger.reservedBySlot.keys.foreach(sId => reconcileSlotTimer(op, sId))
-            op.ledger.entriesBySlot.keys.foreach(sId => reconcileSlotTimer(op, sId))
-          case _: Uninitialized | _: Closed => ()
-        }
+        op.ledger.reservedBySlot.keys.foreach(sId => reconcileSlotTimer(op, sId))
+        op.ledger.entriesBySlot.keys.foreach(sId => reconcileSlotTimer(op, sId))
       }
     }
 
-    private def reconcileSlotTimer(state: CustodyPoolState, slotId: CustodySlotId): Unit = {
+    private def reconcileSlotTimer(op: Operational, slotId: CustodySlotId): Unit = {
       timers.cancel(LeaseTimerKey(slotId))
       timers.cancel(DwellTimerKey(slotId))
       if (autoArmTimers) {
-        state match {
-          case op: Operational =>
-            val nowMs = clock().toEpochMilli
-            op.ledger.slotOf(slotId) match {
-              case Some(res: ReservedSlot) =>
-                val delayMs = safeDelayMillis(res.leaseExpiresAtMillis, nowMs)
-                timers.startSingleTimer(
-                  LeaseTimerKey(slotId),
-                  LeaseExpiryTimerTick(slotId, res.reservationId),
-                  delayMs.millis
-                )
-              case Some(mat: MaterialCustodyEntry) =>
-                if (mat.dwellTimerArmed) armDwellTimer(slotId, mat, nowMs)
-              case None => ()
-            }
-          case _: Uninitialized | _: Closed => ()
+        val nowMs = clock().toEpochMilli
+        op.ledger.slotOf(slotId) match {
+          case Some(res: ReservedSlot) =>
+            val delayMs = safeDelayMillis(res.leaseExpiresAtMillis, nowMs)
+            timers.startSingleTimer(
+              LeaseTimerKey(slotId),
+              LeaseExpiryTimerTick(slotId, res.reservationId),
+              delayMs.millis
+            )
+          case Some(mat: MaterialCustodyEntry) =>
+            if (mat.dwellTimerArmed) armDwellTimer(slotId, mat, nowMs)
+          case None => ()
         }
       }
     }
 
     private def armDwellTimer(slotId: CustodySlotId, mat: MaterialCustodyEntry, nowMs: Long): Unit = {
-      val targetMs =
-        if (mat.dwellAlertLevel == DwellAlertLevel.None) settings.dwellWarningThreshold.toMillis
-        else settings.dwellEscalationThreshold.toMillis
-      val targetAtMs =
-        if (mat.baseEntry.storedAtMillis > Long.MaxValue - targetMs) Long.MaxValue
-        else mat.baseEntry.storedAtMillis + targetMs
+      val targetAtMs = dwellTargetAtMillis(mat.baseEntry.storedAtMillis, mat.dwellAlertLevel, settings)
       val delayMs = safeDelayMillis(targetAtMs, nowMs)
       timers.startSingleTimer(
         DwellTimerKey(slotId),
@@ -273,28 +284,6 @@ object CustodyPool {
         delayMs.millis
       )
     }
-
-    private def lifecycleReplyTo(cmd: CustodyPoolLifecycleCommand): ActorRef[Either[RejectCode, CustodyPoolView]] =
-      cmd match {
-        case c: InitializePoolCommand => c.replyTo
-        case c: BeginDrainCommand => c.replyTo
-        case c: ResumePoolCommand => c.replyTo
-        case c: ClosePoolCommand => c.replyTo
-      }
-
-    private def slotReplyTo(cmd: CustodyPoolSlotCommand): ActorRef[Either[RejectCode, CustodyPoolView]] =
-      cmd match {
-        case c: ReserveSlotCommand => c.replyTo
-        case c: RenewReservationCommand => c.replyTo
-        case c: CancelReservationCommand => c.replyTo
-        case c: ExpireReservationCommand => c.replyTo
-        case c: ConfirmDepositCommand => c.replyTo
-        case c: WithdrawEntryCommand => c.replyTo
-        case c: LockEntryForReBatchCommand => c.replyTo
-        case c: ReleaseReBatchLockCommand => c.replyTo
-        case c: ConsumeLockedEntryForReBatchCommand => c.replyTo
-        case c: EscalateDwellAlertCommand => c.replyTo
-      }
 
     private def viewOf(state: CustodyPoolState): CustodyPoolView =
       state.toView(lastComparisonRef.get())

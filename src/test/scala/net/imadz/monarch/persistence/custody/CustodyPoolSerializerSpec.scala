@@ -256,8 +256,15 @@ final class CustodyPoolSerializerSpec extends AnyFunSuite {
 
     val cfg = CustodyPoolConfig(poolId, CustodyZoneKind.AreaOutput, Some(AreaId("area-out-11")), 12L, 240L, capsMap)
     val audit = CustodyPoolAudit("ops-audit-9", "steady-state", 1735250000L)
+    val sampleReserved2 = sampleReserved.copy(
+      slotId = CustodySlotId("slot-105"),
+      reservationId = CustodyReservationId("res-505"),
+      processBatchId = ProcessBatchId("pb-705"),
+      itemCount = 11L,
+      amountMinor = 21500L
+    )
     val ledger = CustodyPoolLedger(
-      reservedBySlot = Map(slot1 -> sampleReserved),
+      reservedBySlot = Map(slot1 -> sampleReserved, sampleReserved2.slotId -> sampleReserved2),
       entriesBySlot = Map(slot2 -> sampleOccupied, slot3 -> sampleLocked, slot4 -> sampleOccupiedNone)
     )
 
@@ -267,11 +274,17 @@ final class CustodyPoolSerializerSpec extends AnyFunSuite {
     val draining = Draining(cfg, ledger, audit.copy(reason = "draining-mode", updatedAtMillis = 1735260000L))
     assert(roundTripState(draining) == draining)
 
-    val closed = Closed(
+    val closedShared = Closed(
       cfg.copy(zoneKind = CustodyZoneKind.SharedStaging, boundAreaId = None),
       audit.copy(reason = "closed-ok", updatedAtMillis = 1735270000L)
     )
-    assert(roundTripState(closed) == closed)
+    assert(roundTripState(closedShared) == closedShared)
+
+    val closedBound = Closed(
+      cfg,
+      audit.copy(reason = "closed-bound", updatedAtMillis = 1735280000L)
+    )
+    assert(roundTripState(closedBound) == closedBound)
   }
 
   test(
@@ -636,5 +649,110 @@ final class CustodyPoolSerializerSpec extends AnyFunSuite {
       val snapshotBytes = baseActivePo.copy(audit = Some(badAudit)).toByteArray
       intercept[IllegalArgumentException](serializer.fromBinary(snapshotBytes, CustodyPoolSerializer.StateManifest))
     }
+
+    // Additional config, partition-cap, and overflow snapshot guards
+    val invalidConfigSnapshots: Vector[CustodyPoolStatePO] = Vector(
+      baseActivePo.copy(zoneKind = 1, boundAreaId = Some("   ")),
+      baseActivePo.copy(maxBatchSlots = 0L),
+      baseActivePo.copy(
+        maxBatchSlots = 5L,
+        maxTotalItems = 4L,
+        partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 2L, 4L))
+      ),
+      baseActivePo.copy(partitionCaps = Seq(CustodyPartitionCapPO("   ", 2L, 4L))),
+      baseActivePo.copy(partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 0L, 4L))),
+      baseActivePo.copy(partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 3L, 2L))),
+      baseActivePo.copy(partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 2L, 11L))),
+      baseActivePo.copy(
+        maxBatchSlots = 4L,
+        maxTotalItems = Long.MaxValue,
+        partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 4L, Long.MaxValue)),
+        reservedSlots = Seq(
+          resPo.copy(
+            slotId = slot1.value,
+            reservationId = resId1.value,
+            processBatchId = pb1.value,
+            itemCount = Long.MaxValue
+          ),
+          resPo.copy(slotId = slot2.value, reservationId = resId2.value, processBatchId = pb2.value, itemCount = 1L)
+        )
+      ),
+      baseActivePo.copy(
+        reservedSlots = Seq(
+          resPo.copy(
+            slotId = slot1.value,
+            reservationId = resId1.value,
+            processBatchId = pb1.value,
+            amountMinor = Long.MaxValue
+          ),
+          resPo.copy(slotId = slot2.value, reservationId = resId2.value, processBatchId = pb2.value, amountMinor = 1L)
+        )
+      ),
+      baseActivePo.copy(
+        maxBatchSlots = 1L,
+        maxTotalItems = 10L,
+        partitionCaps = Seq(
+          CustodyPartitionCapPO(partA.value, 1L, 10L),
+          CustodyPartitionCapPO(partB.value, 1L, 10L)
+        ),
+        reservedSlots = Seq(
+          resPo.copy(
+            slotId = slot1.value,
+            reservationId = resId1.value,
+            partitionId = partA.value,
+            processBatchId = pb1.value
+          )
+        ),
+        materialEntries = Seq(
+          matPo.copy(
+            slotId = slot2.value,
+            entryId = entryId1.value,
+            reservationId = resId2.value,
+            partitionId = partB.value,
+            processBatchId = pb2.value
+          )
+        )
+      ),
+      baseActivePo.copy(
+        maxBatchSlots = 4L,
+        maxTotalItems = 10L,
+        partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 1L, 10L)),
+        reservedSlots = Seq(
+          resPo.copy(slotId = slot1.value, reservationId = resId1.value, processBatchId = pb1.value),
+          resPo.copy(slotId = slot2.value, reservationId = resId2.value, processBatchId = pb2.value)
+        )
+      )
+    )
+    invalidConfigSnapshots.foreach { badSnap =>
+      intercept[IllegalArgumentException](
+        serializer.fromBinary(badSnap.toByteArray, CustodyPoolSerializer.StateManifest)
+      )
+    }
+
+    // Valid exact-boundary snapshots: min caps (1, 1) with itemCount=1, amountMinor=0, and exact Long.MaxValue sums
+    val exactMinSnap = baseActivePo.copy(
+      maxBatchSlots = 1L,
+      maxTotalItems = 1L,
+      partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 1L, 1L)),
+      reservedSlots = Seq(resPo.copy(itemCount = 1L, amountMinor = 0L))
+    )
+    val decodedMin = serializer.fromBinary(exactMinSnap.toByteArray, CustodyPoolSerializer.StateManifest) match {
+      case st: CustodyPoolState.Active => st
+      case other => fail(s"Expected Active snapshot, got: $other")
+    }
+    assert(decodedMin.occupiedSlots == 0L && decodedMin.reservedSlots == 1L)
+    assert(decodedMin.reservedItems == 1L && decodedMin.reservedAmountMinor == 0L)
+
+    val exactMaxSumSnap = baseActivePo.copy(
+      maxBatchSlots = 2L,
+      maxTotalItems = Long.MaxValue,
+      partitionCaps = Seq(CustodyPartitionCapPO(partA.value, 2L, Long.MaxValue)),
+      reservedSlots = Seq(resPo.copy(itemCount = Long.MaxValue, amountMinor = Long.MaxValue))
+    )
+    val decodedMax = serializer.fromBinary(exactMaxSumSnap.toByteArray, CustodyPoolSerializer.StateManifest) match {
+      case st: CustodyPoolState.Active => st
+      case other => fail(s"Expected Active snapshot, got: $other")
+    }
+    assert(decodedMax.reservedItems == Long.MaxValue && decodedMax.reservedAmountMinor == Long.MaxValue)
   }
 }

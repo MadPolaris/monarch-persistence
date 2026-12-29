@@ -12,6 +12,21 @@ private[custody] object CustodyPoolMaterialLogic {
   import CustodyPoolRejectCodes._
   import CustodyPoolState._
 
+  def decideMaterial(
+      entityPoolId: CustodyPoolId,
+      settings: CustodyPoolSettings,
+      state: CustodyPoolState,
+      cmd: CustodyPoolMaterialCommand,
+      nowMs: Long
+  ): Either[RejectCode, CustodyDecision] = cmd match {
+    case c: ConfirmDepositCommand => decideConfirmDeposit(entityPoolId, state, c, nowMs)
+    case c: WithdrawEntryCommand => decideWithdraw(entityPoolId, state, c, nowMs)
+    case c: LockEntryForReBatchCommand => decideLockForReBatch(entityPoolId, state, c, nowMs)
+    case c: ReleaseReBatchLockCommand => decideReleaseLock(entityPoolId, state, c, nowMs)
+    case c: ConsumeLockedEntryForReBatchCommand => decideConsumeLocked(entityPoolId, state, c, nowMs)
+    case c: EscalateDwellAlertCommand => decideEscalateDwell(entityPoolId, settings, state, c, nowMs)
+  }
+
   def decideConfirmDeposit(
       entityPoolId: CustodyPoolId,
       state: CustodyPoolState,
@@ -178,28 +193,34 @@ private[custody] object CustodyPoolMaterialLogic {
         case None => Left(harmless(EntryNotFound))
         case Some(_: ReservedSlot) => Left(harmless(SlotNotDeposited))
         case Some(mat: MaterialCustodyEntry) =>
-          if (mat.baseEntry.entryId != cmd.entryId) Left(harmless(EntryNotFound))
-          else {
-            val warnMs = cmd.warningThresholdMillis.getOrElse(settings.dwellWarningThreshold.toMillis)
-            val escMs = cmd.escalationThresholdMillis.getOrElse(settings.dwellEscalationThreshold.toMillis)
-            if (warnMs < 0L || escMs < 0L || escMs < warnMs) Left(harmless(InvalidDwellThresholds))
-            else {
-              val storedAt = mat.baseEntry.storedAtMillis
-              val warnHit = nowMs >= storedAt && (nowMs - storedAt) >= warnMs
-              val escHit = nowMs >= storedAt && (nowMs - storedAt) >= escMs
-              nextDwellLevel(mat.dwellAlertLevel, warnHit, escHit) match {
-                case Some(nextLvl) =>
-                  Right(
-                    Emit(
-                      CustodyDwellAlertEscalated(entityPoolId, cmd.slotId, mat.baseEntry.entryId, nextLvl, nowMs),
-                      Some(cmd.slotId)
-                    )
-                  )
-                case None =>
-                  Right(NoOp(Some(cmd.slotId)))
-              }
-            }
-          }
+          decideEscalateDwellForEntry(entityPoolId, settings, mat, cmd, nowMs)
+      }
+    }
+
+  private def decideEscalateDwellForEntry(
+      entityPoolId: CustodyPoolId,
+      settings: CustodyPoolSettings,
+      mat: MaterialCustodyEntry,
+      cmd: EscalateDwellAlertCommand,
+      nowMs: Long
+  ): Either[RejectCode, CustodyDecision] =
+    if (mat.baseEntry.entryId != cmd.entryId) Left(harmless(EntryNotFound))
+    else {
+      val warnMs = cmd.warningThresholdMillis.getOrElse(settings.dwellWarningThreshold.toMillis)
+      val escMs = cmd.escalationThresholdMillis.getOrElse(settings.dwellEscalationThreshold.toMillis)
+      if (warnMs < 0L || escMs < 0L || escMs < warnMs) Left(harmless(InvalidDwellThresholds))
+      else {
+        evaluateDwellNextLevel(mat.dwellAlertLevel, mat.baseEntry.storedAtMillis, nowMs, warnMs, escMs) match {
+          case Some(nextLvl) =>
+            Right(
+              Emit(
+                CustodyDwellAlertEscalated(entityPoolId, cmd.slotId, mat.baseEntry.entryId, nextLvl, nowMs),
+                Some(cmd.slotId)
+              )
+            )
+          case None =>
+            Right(NoOp(Some(cmd.slotId)))
+        }
       }
     }
 

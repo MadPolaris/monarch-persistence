@@ -282,23 +282,27 @@ object CustodyPoolState {
     override def reservedAmountMinor: Long = ledger.reservedAmountMinor
 
     override def globalFull: Boolean =
-      reservedSlots >= config.maxBatchSlots ||
-        occupiedSlots >= config.maxBatchSlots - reservedSlots ||
-        reservedItems >= config.maxTotalItems ||
-        occupiedItems >= config.maxTotalItems - reservedItems
+      CustodyPoolLedger.isCapacityFull(
+        occupiedSlots = occupiedSlots,
+        reservedSlots = reservedSlots,
+        maxBatchSlots = config.maxBatchSlots,
+        occupiedItems = occupiedItems,
+        reservedItems = reservedItems,
+        maxTotalItems = config.maxTotalItems
+      )
 
     override def partitionFull(partitionId: CustodyPartitionId): Boolean =
       config.partitionCaps.get(partitionId) match {
         case None => false
         case Some(cap) =>
-          val pOccSlots = ledger.partitionOccupiedSlots(partitionId)
-          val pResSlots = ledger.partitionReservedSlots(partitionId)
-          val pOccItems = ledger.partitionOccupiedItems(partitionId)
-          val pResItems = ledger.partitionReservedItems(partitionId)
-          pResSlots >= cap.maxBatchSlots ||
-          pOccSlots >= cap.maxBatchSlots - pResSlots ||
-          pResItems >= cap.maxTotalItems ||
-          pOccItems >= cap.maxTotalItems - pResItems
+          CustodyPoolLedger.isCapacityFull(
+            occupiedSlots = ledger.partitionOccupiedSlots(partitionId),
+            reservedSlots = ledger.partitionReservedSlots(partitionId),
+            maxBatchSlots = cap.maxBatchSlots,
+            occupiedItems = ledger.partitionOccupiedItems(partitionId),
+            reservedItems = ledger.partitionReservedItems(partitionId),
+            maxTotalItems = cap.maxTotalItems
+          )
       }
 
     override def slotHoldsMaterial(slotId: CustodySlotId): Boolean =
@@ -362,29 +366,38 @@ object CustodyPoolState {
       case e: CustodyEntryWithdrawn =>
         ledger.copy(entriesBySlot = ledger.entriesBySlot.removed(e.slotId))
       case e: CustodyEntryLockedForReBatch =>
-        ledger.entriesBySlot.get(e.slotId) match {
-          case Some(occ: OccupiedEntry) =>
-            val locked = LockedForReBatchEntry(occ, e.reBatchId, e.atMillis)
-            ledger.copy(entriesBySlot = ledger.entriesBySlot.updated(e.slotId, locked))
-          case Some(_: LockedForReBatchEntry) | None => ledger
-        }
+        applyEntryLocked(e)
       case e: CustodyReBatchLockReleased =>
-        ledger.entriesBySlot.get(e.slotId) match {
-          case Some(locked: LockedForReBatchEntry) =>
-            ledger.copy(entriesBySlot = ledger.entriesBySlot.updated(e.slotId, locked.baseEntry))
-          case Some(_: OccupiedEntry) | None => ledger
-        }
+        applyLockReleased(e)
       case e: CustodyLockedEntryConsumed =>
         ledger.copy(entriesBySlot = ledger.entriesBySlot.removed(e.slotId))
       case e: CustodyDwellAlertEscalated =>
-        ledger.entriesBySlot.get(e.slotId) match {
-          case Some(mat) =>
-            ledger.copy(entriesBySlot =
-              ledger.entriesBySlot.updated(e.slotId, mat.withDwellAlert(e.newLevel, e.atMillis))
-            )
-          case None => ledger
-        }
+        applyDwellEscalated(e)
     }
+
+    private def applyEntryLocked(e: CustodyEntryLockedForReBatch): CustodyPoolLedger =
+      ledger.entriesBySlot.get(e.slotId) match {
+        case Some(occ: OccupiedEntry) =>
+          val locked = LockedForReBatchEntry(occ, e.reBatchId, e.atMillis)
+          ledger.copy(entriesBySlot = ledger.entriesBySlot.updated(e.slotId, locked))
+        case Some(_: LockedForReBatchEntry) | None => ledger
+      }
+
+    private def applyLockReleased(e: CustodyReBatchLockReleased): CustodyPoolLedger =
+      ledger.entriesBySlot.get(e.slotId) match {
+        case Some(locked: LockedForReBatchEntry) =>
+          ledger.copy(entriesBySlot = ledger.entriesBySlot.updated(e.slotId, locked.baseEntry))
+        case Some(_: OccupiedEntry) | None => ledger
+      }
+
+    private def applyDwellEscalated(e: CustodyDwellAlertEscalated): CustodyPoolLedger =
+      ledger.entriesBySlot.get(e.slotId) match {
+        case Some(mat) =>
+          ledger.copy(entriesBySlot =
+            ledger.entriesBySlot.updated(e.slotId, mat.withDwellAlert(e.newLevel, e.atMillis))
+          )
+        case None => ledger
+      }
 
     override def toView(lastComparisonOutcome: Option[DispatchComparisonOutcome]): CustodyPoolView =
       CustodyPoolView(
@@ -432,10 +445,9 @@ object CustodyPoolState {
     override def poolId: CustodyPoolId = config.poolId
     override def poolPhaseName: String = CustodyPoolPhaseNames.Closed
 
-    override def applyEvent(event: CustodyPoolEvent): CustodyPoolState = event match {
-      case _: CustodyPoolLifecycleEvent => this
-      case _: CustodyPoolReservationEvent => this
-      case _: CustodyPoolMaterialEvent => this
+    override def applyEvent(event: CustodyPoolEvent): CustodyPoolState = {
+      val _ = event
+      this
     }
 
     override def toView(lastComparisonOutcome: Option[DispatchComparisonOutcome]): CustodyPoolView =

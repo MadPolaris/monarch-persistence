@@ -199,24 +199,34 @@ private[custody] object CustodyPoolStateSerializer {
 
   private def validateDecodedConfig(cfg: CustodyPoolConfig): CustodyPoolConfig = {
     if (cfg.poolId.value.trim.isEmpty) failProto("blank pool_id in custody pool snapshot")
-    val areaPresent = cfg.boundAreaId match {
-      case Some(a) => a.value.trim.nonEmpty
-      case None => false
-    }
-    val areaValid = if (cfg.zoneKind.requiresBoundArea) areaPresent else cfg.boundAreaId.isEmpty
-    if (!areaValid) failProto("zone_kind and bound_area_id mismatch in custody pool snapshot")
+    validateZoneAreaBinding(cfg.zoneKind, cfg.boundAreaId)
     if (cfg.maxBatchSlots < 1L || cfg.maxTotalItems < cfg.maxBatchSlots || cfg.partitionCaps.isEmpty) {
       failProto("invalid global capacity config in custody pool snapshot")
     }
-    cfg.partitionCaps.foreach { case (pId, cap) =>
-      if (pId.value.trim.isEmpty || cap.maxBatchSlots < 1L || cap.maxTotalItems < cap.maxBatchSlots) {
-        failProto(s"invalid partition cap for ${pId.value} in custody pool snapshot")
-      }
-      if (cap.maxBatchSlots > cfg.maxBatchSlots || cap.maxTotalItems > cfg.maxTotalItems) {
-        failProto(s"partition cap exceeds global cap for ${pId.value} in custody pool snapshot")
-      }
-    }
+    cfg.partitionCaps.foreach { case (pId, cap) => validatePartitionCap(cfg, pId, cap) }
     cfg
+  }
+
+  private def validateZoneAreaBinding(zoneKind: CustodyZoneKind, boundAreaId: Option[AreaId]): Unit = {
+    val areaPresent = boundAreaId match {
+      case Some(a) => a.value.trim.nonEmpty
+      case None => false
+    }
+    val areaValid = if (zoneKind.requiresBoundArea) areaPresent else boundAreaId.isEmpty
+    if (!areaValid) failProto("zone_kind and bound_area_id mismatch in custody pool snapshot")
+  }
+
+  private def validatePartitionCap(
+      cfg: CustodyPoolConfig,
+      pId: CustodyPartitionId,
+      cap: CustodyPartitionCap
+  ): Unit = {
+    if (pId.value.trim.isEmpty || cap.maxBatchSlots < 1L || cap.maxTotalItems < cap.maxBatchSlots) {
+      failProto(s"invalid partition cap for ${pId.value} in custody pool snapshot")
+    }
+    if (cap.maxBatchSlots > cfg.maxBatchSlots || cap.maxTotalItems > cfg.maxTotalItems) {
+      failProto(s"partition cap exceeds global cap for ${pId.value} in custody pool snapshot")
+    }
   }
 
   private def decodeLedger(cfg: CustodyPoolConfig, po: CustodyPoolStatePO): CustodyPoolLedger = {

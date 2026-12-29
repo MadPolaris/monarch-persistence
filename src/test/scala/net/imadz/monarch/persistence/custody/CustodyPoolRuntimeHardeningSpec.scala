@@ -565,4 +565,757 @@ final class CustodyPoolRuntimeHardeningSpec extends AnyFunSuite with BeforeAndAf
     assert(extended.slots(slot1).leaseExpiresAtMillis == Some(180000L))
     testKit.stop(ref2)
   }
+
+  test(
+    "stale timer ticks on uninitialized/vacant/closed pools, epoch-0 lease bounds, empty partitionCaps, and extreme timer delay clamping"
+  ) {
+    val pId = CustodyPoolId(s"pool-timer-edge-${idSeq.getAndIncrement()}")
+    val partA = CustodyPartitionId("part-te")
+    val slot1 = CustodySlotId("slot-te-1")
+    val clockMs = new AtomicLong(0L)
+    val settings = CustodyPoolSettings
+      .create(30.seconds, 60.seconds, 120.seconds, 50, 2)
+      .fold(e => fail(e.toString), identity)
+
+    val ref = testKit.spawn(
+      CustodyPool(pId, settings, () => Instant.ofEpochMilli(clockMs.get()), autoArmTimers = true)
+    )
+
+    // Uninitialized pool ignores LeaseExpiryTimerTick & DwellAlertTimerTick cleanly
+    ref ! LeaseExpiryTimerTick(slot1, CustodyReservationId("res-uninit"))
+    ref ! DwellAlertTimerTick(slot1, CustodyEntryId("ent-uninit"))
+    val uninitView = queryView(ref)
+    assert(uninitView.poolPhase == CustodyPoolPhaseNames.Uninitialized)
+    assert(!uninitView.canWithdrawForDelivery(slot1))
+
+    // Empty partitionCaps rejected with CUSTODY_INVALID_CAPACITY_CONFIG
+    assert(
+      sendCmd(
+        ref,
+        r =>
+          InitializePoolCommand(
+            poolId = pId,
+            zoneKindName = CustodyZoneKind.SharedStagingName,
+            boundAreaId = None,
+            maxBatchSlots = 4L,
+            maxTotalItems = 100L,
+            partitionCaps = Map.empty,
+            actor = opsActor,
+            replyTo = r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.InvalidCapacityConfig))
+    )
+
+    initPool(ref, pId, partA)
+
+    // Vacant slot in Active pool ignores stale LeaseExpiryTimerTick & DwellAlertTimerTick
+    ref ! LeaseExpiryTimerTick(slot1, CustodyReservationId("res-vacant"))
+    ref ! DwellAlertTimerTick(slot1, CustodyEntryId("ent-vacant"))
+    assert(queryView(ref).slotStateOf(slot1) == CustodySlotStateNames.Vacant)
+
+    // Reserve at epoch 0 (nowMs <= 0L branch of maxLeaseTtlMillis)
+    val resEpoch0 = sendCmd(
+      ref,
+      r =>
+        ReserveSlotCommand(
+          pId,
+          slot1,
+          partA,
+          CustodyReservationId("res-e0"),
+          ProcessBatchId("pb-e0"),
+          WorkOrderId("wo-e0"),
+          LotId("lot-e0"),
+          OriginalLotId("orig-e0"),
+          5L,
+          500L,
+          leaseTtlMillis = Some(5000L),
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(s"reserve at epoch 0 failed: $e"), identity)
+    assert(resEpoch0.slots(slot1).leaseExpiresAtMillis == Some(5000L))
+    assert(!resEpoch0.canWithdrawForDelivery(slot1))
+
+    // Deposit at extreme timestamp (storedAtMillis > Long.MaxValue - dwellWarningThreshold) to cover armDwellTimer saturation
+    clockMs.set(Long.MaxValue - 100L)
+    val extremeDeposit = sendCmd(
+      ref,
+      r =>
+        ConfirmDepositCommand(
+          pId,
+          slot1,
+          CustodyEntryId("ent-e0"),
+          CustodyReservationId("res-e0"),
+          ProcessBatchId("pb-e0"),
+          CustodyKey("ck-e0"),
+          5L,
+          500L,
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    )
+    assert(extremeDeposit == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.ReservationExpired)))
+
+    // Cancel expired reservation, re-reserve near Long.MaxValue with short TTL, and deposit near Long.MaxValue
+    sendCmd(
+      ref,
+      r =>
+        CancelReservationCommand(
+          pId,
+          slot1,
+          CustodyReservationId("res-e0"),
+          ProcessBatchId("pb-e0"),
+          "reset",
+          5L,
+          500L,
+          r
+        )
+    ).fold(e => fail(s"cancel failed: $e"), identity)
+
+    clockMs.set(Long.MaxValue - 500L)
+    sendCmd(
+      ref,
+      r =>
+        ReserveSlotCommand(
+          pId,
+          slot1,
+          partA,
+          CustodyReservationId("res-max"),
+          ProcessBatchId("pb-max"),
+          WorkOrderId("wo-e0"),
+          LotId("lot-e0"),
+          OriginalLotId("orig-e0"),
+          5L,
+          500L,
+          leaseTtlMillis = Some(400L),
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(s"reserve near max failed: $e"), identity)
+
+    val depMax = sendCmd(
+      ref,
+      r =>
+        ConfirmDepositCommand(
+          pId,
+          slot1,
+          CustodyEntryId("ent-max"),
+          CustodyReservationId("res-max"),
+          ProcessBatchId("pb-max"),
+          CustodyKey("ck-max"),
+          5L,
+          500L,
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(s"deposit near max failed: $e"), identity)
+    assert(depMax.canWithdrawForDelivery(slot1))
+
+    // Step clock back to 1000L and send early DwellAlertTimerTick -> targetAtMs=Long.MaxValue, diff > MaxTimerDelayMillis
+    clockMs.set(1000L)
+    ref ! DwellAlertTimerTick(slot1, CustodyEntryId("ent-max"))
+    assert(queryView(ref).dwellAlertLevelOf(slot1) == DwellAlertLevel.None)
+
+    // Drain while occupied -> Draining view still allows withdraw for delivery
+    val drainView = sendCmd(ref, r => BeginDrainCommand(pId, opsActor, r)).fold(e => fail(e.toString), identity)
+    assert(drainView.poolPhase == CustodyPoolPhaseNames.Draining)
+    assert(drainView.canWithdrawForDelivery(slot1))
+
+    // Withdraw and close pool, then verify Closed view and Closed timer ticks
+    sendCmd(
+      ref,
+      r => WithdrawEntryCommand(pId, slot1, CustodyEntryId("ent-max"), CustodyKey("ck-max"), true, 5L, 500L, r)
+    ).fold(e => fail(e.toString), identity)
+    val closedView = sendCmd(ref, r => ClosePoolCommand(pId, opsActor, r)).fold(e => fail(e.toString), identity)
+    assert(closedView.poolPhase == CustodyPoolPhaseNames.Closed)
+    assert(!closedView.canWithdrawForDelivery(slot1))
+
+    ref ! LeaseExpiryTimerTick(slot1, CustodyReservationId("res-closed"))
+    ref ! DwellAlertTimerTick(slot1, CustodyEntryId("ent-closed"))
+    assert(queryView(ref).poolPhase == CustodyPoolPhaseNames.Closed)
+    testKit.stop(ref)
+  }
+
+  test("CustodyPoolState & CustodySlotRecord accessors and defensive replay branches are deterministic and total") {
+    val pId = CustodyPoolId("pool-state-def")
+    val partA = CustodyPartitionId("part-a")
+    val slot1 = CustodySlotId("slot-1")
+    val slotMissing = CustodySlotId("slot-missing")
+    val cfg = CustodyPoolConfig(
+      poolId = pId,
+      zoneKind = CustodyZoneKind.SharedStaging,
+      boundAreaId = None,
+      maxBatchSlots = 4L,
+      maxTotalItems = 100L,
+      partitionCaps = Map(partA -> CustodyPartitionCap(4L, 100L))
+    )
+    val audit = CustodyPoolAudit("ops-1", "state-test", 1000L)
+    val res = ReservedSlot(
+      slot1,
+      CustodyReservationId("r-1"),
+      partA,
+      ProcessBatchId("pb-1"),
+      WorkOrderId("wo-1"),
+      LotId("lot-1"),
+      OriginalLotId("orig-1"),
+      5L,
+      500L,
+      1000L,
+      5000L
+    )
+    val occ = OccupiedEntry(
+      slot1,
+      CustodyEntryId("e-1"),
+      CustodyReservationId("r-1"),
+      partA,
+      ProcessBatchId("pb-1"),
+      WorkOrderId("wo-1"),
+      LotId("lot-1"),
+      OriginalLotId("orig-1"),
+      CustodyKey("ck-1"),
+      5L,
+      500L,
+      2000L,
+      DwellAlertLevel.None,
+      None
+    )
+    val locked = LockedForReBatchEntry(occ, ReBatchId("rb-1"), 2500L)
+
+    // CustodySlotRecord derived predicates
+    assert(!res.slotHoldsMaterial && res.leaseTimerArmed && !res.dwellTimerArmed)
+    assert(occ.slotHoldsMaterial && !occ.leaseTimerArmed && occ.dwellTimerArmed)
+    assert(locked.slotHoldsMaterial && !locked.leaseTimerArmed && locked.dwellTimerArmed)
+
+    // VacantLifecycleState accessors on Uninitialized and Closed
+    val uninit = CustodyPoolState.Uninitialized(pId)
+    assert(uninit.poolId == pId)
+    assert(uninit.occupiedItems == 0L && uninit.reservedItems == 0L)
+    assert(uninit.occupiedAmountMinor == 0L && uninit.reservedAmountMinor == 0L)
+
+    val drainEv = CustodyPoolDrainStarted(pId, "ops-1", "drain", 1001L)
+    val cancelEv = CustodyReservationCancelled(
+      pId,
+      slot1,
+      CustodyReservationId("r-1"),
+      partA,
+      ProcessBatchId("pb-1"),
+      5L,
+      500L,
+      "c",
+      1002L
+    )
+    val withdrawEv =
+      CustodyEntryWithdrawn(pId, slot1, CustodyEntryId("e-1"), partA, ProcessBatchId("pb-1"), 5L, 500L, 1003L)
+    assert(uninit.applyEvent(drainEv) == uninit)
+    assert(uninit.applyEvent(cancelEv) == uninit)
+    assert(uninit.applyEvent(withdrawEv) == uninit)
+
+    val closed = CustodyPoolState.Closed(cfg, audit)
+    assert(closed.poolId == pId)
+    assert(closed.occupiedItems == 0L && closed.reservedItems == 0L)
+    assert(closed.occupiedAmountMinor == 0L && closed.reservedAmountMinor == 0L)
+    assert(closed.applyEvent(drainEv) == closed)
+    assert(closed.applyEvent(cancelEv) == closed)
+    assert(closed.applyEvent(withdrawEv) == closed)
+
+    // Operational defensive replay no-ops
+    val activeWithOcc = CustodyPoolState.Active(cfg, CustodyPoolLedger(Map.empty, Map(slot1 -> occ)), audit)
+    assert(activeWithOcc.poolId == pId)
+    val initEv = CustodyPoolInitialized(
+      pId,
+      CustodyZoneKind.SharedStaging,
+      None,
+      4L,
+      100L,
+      cfg.partitionCaps,
+      "ops-1",
+      "dup",
+      1004L
+    )
+    assert(activeWithOcc.applyEvent(initEv) == activeWithOcc)
+    assert(
+      activeWithOcc.applyEvent(
+        CustodyReservationRenewed(pId, slotMissing, CustodyReservationId("r-x"), ProcessBatchId("pb-x"), 9000L, 1005L)
+      ) == activeWithOcc
+    )
+    assert(
+      activeWithOcc.applyEvent(
+        CustodyEntryLockedForReBatch(
+          pId,
+          slotMissing,
+          CustodyEntryId("e-x"),
+          ReBatchId("rb-x"),
+          WorkOrderId("wo-1"),
+          1006L
+        )
+      ) == activeWithOcc
+    )
+    assert(
+      activeWithOcc.applyEvent(
+        CustodyReBatchLockReleased(pId, slot1, CustodyEntryId("e-1"), ReBatchId("rb-1"), "not-locked", 1007L)
+      ) == activeWithOcc
+    )
+    assert(
+      activeWithOcc.applyEvent(
+        CustodyReBatchLockReleased(pId, slotMissing, CustodyEntryId("e-x"), ReBatchId("rb-x"), "missing", 1008L)
+      ) == activeWithOcc
+    )
+    assert(
+      activeWithOcc.applyEvent(
+        CustodyDwellAlertEscalated(pId, slotMissing, CustodyEntryId("e-x"), DwellAlertLevel.Warning, 1009L)
+      ) == activeWithOcc
+    )
+
+    val activeWithLocked = CustodyPoolState.Active(cfg, CustodyPoolLedger(Map.empty, Map(slot1 -> locked)), audit)
+    assert(
+      activeWithLocked.applyEvent(
+        CustodyEntryLockedForReBatch(pId, slot1, CustodyEntryId("e-1"), ReBatchId("rb-2"), WorkOrderId("wo-1"), 1010L)
+      ) == activeWithLocked
+    )
+  }
+
+  test(
+    "exact boundary hardening: isCapacityFull, timer math, default autoArmTimers, exact lease expiry, mixed occ+res caps, and single-neg dwell threshold"
+  ) {
+    // 1. Single-source isCapacityFull boundary matrix
+    assert(!CustodyPoolLedger.isCapacityFull(0L, 0L, 0L, 0L, 0L, 10L))
+    assert(CustodyPoolLedger.isCapacityFull(0L, 3L, 3L, 0L, 1L, 10L))
+    assert(CustodyPoolLedger.isCapacityFull(2L, 1L, 3L, 1L, 1L, 10L))
+    assert(CustodyPoolLedger.isCapacityFull(0L, 1L, 5L, 0L, 10L, 10L))
+    assert(CustodyPoolLedger.isCapacityFull(1L, 1L, 5L, 6L, 4L, 10L))
+    assert(!CustodyPoolLedger.isCapacityFull(1L, 1L, 3L, 4L, 5L, 10L))
+
+    // 2. Pure timer helper math & equal warning/escalation settings boundary
+    val equalThreshSettings = CustodyPoolSettings
+      .create(10.seconds, 20.seconds, 20.seconds, 10, 2)
+      .fold(e => fail(s"equal dwell thresholds must be valid: $e"), identity)
+    assert(equalThreshSettings.dwellWarningThreshold == 20.seconds)
+
+    val settings = CustodyPoolSettings
+      .create(30.seconds, 60.seconds, 120.seconds, 50, 2)
+      .fold(e => fail(e.toString), identity)
+    assert(CustodyPool.safeDelayMillis(100L, 100L) == 1L)
+    assert(CustodyPool.safeDelayMillis(105L, 100L) == 5L)
+    assert(CustodyPool.safeDelayMillis(Long.MaxValue, -10L) == CustodyPool.MaxTimerDelayMillis)
+    assert(
+      CustodyPool.safeDelayMillis(100L + CustodyPool.MaxTimerDelayMillis + 1L, 100L) == CustodyPool.MaxTimerDelayMillis
+    )
+    assert(CustodyPool.dwellTargetAtMillis(1000L, DwellAlertLevel.None, settings) == 61000L)
+    assert(CustodyPool.dwellTargetAtMillis(1000L, DwellAlertLevel.Warning, settings) == 121000L)
+    assert(CustodyPool.dwellTargetAtMillis(Long.MaxValue - 10L, DwellAlertLevel.None, settings) == Long.MaxValue)
+
+    // 3. Default autoArmTimers = true (omitted parameter) automatically expires reservation
+    val pAuto = CustodyPoolId(s"pool-default-auto-${idSeq.getAndIncrement()}")
+    val partA = CustodyPartitionId("part-a")
+    val partB = CustodyPartitionId("part-b")
+    val slot1 = CustodySlotId("slot-1")
+    val slot2 = CustodySlotId("slot-2")
+    val slot3 = CustodySlotId("slot-3")
+    val autoClock = new AtomicLong(1000L)
+    val fastSettings = CustodyPoolSettings
+      .create(60.millis, 60.millis, 120.millis, 50, 2)
+      .fold(e => fail(e.toString), identity)
+    val refAuto = testKit.spawn(CustodyPool(pAuto, fastSettings, () => Instant.ofEpochMilli(autoClock.get())))
+    initPool(refAuto, pAuto, partA)
+    sendCmd(
+      refAuto,
+      r =>
+        ReserveSlotCommand(
+          pAuto,
+          slot1,
+          partA,
+          CustodyReservationId("res-def-auto"),
+          ProcessBatchId("pb-def-auto"),
+          WorkOrderId("wo-a"),
+          LotId("lot-a"),
+          OriginalLotId("orig-a"),
+          2L,
+          20L,
+          leaseTtlMillis = None,
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(e.toString), identity)
+    autoClock.set(1100L)
+    val autoProbe = testKit.createTestProbe[CustodyPoolView]()
+    autoProbe.awaitAssert(
+      {
+        refAuto ! GetPoolSnapshot(autoProbe.ref)
+        assert(autoProbe.receiveMessage().slotStateOf(slot1) == CustodySlotStateNames.Vacant)
+      },
+      2.seconds,
+      25.millis
+    )
+    testKit.stop(refAuto)
+
+    // 4. InitializePool non-empty wrong poolId & maxBatchSlots=0 with valid partitionCaps
+    val pInit = CustodyPoolId(s"pool-init-edge-${idSeq.getAndIncrement()}")
+    val refInit =
+      testKit.spawn(CustodyPool(pInit, settings, () => Instant.ofEpochMilli(1000L), autoArmTimers = false))
+    assert(
+      sendCmd(
+        refInit,
+        r =>
+          InitializePoolCommand(
+            poolId = CustodyPoolId("non-empty-wrong-id"),
+            zoneKindName = CustodyZoneKind.SharedStagingName,
+            boundAreaId = None,
+            maxBatchSlots = 4L,
+            maxTotalItems = 100L,
+            partitionCaps = Map(partA -> CustodyPartitionCap(4L, 100L)),
+            actor = opsActor,
+            replyTo = r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.InvalidPoolId))
+    )
+    assert(
+      sendCmd(
+        refInit,
+        r =>
+          InitializePoolCommand(
+            poolId = pInit,
+            zoneKindName = CustodyZoneKind.SharedStagingName,
+            boundAreaId = None,
+            maxBatchSlots = 0L,
+            maxTotalItems = 10L,
+            partitionCaps = Map(partA -> CustodyPartitionCap(1L, 1L)),
+            actor = opsActor,
+            replyTo = r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.InvalidCapacityConfig))
+    )
+    testKit.stop(refInit)
+
+    // 5. Exact boundaries: negative clock, exact maxLeaseTtl, exact remainingAmountHeadroom, exact leaseExpiresAtMillis
+    val pBnd = CustodyPoolId(s"pool-bnd-${idSeq.getAndIncrement()}")
+    val bndClock = new AtomicLong(-5L)
+    val refBnd =
+      testKit.spawn(CustodyPool(pBnd, settings, () => Instant.ofEpochMilli(bndClock.get()), autoArmTimers = false))
+    initPool(refBnd, pBnd, partA)
+
+    // Reserve at negative clock with exact remainingAmountHeadroom = Long.MaxValue
+    val resMaxAmt = sendCmd(
+      refBnd,
+      r =>
+        ReserveSlotCommand(
+          pBnd,
+          slot1,
+          partA,
+          CustodyReservationId("res-max-amt"),
+          ProcessBatchId("pb-max-amt"),
+          WorkOrderId("wo-b"),
+          LotId("lot-b"),
+          OriginalLotId("orig-b"),
+          1L,
+          Long.MaxValue,
+          leaseTtlMillis = Some(1000L),
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(s"reserve at -5ms with max amount failed: $e"), identity)
+    assert(resMaxAmt.reservedAmountMinor == Long.MaxValue)
+    assert(resMaxAmt.slots(slot1).leaseExpiresAtMillis == Some(995L))
+
+    // At exact expiration timestamp (nowMs == leaseExpiresAtMillis == 995L): Renew & Confirm reject; Expire succeeds
+    bndClock.set(995L)
+    assert(
+      sendCmd(
+        refBnd,
+        r =>
+          RenewReservationCommand(
+            pBnd,
+            slot1,
+            CustodyReservationId("res-max-amt"),
+            ProcessBatchId("pb-max-amt"),
+            Some(500L),
+            r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.ReservationExpired))
+    )
+    assert(
+      sendCmd(
+        refBnd,
+        r =>
+          ConfirmDepositCommand(
+            pBnd,
+            slot1,
+            CustodyEntryId("ent-exp"),
+            CustodyReservationId("res-max-amt"),
+            ProcessBatchId("pb-max-amt"),
+            CustodyKey("ck-exp"),
+            1L,
+            Long.MaxValue,
+            duplicateCustodyElsewhere = false,
+            replyTo = r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.ReservationExpired))
+    )
+    val expiredAtEq = sendCmd(
+      refBnd,
+      r => ExpireReservationCommand(pBnd, slot1, CustodyReservationId("res-max-amt"), 1L, Long.MaxValue, r)
+    ).fold(e => fail(s"expire at exact boundary failed: $e"), identity)
+    assert(expiredAtEq.slotStateOf(slot1) == CustodySlotStateNames.Vacant)
+
+    // Reserve at Long.MaxValue - 5000L with exact maxLeaseTtlMillis = 5000L -> succeeds, then tick expires at Long.MaxValue
+    bndClock.set(Long.MaxValue - 5000L)
+    val resExactTtl = sendCmd(
+      refBnd,
+      r =>
+        ReserveSlotCommand(
+          pBnd,
+          slot1,
+          partA,
+          CustodyReservationId("res-exact-ttl"),
+          ProcessBatchId("pb-exact-ttl"),
+          WorkOrderId("wo-b"),
+          LotId("lot-b"),
+          OriginalLotId("orig-b"),
+          1L,
+          10L,
+          leaseTtlMillis = Some(5000L),
+          duplicateCustodyElsewhere = false,
+          replyTo = r
+        )
+    ).fold(e => fail(s"exact maxLeaseTtl failed: $e"), identity)
+    assert(resExactTtl.slots(slot1).leaseExpiresAtMillis == Some(Long.MaxValue))
+
+    bndClock.set(Long.MaxValue)
+    refBnd ! LeaseExpiryTimerTick(slot1, CustodyReservationId("res-exact-ttl"))
+    assert(queryView(refBnd).slotStateOf(slot1) == CustodySlotStateNames.Vacant)
+
+    // Single negative warningThresholdMillis with positive escalationThresholdMillis -> CUSTODY_INVALID_DWELL_THRESHOLDS
+    bndClock.set(1000L)
+    sendCmd(
+      refBnd,
+      r =>
+        ReserveSlotCommand(
+          pBnd,
+          slot1,
+          partA,
+          CustodyReservationId("res-dwl"),
+          ProcessBatchId("pb-dwl"),
+          WorkOrderId("wo-b"),
+          LotId("lot-b"),
+          OriginalLotId("orig-b"),
+          1L,
+          10L,
+          Some(5000L),
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refBnd,
+      r =>
+        ConfirmDepositCommand(
+          pBnd,
+          slot1,
+          CustodyEntryId("ent-dwl"),
+          CustodyReservationId("res-dwl"),
+          ProcessBatchId("pb-dwl"),
+          CustodyKey("ck-dwl"),
+          1L,
+          10L,
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    assert(
+      sendCmd(
+        refBnd,
+        r => EscalateDwellAlertCommand(pBnd, slot1, CustodyEntryId("ent-dwl"), Some(-1L), Some(100L), r)
+      ) ==
+        Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.InvalidDwellThresholds))
+    )
+    testKit.stop(refBnd)
+
+    // 6. Mixed occupied + reserved global and partition slot cap boundaries
+    val pCapGlobal = CustodyPoolId(s"pool-cap-g-${idSeq.getAndIncrement()}")
+    val refCapG =
+      testKit.spawn(CustodyPool(pCapGlobal, settings, () => Instant.ofEpochMilli(1000L), autoArmTimers = false))
+    sendCmd(
+      refCapG,
+      r =>
+        InitializePoolCommand(
+          pCapGlobal,
+          CustodyZoneKind.SharedStagingName,
+          None,
+          maxBatchSlots = 2L,
+          maxTotalItems = 100L,
+          partitionCaps = Map(partA -> CustodyPartitionCap(2L, 100L), partB -> CustodyPartitionCap(2L, 100L)),
+          opsActor,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapG,
+      r =>
+        ReserveSlotCommand(
+          pCapGlobal,
+          slot1,
+          partA,
+          CustodyReservationId("r-g1"),
+          ProcessBatchId("pb-g1"),
+          WorkOrderId("wo"),
+          LotId("l1"),
+          OriginalLotId("ol1"),
+          1L,
+          1L,
+          Some(5000L),
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapG,
+      r =>
+        ConfirmDepositCommand(
+          pCapGlobal,
+          slot1,
+          CustodyEntryId("e-g1"),
+          CustodyReservationId("r-g1"),
+          ProcessBatchId("pb-g1"),
+          CustodyKey("k-g1"),
+          1L,
+          1L,
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapG,
+      r =>
+        ReserveSlotCommand(
+          pCapGlobal,
+          slot2,
+          partB,
+          CustodyReservationId("r-g2"),
+          ProcessBatchId("pb-g2"),
+          WorkOrderId("wo"),
+          LotId("l2"),
+          OriginalLotId("ol2"),
+          1L,
+          1L,
+          Some(5000L),
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    assert(
+      sendCmd(
+        refCapG,
+        r =>
+          ReserveSlotCommand(
+            pCapGlobal,
+            slot3,
+            partA,
+            CustodyReservationId("r-g3"),
+            ProcessBatchId("pb-g3"),
+            WorkOrderId("wo"),
+            LotId("l3"),
+            OriginalLotId("ol3"),
+            1L,
+            1L,
+            Some(5000L),
+            false,
+            r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.PoolFull))
+    )
+    testKit.stop(refCapG)
+
+    val pCapPart = CustodyPoolId(s"pool-cap-p-${idSeq.getAndIncrement()}")
+    val refCapP =
+      testKit.spawn(CustodyPool(pCapPart, settings, () => Instant.ofEpochMilli(1000L), autoArmTimers = false))
+    sendCmd(
+      refCapP,
+      r =>
+        InitializePoolCommand(
+          pCapPart,
+          CustodyZoneKind.SharedStagingName,
+          None,
+          maxBatchSlots = 5L,
+          maxTotalItems = 100L,
+          partitionCaps = Map(partA -> CustodyPartitionCap(2L, 100L)),
+          opsActor,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapP,
+      r =>
+        ReserveSlotCommand(
+          pCapPart,
+          slot1,
+          partA,
+          CustodyReservationId("r-p1"),
+          ProcessBatchId("pb-p1"),
+          WorkOrderId("wo"),
+          LotId("l1"),
+          OriginalLotId("ol1"),
+          1L,
+          1L,
+          Some(5000L),
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapP,
+      r =>
+        ConfirmDepositCommand(
+          pCapPart,
+          slot1,
+          CustodyEntryId("e-p1"),
+          CustodyReservationId("r-p1"),
+          ProcessBatchId("pb-p1"),
+          CustodyKey("k-p1"),
+          1L,
+          1L,
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    sendCmd(
+      refCapP,
+      r =>
+        ReserveSlotCommand(
+          pCapPart,
+          slot2,
+          partA,
+          CustodyReservationId("r-p2"),
+          ProcessBatchId("pb-p2"),
+          WorkOrderId("wo"),
+          LotId("l2"),
+          OriginalLotId("ol2"),
+          1L,
+          1L,
+          Some(5000L),
+          false,
+          r
+        )
+    ).fold(e => fail(e.toString), identity)
+    assert(
+      sendCmd(
+        refCapP,
+        r =>
+          ReserveSlotCommand(
+            pCapPart,
+            slot3,
+            partA,
+            CustodyReservationId("r-p3"),
+            ProcessBatchId("pb-p3"),
+            WorkOrderId("wo"),
+            LotId("l3"),
+            OriginalLotId("ol3"),
+            1L,
+            1L,
+            Some(5000L),
+            false,
+            r
+          )
+      ) == Left(RejectCode(RejectDisposition.Harmless, CustodyPoolRejectCodes.PartitionFull))
+    )
+    testKit.stop(refCapP)
+  }
 }

@@ -239,11 +239,14 @@ final case class CustodyPartitionSnapshot(
     reservedAmountMinor: Long
 ) {
   def partitionFull: Boolean =
-    maxBatchSlots > 0L &&
-      (reservedSlots >= maxBatchSlots ||
-        occupiedSlots >= maxBatchSlots - reservedSlots ||
-        reservedItems >= maxTotalItems ||
-        occupiedItems >= maxTotalItems - reservedItems)
+    CustodyPoolLedger.isCapacityFull(
+      occupiedSlots = occupiedSlots,
+      reservedSlots = reservedSlots,
+      maxBatchSlots = maxBatchSlots,
+      occupiedItems = occupiedItems,
+      reservedItems = reservedItems,
+      maxTotalItems = maxTotalItems
+    )
 }
 
 /** Projected slot status for a single `CustodySlotId` including pure Statechart derived predicates. */
@@ -295,11 +298,14 @@ final case class CustodyPoolView(
   def hasOccupiedEntries: Boolean = occupiedSlots > 0L
   def globalFull: Boolean =
     (poolPhase == CustodyPoolPhaseNames.Active || poolPhase == CustodyPoolPhaseNames.Draining) &&
-      maxBatchSlots > 0L &&
-      (reservedSlots >= maxBatchSlots ||
-        occupiedSlots >= maxBatchSlots - reservedSlots ||
-        reservedItems >= maxTotalItems ||
-        occupiedItems >= maxTotalItems - reservedItems)
+      CustodyPoolLedger.isCapacityFull(
+        occupiedSlots = occupiedSlots,
+        reservedSlots = reservedSlots,
+        maxBatchSlots = maxBatchSlots,
+        occupiedItems = occupiedItems,
+        reservedItems = reservedItems,
+        maxTotalItems = maxTotalItems
+      )
 
   def slotStateOf(slotId: CustodySlotId): String =
     slots.get(slotId).map(_.slotState).getOrElse(CustodySlotStateNames.Vacant)
@@ -329,8 +335,14 @@ object CustodyPoolCallbacks {
 
 /** Partitioned sealed command protocol for `CustodyPool` (zero `case _` wildcards, `CCN <= 10`). */
 sealed trait CustodyPoolCommand
-sealed trait CustodyPoolLifecycleCommand extends CustodyPoolCommand
-sealed trait CustodyPoolSlotCommand extends CustodyPoolCommand
+sealed trait CustodyPoolLifecycleCommand extends CustodyPoolCommand {
+  def replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
+}
+sealed trait CustodyPoolSlotCommand extends CustodyPoolCommand {
+  def replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
+}
+sealed trait CustodyPoolReservationCommand extends CustodyPoolSlotCommand
+sealed trait CustodyPoolMaterialCommand extends CustodyPoolSlotCommand
 sealed trait CustodyPoolQueryOrTimerCommand extends CustodyPoolCommand
 
 object CustodyPoolCommand {
@@ -378,7 +390,7 @@ object CustodyPoolCommand {
       leaseTtlMillis: Option[Long],
       duplicateCustodyElsewhere: Boolean,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolReservationCommand
 
   final case class RenewReservationCommand(
       poolId: CustodyPoolId,
@@ -387,7 +399,7 @@ object CustodyPoolCommand {
       processBatchId: ProcessBatchId,
       newLeaseTtlMillis: Option[Long],
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolReservationCommand
 
   final case class CancelReservationCommand(
       poolId: CustodyPoolId,
@@ -398,7 +410,7 @@ object CustodyPoolCommand {
       reservedItemCount: Long,
       reservedAmountMinor: Long,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolReservationCommand
 
   final case class ExpireReservationCommand(
       poolId: CustodyPoolId,
@@ -407,7 +419,7 @@ object CustodyPoolCommand {
       reservedItemCount: Long,
       reservedAmountMinor: Long,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolReservationCommand
 
   final case class ConfirmDepositCommand(
       poolId: CustodyPoolId,
@@ -420,7 +432,7 @@ object CustodyPoolCommand {
       depositedAmountMinor: Long,
       duplicateCustodyElsewhere: Boolean,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class WithdrawEntryCommand(
       poolId: CustodyPoolId,
@@ -431,7 +443,7 @@ object CustodyPoolCommand {
       withdrawnItemCount: Long,
       withdrawnAmountMinor: Long,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class LockEntryForReBatchCommand(
       poolId: CustodyPoolId,
@@ -441,7 +453,7 @@ object CustodyPoolCommand {
       custodyKey: CustodyKey,
       workOrderId: WorkOrderId,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class ReleaseReBatchLockCommand(
       poolId: CustodyPoolId,
@@ -450,7 +462,7 @@ object CustodyPoolCommand {
       reBatchId: ReBatchId,
       reason: String,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class ConsumeLockedEntryForReBatchCommand(
       poolId: CustodyPoolId,
@@ -461,7 +473,7 @@ object CustodyPoolCommand {
       consumedItemCount: Long,
       consumedAmountMinor: Long,
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class EscalateDwellAlertCommand(
       poolId: CustodyPoolId,
@@ -470,7 +482,7 @@ object CustodyPoolCommand {
       warningThresholdMillis: Option[Long],
       escalationThresholdMillis: Option[Long],
       replyTo: ActorRef[Either[RejectCode, CustodyPoolView]]
-  ) extends CustodyPoolSlotCommand
+  ) extends CustodyPoolMaterialCommand
 
   final case class EvaluateDispatchPriorityCommand(
       lhs: BatchDispatchCandidate,

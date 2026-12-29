@@ -186,4 +186,18 @@ final case class CustodyPoolLedger(
 
 object CustodyPoolLedger {
   val Empty: CustodyPoolLedger = CustodyPoolLedger(Map.empty, Map.empty)
+
+  private[custody] def isCapacityFull(
+      occupiedSlots: Long,
+      reservedSlots: Long,
+      maxBatchSlots: Long,
+      occupiedItems: Long,
+      reservedItems: Long,
+      maxTotalItems: Long
+  ): Boolean =
+    maxBatchSlots > 0L &&
+      (reservedSlots >= maxBatchSlots ||
+        occupiedSlots >= maxBatchSlots - reservedSlots ||
+        reservedItems >= maxTotalItems ||
+        occupiedItems >= maxTotalItems - reservedItems)
 }

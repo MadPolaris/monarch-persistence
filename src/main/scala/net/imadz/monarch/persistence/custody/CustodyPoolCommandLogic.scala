@@ -28,7 +28,7 @@ private[custody] object CustodyPoolCommandLogic {
   private[custody] val MaxFiniteDurationMillis: Long = Long.MaxValue / NanosPerMillis
 
   private[custody] def maxLeaseTtlMillis(nowMs: Long): Long =
-    if (nowMs <= 0L) MaxFiniteDurationMillis
+    if (nowMs < 0L) MaxFiniteDurationMillis
     else math.min(MaxFiniteDurationMillis, Long.MaxValue - nowMs)
 
   private[custody] def resolveLeaseTtlMillis(
@@ -60,18 +60,35 @@ private[custody] object CustodyPoolCommandLogic {
       cmd: CustodyPoolSlotCommand,
       nowMs: Long
   ): Either[RejectCode, CustodyDecision] = cmd match {
+    case c: CustodyPoolReservationCommand =>
+      decideReservation(entityPoolId, settings, state, c, nowMs)
+    case c: CustodyPoolMaterialCommand =>
+      CustodyPoolMaterialLogic.decideMaterial(entityPoolId, settings, state, c, nowMs)
+  }
+
+  private def decideReservation(
+      entityPoolId: CustodyPoolId,
+      settings: CustodyPoolSettings,
+      state: CustodyPoolState,
+      cmd: CustodyPoolReservationCommand,
+      nowMs: Long
+  ): Either[RejectCode, CustodyDecision] = cmd match {
     case c: ReserveSlotCommand => decideReserveSlot(entityPoolId, settings, state, c, nowMs)
     case c: RenewReservationCommand => decideRenew(entityPoolId, settings, state, c, nowMs)
     case c: CancelReservationCommand => decideCancel(entityPoolId, state, c, nowMs)
     case c: ExpireReservationCommand => decideExpire(entityPoolId, state, c, nowMs)
-    case c: ConfirmDepositCommand => CustodyPoolMaterialLogic.decideConfirmDeposit(entityPoolId, state, c, nowMs)
-    case c: WithdrawEntryCommand => CustodyPoolMaterialLogic.decideWithdraw(entityPoolId, state, c, nowMs)
-    case c: LockEntryForReBatchCommand => CustodyPoolMaterialLogic.decideLockForReBatch(entityPoolId, state, c, nowMs)
-    case c: ReleaseReBatchLockCommand => CustodyPoolMaterialLogic.decideReleaseLock(entityPoolId, state, c, nowMs)
-    case c: ConsumeLockedEntryForReBatchCommand =>
-      CustodyPoolMaterialLogic.decideConsumeLocked(entityPoolId, state, c, nowMs)
-    case c: EscalateDwellAlertCommand =>
-      CustodyPoolMaterialLogic.decideEscalateDwell(entityPoolId, settings, state, c, nowMs)
+  }
+
+  def evaluateDwellNextLevel(
+      current: DwellAlertLevel,
+      storedAtMillis: Long,
+      nowMillis: Long,
+      warnThresholdMillis: Long,
+      escThresholdMillis: Long
+  ): Option[DwellAlertLevel] = {
+    val warnHit = nowMillis >= storedAtMillis && (nowMillis - storedAtMillis) >= warnThresholdMillis
+    val escHit = nowMillis >= storedAtMillis && (nowMillis - storedAtMillis) >= escThresholdMillis
+    nextDwellLevel(current, warnHit, escHit)
   }
 
   def nextDwellLevel(current: DwellAlertLevel, warnHit: Boolean, escHit: Boolean): Option[DwellAlertLevel] =
