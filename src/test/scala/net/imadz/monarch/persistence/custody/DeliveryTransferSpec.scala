@@ -858,19 +858,19 @@ final class DeliveryTransferSpec extends AnyFunSuite with BeforeAndAfterAll {
   test(
     "safeDeadlineMillis & safeRemainingDelayMillis guard 64-bit overflow, clock rollback, and max-delay cap (R-34)"
   ) {
-    assert(DeliveryTransfer.safeDeadlineMillis(1000L, 500L) == 1500L)
-    assert(DeliveryTransfer.safeDeadlineMillis(Long.MaxValue - 10L, 500L) == Long.MaxValue)
-    assert(DeliveryTransfer.safeRemainingDelayMillis(1000L, 1500L, 1200L, 500L) == 300L)
-    assert(DeliveryTransfer.safeRemainingDelayMillis(1000L, 1500L, 1500L, 500L) == 1L)
-    assert(DeliveryTransfer.safeRemainingDelayMillis(1000L, 1500L, 2000L, 500L) == 1L)
-    assert(DeliveryTransfer.safeRemainingDelayMillis(1000L, 1500L, 900L, 500L) == 500L)
+    assert(CustodyTimerMath.safeDeadlineMillis(1000L, 500L) == 1500L)
+    assert(CustodyTimerMath.safeDeadlineMillis(Long.MaxValue - 10L, 500L) == Long.MaxValue)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 1200L, 500L) == 300L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 1500L, 500L) == 1L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 2000L, 500L) == 1L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 900L, 500L) == 500L)
     assert(
-      DeliveryTransfer.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 1000L, 10.days.toMillis) ==
-        DeliveryTransfer.MaxTimerDelayMillis
+      CustodyTimerMath.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 1000L, 10.days.toMillis) ==
+        CustodyTimerMath.MaxTimerDelayMillis
     )
     assert(
-      DeliveryTransfer.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 500L, 10.days.toMillis) ==
-        DeliveryTransfer.MaxTimerDelayMillis
+      CustodyTimerMath.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 500L, 10.days.toMillis) ==
+        CustodyTimerMath.MaxTimerDelayMillis
     )
   }
 

@@ -434,7 +434,7 @@ final class DeliveryTransferRuntimeHardeningSpec extends AnyFunSuite with Before
   test("exact boundaries: safeRemainingDelayMillis overflow at nowMs==startedAt and zero lease on pre-epoch clock") {
     // When deadline clamps to Long.MaxValue and nowMs == startedAtMillis, delay is deadline - nowMs (not timeout)
     assert(
-      DeliveryTransfer.safeRemainingDelayMillis(
+      CustodyTimerMath.safeRemainingDelayMillis(
         startedAtMillis = Long.MaxValue - 100L,
         deadlineMillis = Long.MaxValue,
         nowMs = Long.MaxValue - 100L,

@@ -771,18 +771,18 @@ final class CustodyReBatchRuntimeHardeningSpec extends AnyFunSuite with BeforeAn
     )
     testKit.stop(refComp)
 
-    // 4. Pure timer arithmetic boundaries
-    assert(CustodyReBatch.safeDeadlineMillis(Long.MaxValue - 5L, 10L) == Long.MaxValue)
-    assert(CustodyReBatch.safeDeadlineMillis(1000L, 500L) == 1500L)
-    assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 900L, 500L) == 500L)
+    // 4. Pure timer arithmetic boundaries (single-source CustodyTimerMath)
+    assert(CustodyTimerMath.safeDeadlineMillis(Long.MaxValue - 5L, 10L) == Long.MaxValue)
+    assert(CustodyTimerMath.safeDeadlineMillis(1000L, 500L) == 1500L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 900L, 500L) == 500L)
     assert(
-      CustodyReBatch.safeRemainingDelayMillis(Long.MaxValue - 10L, Long.MaxValue, Long.MaxValue - 10L, 100L) == 10L
+      CustodyTimerMath.safeRemainingDelayMillis(Long.MaxValue - 10L, Long.MaxValue, Long.MaxValue - 10L, 100L) == 10L
     )
-    assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 1500L, 500L) == 1L)
-    assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 1200L, 500L) == 300L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 1500L, 500L) == 1L)
+    assert(CustodyTimerMath.safeRemainingDelayMillis(1000L, 1500L, 1200L, 500L) == 300L)
     assert(
-      CustodyReBatch.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 1000L, 10.days.toMillis) ==
-        CustodyReBatch.MaxTimerDelayMillis
+      CustodyTimerMath.safeRemainingDelayMillis(1000L, 1000L + 10.days.toMillis, 1000L, 10.days.toMillis) ==
+        CustodyTimerMath.MaxTimerDelayMillis
     )
   }
 }

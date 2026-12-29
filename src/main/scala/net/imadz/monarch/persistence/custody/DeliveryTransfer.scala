@@ -36,24 +36,6 @@ object DeliveryTransfer {
   private[custody] val DefaultDepositFaultReason: String = "conveyance-deposit-fault"
   private[custody] val UnconfirmedDepartureFaultReason: String = "conveyance-source-departure-unconfirmed"
   private[custody] val InvalidDepositReceiptFaultReason: String = "conveyance-deposit-receipt-invalid"
-  private[custody] val MaxTimerDelayMillis: Long = 1.day.toMillis
-
-  private[custody] def safeDeadlineMillis(startedAtMillis: Long, timeoutMillis: Long): Long =
-    if (startedAtMillis > Long.MaxValue - timeoutMillis) Long.MaxValue
-    else startedAtMillis + timeoutMillis
-
-  private[custody] def safeRemainingDelayMillis(
-      startedAtMillis: Long,
-      deadlineMillis: Long,
-      nowMs: Long,
-      timeoutMillis: Long
-  ): Long = {
-    val rawDelay =
-      if (nowMs < startedAtMillis) timeoutMillis
-      else if (nowMs >= deadlineMillis) 1L
-      else deadlineMillis - nowMs
-    if (rawDelay > MaxTimerDelayMillis) MaxTimerDelayMillis else rawDelay
-  }
 
   def apply(
       transferId: TransferId,
@@ -243,7 +225,7 @@ object DeliveryTransfer {
 
     private def evaluateAcquireTimeout(acq: Acquiring): TransferEffect = {
       val nowMs = clock().toEpochMilli
-      val deadline = safeDeadlineMillis(acq.updatedAtMillis, settings.acquireTimeout.toMillis)
+      val deadline = CustodyTimerMath.safeDeadlineMillis(acq.updatedAtMillis, settings.acquireTimeout.toMillis)
       if (nowMs < deadline) {
         armAcquireTimeoutTimer(acq, nowMs)
         Effect.none
@@ -271,7 +253,7 @@ object DeliveryTransfer {
 
     private def evaluateDepositTimeout(dep: Depositing): TransferEffect = {
       val nowMs = clock().toEpochMilli
-      val deadline = safeDeadlineMillis(dep.updatedAtMillis, settings.depositTimeout.toMillis)
+      val deadline = CustodyTimerMath.safeDeadlineMillis(dep.updatedAtMillis, settings.depositTimeout.toMillis)
       if (nowMs < deadline) {
         armDepositTimeoutTimer(dep, nowMs)
         Effect.none
@@ -377,16 +359,16 @@ object DeliveryTransfer {
     private def armAcquireTimeoutTimer(acq: Acquiring, nowMs: Long): Unit =
       if (autoArmTimers) {
         val timeoutMs = settings.acquireTimeout.toMillis
-        val deadline = safeDeadlineMillis(acq.updatedAtMillis, timeoutMs)
-        val delayMs = safeRemainingDelayMillis(acq.updatedAtMillis, deadline, nowMs, timeoutMs)
+        val deadline = CustodyTimerMath.safeDeadlineMillis(acq.updatedAtMillis, timeoutMs)
+        val delayMs = CustodyTimerMath.safeRemainingDelayMillis(acq.updatedAtMillis, deadline, nowMs, timeoutMs)
         timers.startSingleTimer(AcquireTimerKey, AcquireTimeoutTimerTick(acq.attemptEpoch), delayMs.millis)
       }
 
     private def armDepositTimeoutTimer(dep: Depositing, nowMs: Long): Unit =
       if (autoArmTimers) {
         val timeoutMs = settings.depositTimeout.toMillis
-        val deadline = safeDeadlineMillis(dep.updatedAtMillis, timeoutMs)
-        val delayMs = safeRemainingDelayMillis(dep.updatedAtMillis, deadline, nowMs, timeoutMs)
+        val deadline = CustodyTimerMath.safeDeadlineMillis(dep.updatedAtMillis, timeoutMs)
+        val delayMs = CustodyTimerMath.safeRemainingDelayMillis(dep.updatedAtMillis, deadline, nowMs, timeoutMs)
         timers.startSingleTimer(DepositTimerKey, DepositTimeoutTimerTick(dep.attemptEpoch), delayMs.millis)
       }
 

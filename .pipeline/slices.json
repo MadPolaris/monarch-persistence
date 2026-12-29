@@ -1491,7 +1491,7 @@
       "harden"
     ],
     "title": "Slice 3 [Split · Aggregate 3] CustodyReBatch Explicit Lineage-Preserving Saga ES Aggregate & Protobuf (9 Locked TCKs)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-02"
     ],
@@ -1537,17 +1537,71 @@
       "src/test/scala/net/imadz/monarch/persistence/custody/CustodyReBatchContractTckDriversSpec.scala"
     ],
     "ears_focus": "Implement the complete CustodyReBatch explicit lineage-preserving Saga EventSourcedBehavior + Protobuf SerializerWithStringManifest (77102186): strict same-WorkOrder & lotId-preservation enforcement, exact dual-dimension items & amountMinor conservation across Initiate->LockingSources->CommittingLineage->MaterializingTargets->Completed, partial-lock CompensatingLocks->Aborted rollback, sticky VerificationRequired across crashes until audited ResolveReBatchVerification, OnRecoveryCompleted Shell re-arm, and 100% wiring of all 9 CustodyReBatch locked Contract TCKs.",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "7b11763",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-03_ring5_attribution.md",
+    "round_feedback_count": 3,
+    "last_commit": "bcee81d",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-29T21:27:59.432629+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 approved: W2b4-03 CustodyReBatch + R-36 single-source CustodyTimerMath, class-tag weak-assertion & .jvmopts Tier-0 gates, mutation high-risk tagging, pipeline run_id / rc=3 retry / tool_fault circuit-breaker landed"
+      }
+    ],
+    "worker_sessions": {
+      "code": "3f3e616f-bdc3-4fe6-8e19-19a80a21909d",
+      "harden": "5e0575b2-59d1-4058-9c38-2883d3cc2fef"
+    },
+    "worker_session_usage": {
+      "ff4e96be-db45-4819-99b7-0ae45243fac9": {
+        "input_tokens": 315165,
+        "output_tokens": 104286,
+        "thinking_tokens": 28217,
+        "cache_read_tokens": 7455973,
+        "total_tokens": 419451
+      },
+      "d21e4212-67e0-4ce0-90f6-aa8def118cd2": {
+        "input_tokens": 164775,
+        "output_tokens": 30475,
+        "thinking_tokens": 8895,
+        "cache_read_tokens": 1608953,
+        "total_tokens": 195250
+      },
+      "3f3e616f-bdc3-4fe6-8e19-19a80a21909d": {
+        "input_tokens": 178251,
+        "output_tokens": 8184,
+        "thinking_tokens": 3475,
+        "cache_read_tokens": 1068400,
+        "total_tokens": 186435
+      },
+      "c47870a7-af9b-4033-aff5-e5cabe1d1cbf": {
+        "input_tokens": 75719,
+        "output_tokens": 2399,
+        "thinking_tokens": 1821,
+        "cache_read_tokens": 252283,
+        "total_tokens": 78118
+      },
+      "5e0575b2-59d1-4058-9c38-2883d3cc2fef": {
+        "input_tokens": 160417,
+        "output_tokens": 16804,
+        "thinking_tokens": 8748,
+        "cache_read_tokens": 2905053,
+        "total_tokens": 177221
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
   },
   {
     "id": "W2b4-04",

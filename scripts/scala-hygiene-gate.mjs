@@ -54,6 +54,8 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
   "HYGIENE_DEAD_SETTINGS_FIELD",
   "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
+  "HYGIENE_DUPLICATE_TIMER_MATH",
+  "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
 ]);
 
 const RULES = [
@@ -80,6 +82,8 @@ const RULES = [
   "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
   "HYGIENE_DEAD_SETTINGS_FIELD",
   "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
+  "HYGIENE_DUPLICATE_TIMER_MATH",
+  "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -215,6 +219,10 @@ const CAP_ADDITION_OVERFLOW_RE =
 const STALE_TIMER_WILDCARD_CANCEL_RE = /\bcase\s+_\s*=>[\s\S]{0,160}?\btimers\.cancel\s*\(/g;
 const REDUNDANT_FINITE_DURATION_UPPER_RE =
   /\b[A-Za-z0-9_]+\.toMillis\s*<=\s*(?:MaxFiniteDurationMillis|Long\.MaxValue\s*\/\s*1_?000_?000L?)\b|\b(?:ms|millis)\s*<=\s*(?:MaxFiniteDurationMillis|Long\.MaxValue\s*\/\s*1_?000_?000L?)\b/;
+const DUPLICATE_TIMER_MATH_RE =
+  /\bdef\s+(?:safeDeadlineMillis|safeRemainingDelayMillis|safeDelayMillis)\s*\(/;
+const WEAK_ASSERTION_CLASS_TAG_RE =
+  /\.getClass\.getSimpleName\b|\.getClass\.getName\b|\.productPrefix\b|\.isInstanceOf\s*\[/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -410,6 +418,20 @@ function scanFile(filePath, repoRoot) {
         line: lineNo,
         rule: "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
         excerpt: `${raw.trim().slice(0, 100)} (FiniteDuration already guarantees |toNanos| <= Long.MaxValue; check >= 1L only per R-35)`,
+      });
+    }
+
+    // R-36 (ZERO TOLERANCE in strict v0.4 waves): single-source timer math lives ONLY in CustodyTimerMath.scala
+    if (
+      isStrictNewWaveFile &&
+      !rel.endsWith("CustodyTimerMath.scala") &&
+      DUPLICATE_TIMER_MATH_RE.test(trimmed)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_DUPLICATE_TIMER_MATH",
+        excerpt: `${raw.trim().slice(0, 100)} (reuse CustodyTimerMath single source per R-36)`,
       });
     }
 
@@ -660,7 +682,9 @@ function main() {
     testFilesScanned = testFiles.length;
     for (const tf of testFiles) {
       const rel = path.relative(repoRoot, tf).replace(/\\/g, "/");
-      const loc = fs.readFileSync(tf, "utf8").split(/\r?\n/).length;
+      const rawText = fs.readFileSync(tf, "utf8");
+      const tLines = rawText.split(/\r?\n/);
+      const loc = tLines.length;
       if (loc > args.maxTestLoc) {
         allFindings.push({
           file: rel,
@@ -668,6 +692,24 @@ function main() {
           rule: "HYGIENE_TEST_FILE_LOC_CAP",
           excerpt: `handwritten spec has ${loc} LOC (limit ${args.maxTestLoc}; split by aggregate/concern per R-27)`,
         });
+      }
+      // R-36 (ZERO TOLERANCE): ban class-tag/reflection weak assertions in v0.4 handwritten *Spec.scala
+      // (exempting TCK driver adapters that convert PersistenceTestKit Seq[Any] to event class names)
+      const isV4TestFile = /\/(?:equipment|controlplane|workorder|lot|custody|slice|readside|e2e)\//.test(`/${rel}`);
+      if (isV4TestFile && !rel.endsWith("ContractTckDriversSpec.scala")) {
+        let inTestBlock = false;
+        for (let idx = 0; idx < tLines.length; idx++) {
+          const { codeWithoutStrings, inBlockComment } = stripCommentsAndTrackStrings(tLines[idx], inTestBlock);
+          inTestBlock = inBlockComment;
+          if (WEAK_ASSERTION_CLASS_TAG_RE.test(codeWithoutStrings)) {
+            allFindings.push({
+              file: rel,
+              line: idx + 1,
+              rule: "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
+              excerpt: `${tLines[idx].trim().slice(0, 100)} (assert exact ADT case class/fields instead of class-tag reflection per R-36)`,
+            });
+          }
+        }
       }
     }
   }

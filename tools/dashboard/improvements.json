@@ -278,5 +278,45 @@
     "fix": "在 .pipeline/prompts/harden_reviewer.md 对齐 code_reviewer.md 强制输出结构化 [ORIGIN] 标签，并在 monarch_pipeline.py 为所有 worker/reviewer 审计行统一写入 run_id",
     "expect": "ledger 跨阶段缺陷来源归因覆盖率达 100%，重启轮次可审计性↑",
     "after": "W2b4-02"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "W2b4-03 harden pre_gate_baseline(--tier2) 在 sbt_coverage_test 运行 510.95s 后因默认 JVM 堆不足触发 Scoverage OOM(tool_fault)，中断流程并连带触发 1 次无效 harden worker 派发(78k tok)",
+    "fix": "在 .jvmopts 与 scripts/monarch-persistence-gate.sh 固化 SBT_OPTS=-Xmx4G 堆底线(bcee81d)，并在 --tier0 增加 .jvmopts 堆底线校验与 monarch_pipeline.py 对 tool_fault 快速熔断",
+    "expect": "cycle(min/rule)↓（消除 8.5m OOM 浪费与无效 worker 派发），--tier2 基础设施一次通过率↑",
+    "after": "W2b4-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "回填 W2b4-02 门禁硬化：W2b4-03 生产缺陷归零(0/8)、--tier1 一次通过率升至 100%(3/3, 均 4.81m)、65% 单文件变异悬崖消失已兑现；新暴露 code Att1 的 .getClass.getSimpleName 弱断言逃过正则，且各聚合复制 safeDeadlineMillis/safeRemainingDelayMillis 致 harden Att1 再留 5 个定时器边界与恢复重入非等价存活变异体",
+    "fix": "在 scripts/monarch-persistence-gate.sh 与 scripts/scala-hygiene-gate.mjs 将 .getClass.getSimpleName/.productPrefix/.isInstanceOf 纳入 Tier-0 弱断言禁令，抽取共享定时器边界计算单一真源并在 AGENTS.md/monarch_guardrails_catalog.md 登记 R-36",
+    "expect": "yield(code/harden reviewer approve率)↑（向 >=50% 收敛），消除重复定时器边界变异返工，cost(tok/rule)↓",
+    "after": "W2b4-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "reviewer",
+    "problem": "回填 W2b4-02 审查改进：code approve 率仍停在 33.3%(1/3，未达 >=50%)且 code 审查消耗由 840k 略升至 897k tok（全轮审查占总 token 55.4%），全部 8 项驳回(code 6 + harden 2)均为 test-gap（同值空白 ID 遮蔽、toView 漏验 driverHookActive、nowMs==deadline 与恢复重入未测）",
+    "fix": "在 ../.agents/skills/ub-mode-workflow/SKILL.md 固化终态全值/复合 ID 去遮蔽/toView 全字段/精确截止边界与恢复重入自检清单，并在 ../metarch-truthsrc/lib/ears/ 自动合成复合 ID 与时间截止边界 TCK 用例",
+    "expect": "yield(code reviewer approve率)↑（突破 >=50%），cost(tok/rule)↓（压降审查 token 占比）",
+    "after": "W2b4-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "pipeline",
+    "problem": "回填 W2b4-02 pipeline 修复：worker rc=124 超时率维持 0.0%(0/5) 已兑现，但冷启动 rc=3 自动重试未生效（W2b4-03 harden Att1 34.71s/252k cache 撞 rc=3 仍中断）；另 harden Att2 仅补 5 处断言耗时 14.06m(843.8s)，疑似 worker 内重复跑重型 sbt/变异命令",
+    "fix": "在 monarch_pipeline.py 实装冷启动 rc=3(resumed=false 且 <90s)最多 2 次自动退避重试，并在 .pipeline/prompts/harden.md 严限仅跑单文件定向 testOnly 与 --targets 变异",
+    "expect": "cycle(min/rule)↓（harden worker 耗时由 14m 降至 <=5m 并消除 rc=3 人工等待），无人值守通过率↑",
+    "after": "W2b4-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "ledger",
+    "problem": "回填 W2b4-02 ledger 修复：harden reviewer findings_by_origin 100% 覆盖已兑现，但全部 10 条 worker/reviewer 审计行仍缺失 run_id（仅 gate/pre_gate_baseline 有 run_id），致 W2b4-03 harden Run1(95545) 与 Run2(18849) 跨重启轮次仍需人工按时间戳拼接",
+    "fix": "在 monarch_pipeline.py 审计写入入口为所有 worker 与 reviewer 事件强制补齐 run_id 字段",
+    "expect": "ledger 跨重启轮次可审计性达 100%，自动化看板指标归因零手工拼接",
+    "after": "W2b4-03"
   }
 ]

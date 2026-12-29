@@ -38,24 +38,6 @@ object CustodyReBatch {
   private[custody] val MaterializeConservationFaultReason: String = "rebatch-materialize-conservation-mismatch"
   private[custody] val DefaultMaterializeFaultReason: String = "rebatch-materialize-targets-fault"
   private[custody] val DefaultCompensationFaultReason: String = "rebatch-compensation-fault"
-  private[custody] val MaxTimerDelayMillis: Long = 1.day.toMillis
-
-  private[custody] def safeDeadlineMillis(startedAtMillis: Long, timeoutMillis: Long): Long =
-    if (startedAtMillis > Long.MaxValue - timeoutMillis) Long.MaxValue
-    else startedAtMillis + timeoutMillis
-
-  private[custody] def safeRemainingDelayMillis(
-      startedAtMillis: Long,
-      deadlineMillis: Long,
-      nowMs: Long,
-      timeoutMillis: Long
-  ): Long = {
-    val rawDelay =
-      if (nowMs < startedAtMillis) timeoutMillis
-      else if (nowMs >= deadlineMillis) 1L
-      else deadlineMillis - nowMs
-    if (rawDelay > MaxTimerDelayMillis) MaxTimerDelayMillis else rawDelay
-  }
 
   def apply(
       reBatchId: ReBatchId,
@@ -250,7 +232,8 @@ object CustodyReBatch {
 
     private def evaluateLockTimeout(locking: LockingSources, expectedEpoch: Long): ReBatchEffect = {
       val nowMs = clock().toEpochMilli
-      val deadline = safeDeadlineMillis(locking.updatedAtMillis, settings.lockAcquisitionTimeout.toMillis)
+      val deadline =
+        CustodyTimerMath.safeDeadlineMillis(locking.updatedAtMillis, settings.lockAcquisitionTimeout.toMillis)
       if (nowMs < deadline) {
         armLockTimeoutTimer(locking.updatedAtMillis, expectedEpoch, nowMs)
         Effect.none
@@ -283,7 +266,8 @@ object CustodyReBatch {
         tick: CompensationRetryTimerTick
     ): ReBatchEffect = {
       val nowMs = clock().toEpochMilli
-      val deadline = safeDeadlineMillis(tick.scheduledAtMillis, settings.compensationRetryBackoff.toMillis)
+      val deadline =
+        CustodyTimerMath.safeDeadlineMillis(tick.scheduledAtMillis, settings.compensationRetryBackoff.toMillis)
       if (nowMs < deadline) {
         armCompensationRetryTimer(tick.scheduledAtMillis, tick.expectedEpoch, nowMs)
         Effect.none
@@ -439,16 +423,16 @@ object CustodyReBatch {
     private def armLockTimeoutTimer(startedAtMillis: Long, epoch: Long, nowMs: Long): Unit =
       if (autoArmTimers) {
         val timeoutMs = settings.lockAcquisitionTimeout.toMillis
-        val deadline = safeDeadlineMillis(startedAtMillis, timeoutMs)
-        val delayMs = safeRemainingDelayMillis(startedAtMillis, deadline, nowMs, timeoutMs)
+        val deadline = CustodyTimerMath.safeDeadlineMillis(startedAtMillis, timeoutMs)
+        val delayMs = CustodyTimerMath.safeRemainingDelayMillis(startedAtMillis, deadline, nowMs, timeoutMs)
         timers.startSingleTimer(LockTimeoutTimerKey, LockAcquisitionTimeoutTick(epoch), delayMs.millis)
       }
 
     private def armCompensationRetryTimer(scheduledAtMillis: Long, epoch: Long, nowMs: Long): Unit =
       if (autoArmTimers) {
         val backoffMs = settings.compensationRetryBackoff.toMillis
-        val deadline = safeDeadlineMillis(scheduledAtMillis, backoffMs)
-        val delayMs = safeRemainingDelayMillis(scheduledAtMillis, deadline, nowMs, backoffMs)
+        val deadline = CustodyTimerMath.safeDeadlineMillis(scheduledAtMillis, backoffMs)
+        val delayMs = CustodyTimerMath.safeRemainingDelayMillis(scheduledAtMillis, deadline, nowMs, backoffMs)
         timers.startSingleTimer(
           CompensationRetryTimerKey,
           CompensationRetryTimerTick(epoch, scheduledAtMillis),

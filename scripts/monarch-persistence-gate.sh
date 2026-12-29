@@ -468,6 +468,12 @@ run_grep_redlines() {
   else
     echo "PASS [v4-weak-assertions]: 0 hits (0 v0.4 test suites yet)"
   fi
+
+  if [[ ! -f ".jvmopts" ]] || ! grep -qE "^-Xmx([4-9]|[1-9][0-9])[Gg]$|^-Xmx([4-9][0-9]{3}|[1-9][0-9]{4})[Mm]$" .jvmopts; then
+    echo "FAIL [v4-jvmopts-heap-floor]: .jvmopts must exist with -Xmx >= 4G to prevent Scoverage OOM (R-36)" >&2
+    exit 1
+  fi
+  echo "PASS [v4-jvmopts-heap-floor]: .jvmopts enforces -Xmx >= 4G"
 }
 
 run_scala_hygiene() {

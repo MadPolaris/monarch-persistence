@@ -27,15 +27,6 @@ object CustodyPool {
   private final case class LeaseTimerKey(slotId: CustodySlotId)
   private final case class DwellTimerKey(slotId: CustodySlotId)
 
-  private[custody] val MaxTimerDelayMillis: Long = 1.day.toMillis
-
-  private[custody] def safeDelayMillis(targetAtMs: Long, nowMs: Long): Long =
-    if (targetAtMs <= nowMs) 1L
-    else {
-      val diff = targetAtMs - nowMs
-      if (diff < 0L || diff > MaxTimerDelayMillis) MaxTimerDelayMillis else diff
-    }
-
   private[custody] def dwellTargetAtMillis(
       storedAtMillis: Long,
       level: DwellAlertLevel,
@@ -44,8 +35,7 @@ object CustodyPool {
     val targetMs =
       if (level == DwellAlertLevel.None) settings.dwellWarningThreshold.toMillis
       else settings.dwellEscalationThreshold.toMillis
-    if (storedAtMillis > Long.MaxValue - targetMs) Long.MaxValue
-    else storedAtMillis + targetMs
+    CustodyTimerMath.safeDeadlineMillis(storedAtMillis, targetMs)
   }
 
   def apply(
@@ -262,7 +252,7 @@ object CustodyPool {
         val nowMs = clock().toEpochMilli
         op.ledger.slotOf(slotId) match {
           case Some(res: ReservedSlot) =>
-            val delayMs = safeDelayMillis(res.leaseExpiresAtMillis, nowMs)
+            val delayMs = CustodyTimerMath.safeDelayMillis(res.leaseExpiresAtMillis, nowMs)
             timers.startSingleTimer(
               LeaseTimerKey(slotId),
               LeaseExpiryTimerTick(slotId, res.reservationId),
@@ -277,7 +267,7 @@ object CustodyPool {
 
     private def armDwellTimer(slotId: CustodySlotId, mat: MaterialCustodyEntry, nowMs: Long): Unit = {
       val targetAtMs = dwellTargetAtMillis(mat.baseEntry.storedAtMillis, mat.dwellAlertLevel, settings)
-      val delayMs = safeDelayMillis(targetAtMs, nowMs)
+      val delayMs = CustodyTimerMath.safeDelayMillis(targetAtMs, nowMs)
       timers.startSingleTimer(
         DwellTimerKey(slotId),
         DwellAlertTimerTick(slotId, mat.baseEntry.entryId),

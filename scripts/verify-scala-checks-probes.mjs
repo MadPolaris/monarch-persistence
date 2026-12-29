@@ -567,6 +567,74 @@ results.push(
     null
   )
 );
+results.push(
+  runHygieneProbe(
+    "probe-R36-duplicate-timer-math-rejected",
+    "src/custody/BadDupTimer.scala",
+    `package demo\nobject BadDupTimer { private[custody] def safeDeadlineMillis(a: Long, b: Long): Long = a + b }\n`,
+    "HYGIENE_DUPLICATE_TIMER_MATH"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R36-single-source-custody-timer-math-allowed",
+    "src/custody/CustodyTimerMath.scala",
+    `package demo\nobject CustodyTimerMath { def safeDeadlineMillis(a: Long, b: Long): Long = a + b }\n`,
+    null
+  )
+);
+
+// R-36 test-file class-tag weak assertion probe (negative + positive control)
+{
+  const runTestWeakProbe = (name, relTestPath, content, expectedRule) => {
+    const dir = mkTmp("monarch-probe-test-weak-");
+    try {
+      writeRel(dir, ".baseline.json", JSON.stringify({ schema: "scala-hygiene-baseline/v2", files: {} }));
+      writeRel(dir, "src/custody/Empty.scala", "package demo\nobject Empty\n");
+      writeRel(dir, relTestPath, content);
+      const res = spawnSync(
+        process.execPath,
+        [
+          hygieneScript,
+          "--root",
+          path.join(dir, "src"),
+          "--test-root",
+          path.join(dir, "test"),
+          "--baseline",
+          path.join(dir, ".baseline.json"),
+        ],
+        { cwd: dir, encoding: "utf8" }
+      );
+      const out = `${res.stdout}\n${res.stderr}`;
+      if (expectedRule === null) {
+        return res.status === 0
+          ? { name, ok: true, detail: "PASS-CONTROL (green as required)" }
+          : { name, ok: false, detail: `expected PASS, got rc=${res.status}: ${out.trim()}` };
+      }
+      return res.status !== 0 && out.includes(expectedRule)
+        ? { name, ok: true, detail: `RED-AS-REQUIRED (${expectedRule})` }
+        : { name, ok: false, detail: `expected RED with ${expectedRule}, got rc=${res.status}: ${out.trim().slice(0, 200)}` };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  results.push(
+    runTestWeakProbe(
+      "probe-R36-weak-assertion-class-tag-rejected",
+      "test/custody/BadClassTagSpec.scala",
+      `package demo\nclass BadClassTagSpec { def t(x: Any): Boolean = x.getClass.getSimpleName == "Done" }\n`,
+      "HYGIENE_WEAK_ASSERTION_CLASS_TAG"
+    )
+  );
+  results.push(
+    runTestWeakProbe(
+      "probe-R36-tck-driver-adapter-class-tag-allowed",
+      "test/custody/GoodContractTckDriversSpec.scala",
+      `package demo\nclass GoodContractTckDriversSpec { def evName(x: Any): String = x.getClass.getSimpleName }\n`,
+      null
+    )
+  );
+}
 
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

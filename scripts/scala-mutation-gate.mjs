@@ -1228,7 +1228,7 @@ async function main() {
       const fileRate = s.valid > 0 ? (s.killed / s.valid) * 100 : 100;
       const pctStr =
         s.totalCandidates === 0 ? "   N/A" : s.valid > 0 ? `${fileRate.toFixed(2)}%`.padStart(7) : "  0.00%";
-      const isShell = /\bEventSourcedBehavior\b/.test(sourceByFile.get(s.file) || "");
+      const isShell = /\bEventSourcedBehavior\s*\[/.test(sourceByFile.get(s.file) || "");
       const floor = isShell ? opts.minShellKillRate : opts.minFileKillRate;
       const floorApplies = floor > 0 && s.valid >= opts.minFileMutants;
       const floorFailed = floorApplies && fileRate < floor;
@@ -1249,6 +1249,11 @@ async function main() {
         `  ${path.basename(s.file).padEnd(30)} cand=${String(s.totalCandidates).padStart(3)} valid=${String(s.valid).padStart(3)} compErr=${String(s.compileError).padStart(2)} killed=${String(s.killed).padStart(3)} survived=${String(s.survived).padStart(2)} (${pctStr})${floorTag}`
       );
     }
+    const isHighRiskNonEquivalent = (s) =>
+      (/\bnowMs\s*<\s*deadline\b/.test(s.lineText || "") && /<\s*->\s*<=/.test(s.description || "")) ||
+      /\bcompareAndSet\s*\(\s*false\s*,\s*true\s*\)/.test(s.lineText || "");
+    const highRiskSurvivors = survivors.filter(isHighRiskNonEquivalent);
+
     console.log("\n=== Mutation Summary ===");
     console.log(`  Compiler:       ${compiler.label} (${engineLabel})`);
     console.log(`  Candidates:     ${allMutants.length}`);
@@ -1256,6 +1261,7 @@ async function main() {
     console.log(`  Compile errors: ${compileError} (limit: ${opts.maxCompileErrors})`);
     console.log(`  Killed:         ${killed}`);
     console.log(`  Survived:       ${survived}`);
+    console.log(`  High-risk surv: ${highRiskSurvivors.length}`);
     console.log(`  Kill rate:      ${killed} / ${valid} = ${killRate.toFixed(2)}%`);
     console.log(`  File floors:    shell>=${opts.minShellKillRate}% / file>=${opts.minFileKillRate}% (when valid>=${opts.minFileMutants}, violations=${fileFloorViolations.length})`);
     console.log(`  Elapsed:        ${elapsedSec}s`);
@@ -1270,7 +1276,8 @@ async function main() {
     if (survivors.length > 0) {
       console.log("\n=== Surviving Mutants ===");
       for (const s of survivors) {
-        console.log(`  [SURVIVED] ${s.id} ${s.file}:${s.line} [${s.category}] ${s.description}\n             ${s.lineText}`);
+        const riskTag = isHighRiskNonEquivalent(s) ? " [HIGH_RISK_NON_EQUIVALENT]" : "";
+        console.log(`  [SURVIVED]${riskTag} ${s.id} ${s.file}:${s.line} [${s.category}] ${s.description}\n             ${s.lineText}`);
       }
     }
 

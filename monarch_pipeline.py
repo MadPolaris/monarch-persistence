@@ -2633,6 +2633,7 @@ def run_stage(
     worker_sessions: dict[str, str] = slice_obj.setdefault("worker_sessions", {})
     worker_resume_counts: dict[str, int] = slice_obj.setdefault("worker_resume_counts", {})
     worker_session_usage: dict[str, dict[str, int]] = slice_obj.setdefault("worker_session_usage", {})
+    stage_run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}"
 
     if not dry_run:
         atomic_write_text(FEEDBACK_FILE, seed_feedback_text or "")
@@ -2658,6 +2659,7 @@ def run_stage(
                     "phase": "pre_gate_baseline",
                     "attempt": 0,
                     "event": "start",
+                    "run_id": stage_run_id,
                     "gate": pre_rendered_gate,
                 },
                 dry_run=dry_run,
@@ -2680,6 +2682,7 @@ def run_stage(
                     "phase": "pre_gate_baseline",
                     "attempt": 0,
                     "event": "done",
+                    "run_id": stage_run_id,
                     "gate": rendered_gate,
                     "ok": ok,
                     "elapsed_sec": round(g_elapsed, 2),
@@ -2688,6 +2691,16 @@ def run_stage(
                 dry_run=dry_run,
             )
             if not ok:
+                if g_summary.get("failure_kind") == "tool_fault":
+                    err_msg = (
+                        f"PRE_GATE_TOOL_FAULT: Baseline pre-gate '{rendered_gate}' failed with tool_fault "
+                        f"({g_elapsed:.1f}s) — aborting stage instead of dispatching blind Worker (R-36)."
+                    )
+                    log(f"[{slice_obj['id']}:{stage_name}] {err_msg}", "ERROR")
+                    record_round_feedback(
+                        slice_obj["id"], stage_name, 0, "pre_gate_tool_fault", "gate", "tool_fault", g_out[-8000:], dry_run=dry_run
+                    )
+                    return "failed", None, err_msg
                 log(
                     f"[{slice_obj['id']}:{stage_name}] Baseline pre-gate found gaps: {rendered_gate} ({g_elapsed:.1f}s) "
                     "— seeding exact diagnostics into Attempt 1 Worker.",
@@ -2759,75 +2772,98 @@ def run_stage(
                 full_worker_extra.append(("Previous Gate/Review Feedback", seed_feedback_text))
 
             protected_before = {} if dry_run else snapshot_protected_files(stage_name)
-            append_audit(
-                {
+            stage_worker_timeout = stage_cfg.get("worker_timeout_sec")
+            max_cold_rc3_retries = 2
+            cold_rc3_retries = 0
+            while True:
+                append_audit(
+                    {
+                        "slice_id": slice_obj["id"],
+                        "profile": profile_name,
+                        "stage": stage_name,
+                        "phase": "worker",
+                        "attempt": attempt,
+                        "event": "start",
+                        "run_id": stage_run_id,
+                        "model": model,
+                        "resumed": bool(active_conv_id),
+                    },
+                    dry_run=dry_run,
+                )
+                rc, worker_out, w_elapsed, w_meta = run_agent(
+                    config=config,
+                    model=model,
+                    role_prompt_path=worker_prompt,
+                    context_files=guardrail_contexts,
+                    extra_sections=worker_extra,
+                    fallback_extra_sections=full_worker_extra,
+                    log_tag=f"{slice_obj['id']}_{stage_name}_worker_a{attempt}",
+                    is_reviewer=False,
+                    resume_conversation_id=active_conv_id,
+                    timeout_override_sec=int(stage_worker_timeout) if stage_worker_timeout is not None else None,
+                    dry_run=dry_run,
+                )
+                if resume_enabled and w_meta.get("conversation_id"):
+                    worker_sessions[stage_name] = w_meta["conversation_id"]
+                    if active_conv_id:
+                        worker_resume_counts[stage_name] = prior_resumes + 1
+                    else:
+                        worker_resume_counts[stage_name] = 0
+                    if persist_cb and not dry_run:
+                        persist_cb()
+
+                audit_rec: dict[str, Any] = {
                     "slice_id": slice_obj["id"],
                     "profile": profile_name,
                     "stage": stage_name,
                     "phase": "worker",
                     "attempt": attempt,
-                    "event": "start",
+                    "event": "done",
+                    "run_id": stage_run_id,
                     "model": model,
                     "resumed": bool(active_conv_id),
-                },
-                dry_run=dry_run,
-            )
-            stage_worker_timeout = stage_cfg.get("worker_timeout_sec")
-            rc, worker_out, w_elapsed, w_meta = run_agent(
-                config=config,
-                model=model,
-                role_prompt_path=worker_prompt,
-                context_files=guardrail_contexts,
-                extra_sections=worker_extra,
-                fallback_extra_sections=full_worker_extra,
-                log_tag=f"{slice_obj['id']}_{stage_name}_worker_a{attempt}",
-                is_reviewer=False,
-                resume_conversation_id=active_conv_id,
-                timeout_override_sec=int(stage_worker_timeout) if stage_worker_timeout is not None else None,
-                dry_run=dry_run,
-            )
-            if resume_enabled and w_meta.get("conversation_id"):
-                worker_sessions[stage_name] = w_meta["conversation_id"]
-                if active_conv_id:
-                    worker_resume_counts[stage_name] = prior_resumes + 1
-                else:
-                    worker_resume_counts[stage_name] = 0
-                if persist_cb and not dry_run:
-                    persist_cb()
+                    "conversation_id": w_meta.get("conversation_id"),
+                    "rc": rc,
+                    "elapsed_sec": round(w_elapsed, 2),
+                    "snapshot_hashes": snapshot_hashes,
+                }
+                if w_meta.get("usage"):
+                    conv_id = w_meta.get("conversation_id")
+                    mem_prev = worker_session_usage.get(conv_id) if conv_id else None
+                    disk_prev = load_prior_audit_cumulative_usage(conv_id) if conv_id else None
+                    prev_cum = merge_usage_watermarks(mem_prev, disk_prev)
+                    delta_usage, next_cum = compute_delta_usage(w_meta["usage"], prev_cum)
+                    if rc != 0 and w_meta.get("num_turns") == 0:
+                        delta_usage = {k: 0 for k in delta_usage}
+                    if conv_id:
+                        worker_session_usage[conv_id] = next_cum
+                        if persist_cb and not dry_run:
+                            persist_cb()
+                    audit_rec["usage"] = delta_usage
+                    audit_rec["usage_is_delta"] = True
+                    audit_rec["cumulative_usage"] = next_cum
+                if w_meta.get("auth_slot"):
+                    audit_rec["auth_slot"] = w_meta["auth_slot"]
+                    audit_rec["auth_fingerprint"] = w_meta.get("auth_fingerprint")
+                append_audit(audit_rec, dry_run=dry_run)
 
-            audit_rec: dict[str, Any] = {
-                "slice_id": slice_obj["id"],
-                "profile": profile_name,
-                "stage": stage_name,
-                "phase": "worker",
-                "attempt": attempt,
-                "event": "done",
-                "model": model,
-                "resumed": bool(active_conv_id),
-                "conversation_id": w_meta.get("conversation_id"),
-                "rc": rc,
-                "elapsed_sec": round(w_elapsed, 2),
-                "snapshot_hashes": snapshot_hashes,
-            }
-            if w_meta.get("usage"):
-                conv_id = w_meta.get("conversation_id")
-                mem_prev = worker_session_usage.get(conv_id) if conv_id else None
-                disk_prev = load_prior_audit_cumulative_usage(conv_id) if conv_id else None
-                prev_cum = merge_usage_watermarks(mem_prev, disk_prev)
-                delta_usage, next_cum = compute_delta_usage(w_meta["usage"], prev_cum)
-                if rc != 0 and w_meta.get("num_turns") == 0:
-                    delta_usage = {k: 0 for k in delta_usage}
-                if conv_id:
-                    worker_session_usage[conv_id] = next_cum
-                    if persist_cb and not dry_run:
-                        persist_cb()
-                audit_rec["usage"] = delta_usage
-                audit_rec["usage_is_delta"] = True
-                audit_rec["cumulative_usage"] = next_cum
-            if w_meta.get("auth_slot"):
-                audit_rec["auth_slot"] = w_meta["auth_slot"]
-                audit_rec["auth_fingerprint"] = w_meta.get("auth_fingerprint")
-            append_audit(audit_rec, dry_run=dry_run)
+                if (
+                    rc == 3
+                    and not active_conv_id
+                    and w_elapsed < 90.0
+                    and not w_meta.get("all_slots_exhausted")
+                    and cold_rc3_retries < max_cold_rc3_retries
+                ):
+                    cold_rc3_retries += 1
+                    log(
+                        f"[{slice_obj['id']}:{stage_name}] Transient cold-start rc=3 ({w_elapsed:.1f}s); "
+                        f"auto-retrying ({cold_rc3_retries}/{max_cold_rc3_retries}) after 5s backoff (R-36)...",
+                        "WARN",
+                    )
+                    if not dry_run:
+                        time.sleep(5)
+                    continue
+                break
 
             # Enforce Worker filesystem boundary: fail-closed if harness, gates, prompts, or locked TCKs were modified
             if not dry_run and protected_before:
@@ -2893,6 +2929,7 @@ def run_stage(
                         "phase": "gate",
                         "attempt": attempt,
                         "event": "start",
+                        "run_id": stage_run_id,
                         "gate": gate_start_label,
                     },
                     dry_run=dry_run,
@@ -2976,6 +3013,7 @@ def run_stage(
                 "phase": "reviewer",
                 "attempt": attempt,
                 "event": "start",
+                "run_id": stage_run_id,
                 "model": reviewer_model,
             },
             dry_run=dry_run,
@@ -3003,6 +3041,7 @@ def run_stage(
             "phase": "reviewer",
             "attempt": attempt,
             "event": "done",
+            "run_id": stage_run_id,
             "model": reviewer_model,
             "conversation_id": r_meta.get("conversation_id"),
             "rc": r_rc,
@@ -3125,6 +3164,7 @@ def run_ring5_retrospective(
         f"({model}, accumulated_feedback={len(feedback_items)})...",
         "STAGE",
     )
+    retro_run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"_{os.getpid()}"
     append_audit(
         {
             "slice_id": slice_obj["id"],
@@ -3133,6 +3173,7 @@ def run_ring5_retrospective(
             "phase": "retrospective",
             "attempt": 1,
             "event": "start",
+            "run_id": retro_run_id,
             "model": model,
         },
         dry_run=dry_run,
@@ -3161,6 +3202,7 @@ def run_ring5_retrospective(
         "phase": "retrospective",
         "attempt": 1,
         "event": "done",
+        "run_id": retro_run_id,
         "model": model,
         "conversation_id": retro_meta.get("conversation_id"),
         "rc": rc,

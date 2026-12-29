@@ -290,9 +290,10 @@ final class CustodyPoolRuntimeHardeningSpec extends AnyFunSuite with BeforeAndAf
     val persisted = PersistenceTestKit(testKit.system)
       .persistedInStorage(CustodyPool.persistenceIdFor(pId))
       .toVector
-      .map(_.getClass.getSimpleName)
-    assert(persisted.contains("CustodyReservationExpired"))
-    assert(persisted.contains("CustodyDwellAlertEscalated"))
+    val persistedExpiredIds = persisted.collect { case e: CustodyReservationExpired => e.reservationId }
+    val persistedDwellPairs = persisted.collect { case e: CustodyDwellAlertEscalated => (e.entryId, e.newLevel) }
+    assert(persistedExpiredIds == Vector(CustodyReservationId("res-auto-1")))
+    assert(persistedDwellPairs == Vector((CustodyEntryId("ent-auto-2"), DwellAlertLevel.Escalated)))
     assert(expiredEvents.asScala.map(_.reservationId) == Seq(CustodyReservationId("res-auto-1")))
     assert(
       dwellEvents.asScala.map(e => (e.entryId, e.newLevel)) ==
@@ -894,11 +895,12 @@ final class CustodyPoolRuntimeHardeningSpec extends AnyFunSuite with BeforeAndAf
     val settings = CustodyPoolSettings
       .create(30.seconds, 60.seconds, 120.seconds, 50, 2)
       .fold(e => fail(e.toString), identity)
-    assert(CustodyPool.safeDelayMillis(100L, 100L) == 1L)
-    assert(CustodyPool.safeDelayMillis(105L, 100L) == 5L)
-    assert(CustodyPool.safeDelayMillis(Long.MaxValue, -10L) == CustodyPool.MaxTimerDelayMillis)
+    assert(CustodyTimerMath.safeDelayMillis(100L, 100L) == 1L)
+    assert(CustodyTimerMath.safeDelayMillis(105L, 100L) == 5L)
+    assert(CustodyTimerMath.safeDelayMillis(Long.MaxValue, -10L) == CustodyTimerMath.MaxTimerDelayMillis)
     assert(
-      CustodyPool.safeDelayMillis(100L + CustodyPool.MaxTimerDelayMillis + 1L, 100L) == CustodyPool.MaxTimerDelayMillis
+      CustodyTimerMath.safeDelayMillis(100L + CustodyTimerMath.MaxTimerDelayMillis + 1L, 100L) ==
+        CustodyTimerMath.MaxTimerDelayMillis
     )
     assert(CustodyPool.dwellTargetAtMillis(1000L, DwellAlertLevel.None, settings) == 61000L)
     assert(CustodyPool.dwellTargetAtMillis(1000L, DwellAlertLevel.Warning, settings) == 121000L)

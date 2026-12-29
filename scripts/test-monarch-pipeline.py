@@ -886,6 +886,139 @@ VERDICT: REJECT
             # With 7 clean extra repos, primary diff MUST get well over the old 20000//8=2500 budget (>14k chars!)
             self.assertGreater(len(out), 15_000)
 
+    def test_pre_gate_tool_fault_aborts_without_dispatching_worker(self):
+        """R-36: pre_gate_baseline failure_kind=tool_fault (e.g. OOM) MUST fast-fail instead of dispatching Worker."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            audit_file = td_path / "audit.jsonl"
+            feedback_file = td_path / "feedback.md"
+            rf_dir = td_path / "round_feedback"
+            cfg_file = td_path / "pipeline_config.json"
+            guardrail_file = td_path / "AGENTS.md"
+            prompt_file = td_path / "prompt.md"
+            cfg_file.write_text("{}", encoding="utf-8")
+            guardrail_file.write_text("# Guardrails\n", encoding="utf-8")
+            prompt_file.write_text("# Prompt\n", encoding="utf-8")
+
+            worker_called = {"n": 0}
+
+            def fake_run_agent(*args, **kwargs):
+                worker_called["n"] += 1
+                return 0, "should not run", 1.0, {}
+
+            def fake_run_gate(*args, **kwargs):
+                return False, "java.lang.OutOfMemoryError", 10.0, "gate --tier2", {
+                    "rc": 1,
+                    "failure_kind": "tool_fault",
+                    "findings_count": 0,
+                }
+
+            slice_obj = {"id": "W-TOOLFAULT", "title": "OOM probe", "slice_spec": "ProbeSpec"}
+            profile_cfg = {
+                "stages": {
+                    "harden": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "guardrails_files": [str(guardrail_file)],
+                        "worker_models": ["gemini-4-neon-high"],
+                        "reviewer_model": "gemini-4-neon-high",
+                        "max_retries": 2,
+                        "gate_timeout_sec": 60,
+                        "pre_gate_baseline": True,
+                        "gates": ["gate --tier2"],
+                    }
+                }
+            }
+            config = {"agent": {"resume_worker_sessions": False}, "git": {"auto_commit": False}}
+            with mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file), mock.patch.object(
+                mp, "FEEDBACK_FILE", feedback_file
+            ), mock.patch.object(mp, "ROUND_FEEDBACK_DIR", rf_dir), mock.patch.object(
+                mp, "CONFIG_FILE", cfg_file
+            ), mock.patch.object(mp, "run_agent", side_effect=fake_run_agent), mock.patch.object(
+                mp, "run_gate", side_effect=fake_run_gate
+            ):
+                outcome, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    profile_cfg=profile_cfg,
+                    stage_name="harden",
+                    config=config,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+                self.assertEqual(outcome, "failed")
+                self.assertIn("PRE_GATE_TOOL_FAULT", err or "")
+                self.assertEqual(worker_called["n"], 0)
+
+    def test_cold_start_rc3_auto_retries_and_audit_rows_include_run_id(self):
+        """R-36: cold-start rc=3 (<90s, resumed=False) auto-retries without burning attempt; all audit rows carry run_id."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            audit_file = td_path / "audit.jsonl"
+            feedback_file = td_path / "feedback.md"
+            cfg_file = td_path / "pipeline_config.json"
+            guardrail_file = td_path / "AGENTS.md"
+            prompt_file = td_path / "prompt.md"
+            cfg_file.write_text("{}", encoding="utf-8")
+            guardrail_file.write_text("# Guardrails\n", encoding="utf-8")
+            prompt_file.write_text("# Prompt\n", encoding="utf-8")
+
+            worker_calls = {"n": 0}
+
+            def fake_run_agent(*args, **kwargs):
+                if kwargs.get("is_reviewer"):
+                    return 0, "VERDICT: APPROVE\n", 5.0, {"conversation_id": "rev-r36"}
+                worker_calls["n"] += 1
+                if worker_calls["n"] == 1:
+                    return 3, "transient cold start failure", 22.0, {"conversation_id": "wrk-fail"}
+                return 0, "worker ok", 15.0, {"conversation_id": "wrk-ok"}
+
+            def fake_run_gate(*args, **kwargs):
+                return True, "ok", 2.0, "echo gate", {"rc": 0, "findings_count": 0}
+
+            slice_obj = {"id": "W-RC3", "title": "RC3 probe", "slice_spec": "ProbeSpec"}
+            profile_cfg = {
+                "stages": {
+                    "code": {
+                        "worker_prompt": str(prompt_file),
+                        "reviewer_prompt": str(prompt_file),
+                        "guardrails_files": [str(guardrail_file)],
+                        "worker_models": ["gemini-4-neon-high"],
+                        "reviewer_model": "gemini-4-neon-high",
+                        "max_retries": 1,
+                        "gate_timeout_sec": 60,
+                        "gates": ["echo gate"],
+                    }
+                }
+            }
+            config = {"agent": {"resume_worker_sessions": False}, "git": {"auto_commit": False}}
+            with mock.patch.object(mp, "AUDIT_LOG_FILE", audit_file), mock.patch.object(
+                mp, "FEEDBACK_FILE", feedback_file
+            ), mock.patch.object(mp, "CONFIG_FILE", cfg_file), mock.patch.object(
+                mp, "snapshot_protected_files", return_value={}
+            ), mock.patch.object(mp, "collect_cross_repo_diff", return_value="diff"), mock.patch.object(
+                mp, "run_agent", side_effect=fake_run_agent
+            ), mock.patch.object(mp, "run_gate", side_effect=fake_run_gate), mock.patch.object(
+                mp.time, "sleep", return_value=None
+            ):
+                outcome, _, err = mp.run_stage(
+                    slice_obj=slice_obj,
+                    profile_name="scala-persistence",
+                    profile_cfg=profile_cfg,
+                    stage_name="code",
+                    config=config,
+                    slice_packet_text="# Packet",
+                    dry_run=False,
+                    no_git_commit=True,
+                )
+                self.assertEqual(outcome, "ok", err)
+                self.assertEqual(worker_calls["n"], 2)
+                rows = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                for r in rows:
+                    if r.get("phase") in ("worker", "reviewer"):
+                        self.assertTrue(r.get("run_id"), f"Missing run_id on {r}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
