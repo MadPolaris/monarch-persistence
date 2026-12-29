@@ -45,6 +45,8 @@ message ManagerQueuedRegistrationPO {
   int64 byte_size = 7;
   string group_key = 8;
   int64 registered_at_millis = 9;
+  int64 priority_tier = 10;
+  optional int64 deadline_millis = 11;
 }
 
 message ManagerInFlightAllocationPO {

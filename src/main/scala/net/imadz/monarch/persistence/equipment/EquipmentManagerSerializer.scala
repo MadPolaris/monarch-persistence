@@ -213,8 +213,9 @@ object EquipmentManagerSerializer {
 
   def stateFromProto(po: EquipmentManagerStatePO): EquipmentManagerState = {
     requireSchema(po.schemaVersion)
-    val queued   = po.queued.map(queuedFromProto).toVector
+    val queued   = decodeUniqueQueued(po.queued)
     val inFlight = decodeUniqueInFlight(po.inFlight)
+    validateNoQueuedInFlightOverlap(queued, inFlight)
     val auth = AuthoritativeGenerations(
       system = po.systemGen,
       workOrders = po.workOrderGens.map { case (k, v) => WorkOrderId(k) -> v },
@@ -245,6 +246,17 @@ object EquipmentManagerSerializer {
     )
   }
 
+  private def decodeUniqueQueued(
+      raw: Seq[ManagerQueuedRegistrationPO]
+  ): Vector[ManagerQueuedEntry] = {
+    val entries   = raw.map(queuedFromProto).toVector
+    val uniqueIds = entries.map(_.processBatchId).toSet
+    if (uniqueIds.size != entries.size) {
+      throw new IllegalArgumentException("duplicate process_batch_id in manager snapshot queued")
+    }
+    entries
+  }
+
   private def decodeUniqueInFlight(
       raw: Seq[ManagerInFlightAllocationPO]
   ): Map[EquipmentAreaBatchId, ManagerInFlightEntry] = {
@@ -254,6 +266,19 @@ object EquipmentManagerSerializer {
       throw new IllegalArgumentException("duplicate equipment_area_batch_id in manager snapshot")
     }
     asMap
+  }
+
+  private def validateNoQueuedInFlightOverlap(
+      queued: Vector[ManagerQueuedEntry],
+      inFlight: Map[EquipmentAreaBatchId, ManagerInFlightEntry]
+  ): Unit = {
+    val queuedIds   = queued.map(_.processBatchId).toSet
+    val inFlightIds = inFlight.values.flatMap(_.processBatchIds).toSet
+    val overlap     = queuedIds.intersect(inFlightIds)
+    if (overlap.nonEmpty) {
+      val ids = overlap.map(_.value).toVector.sorted.mkString(",")
+      throw new IllegalArgumentException(s"duplicate process_batch_id across queued and in_flight in manager snapshot: $ids")
+    }
   }
 
   private def prepareFailedToProto(e: EquipmentManagerEvent.AreaPrepareFailedAccounted): AreaPrepareFailedAccountedPO = {
@@ -312,10 +337,34 @@ object EquipmentManagerSerializer {
       amountMinor = q.amountMinor,
       byteSize = q.byteSize,
       groupKey = q.groupKey.value,
-      registeredAtMillis = q.registeredAtMillis
+      registeredAtMillis = q.registeredAtMillis,
+      priorityTier = q.priorityTier,
+      deadlineMillis = q.deadlineMillis
     )
 
-  private def queuedFromProto(p: ManagerQueuedRegistrationPO): ManagerQueuedEntry =
+  private def validateQueuedProto(p: ManagerQueuedRegistrationPO): Unit = {
+    if (p.processBatchId.trim.isEmpty) {
+      throw new IllegalArgumentException("process_batch_id must be non-blank")
+    }
+    if (p.itemCount <= 0L) {
+      throw new IllegalArgumentException(s"item_count must be > 0, got: ${p.itemCount}")
+    }
+    if (p.byteSize <= 0L) {
+      throw new IllegalArgumentException(s"byte_size must be > 0, got: ${p.byteSize}")
+    }
+    if (p.registeredAtMillis < 0L) {
+      throw new IllegalArgumentException(s"registered_at_millis must be >= 0, got: ${p.registeredAtMillis}")
+    }
+    if (p.priorityTier < 0L) {
+      throw new IllegalArgumentException(s"priority_tier must be >= 0, got: ${p.priorityTier}")
+    }
+    p.deadlineMillis.foreach { d =>
+      if (d < 0L) throw new IllegalArgumentException(s"deadline_millis must be >= 0, got: $d")
+    }
+  }
+
+  private def queuedFromProto(p: ManagerQueuedRegistrationPO): ManagerQueuedEntry = {
+    validateQueuedProto(p)
     ManagerQueuedEntry(
       processBatchId = ProcessBatchId(p.processBatchId),
       workOrderId = WorkOrderId(p.workOrderId),
@@ -325,8 +374,11 @@ object EquipmentManagerSerializer {
       amountMinor = p.amountMinor,
       byteSize = p.byteSize,
       groupKey = GroupKey(p.groupKey),
-      registeredAtMillis = p.registeredAtMillis
+      registeredAtMillis = p.registeredAtMillis,
+      priorityTier = p.priorityTier,
+      deadlineMillis = p.deadlineMillis
     )
+  }
 
   private def inFlightToProto(f: ManagerInFlightEntry): ManagerInFlightAllocationPO =
     ManagerInFlightAllocationPO(

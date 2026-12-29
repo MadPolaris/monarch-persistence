@@ -4,13 +4,18 @@ import akka.actor.testkit.typed.scaladsl.ActorTestKit
 import akka.serialization.SerializationExtension
 import com.typesafe.config.ConfigFactory
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{CustodyLocationRef, CustodyReservationId}
 import net.imadz.monarch.persistence.equipment.EquipmentHostEvent._
 import net.imadz.monarch.persistence.equipment.proto.{
   EquipmentHostEventPO,
   EquipmentHostStatePO,
+  HostActiveTaskPO,
   HostAuthoritativeGenerationUpdatedPO,
+  HostMaterialDepartedPO,
   HostPrepareRequestedPO,
-  HostRotationScopePO
+  HostRotationScopePO,
+  HostTokenGenerationsPO,
+  HostEncodedPayloadPO
 }
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
@@ -115,7 +120,9 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         HostAuthoritativeGenerationUpdated(RotationScope.WorkOrderScope(woId), 3L, 101L),
         HostAuthoritativeGenerationUpdated(RotationScope.LotScope(woId, lotId), 4L, 102L),
         HostAuthoritativeGenerationUpdated(RotationScope.AreaScope(areaId), 5L, 103L),
-        PrepareRequested(eqId, areaId, eabId, woId, lotId, pbId, nodeId, 1L, 1L, gens, payload, 110L),
+        PrepareRequested(eqId, areaId, eabId, woId, lotId, pbId, nodeId, 1L, 1L, gens, payload, 110L, Some(42L)),
+        PrepareRequested(eqId, areaId, eabId, woId, lotId, pbId, nodeId, 1L, 1L, gens, payload, 111L, Some(1L)),
+        PrepareRequested(eqId, areaId, eabId, woId, lotId, pbId, nodeId, 1L, 1L, gens, payload, 112L, None),
         PrepareSucceeded(eabId, 1L, 1L, 120L),
         PrepareRejected(
           eabId,
@@ -230,7 +237,50 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         ),
         HeartbeatLostRecorded(eqId, areaId, eabId, 1L, EquipmentHostRejectCodes.HeartbeatTimeout, 2100L),
         MaterialDepartedRecorded(eqId, areaId, eabId, 1L, needsPostConditioning = true, 2200L),
-        MaterialDepartedRecorded(eqId, areaId, eabId, 1L, needsPostConditioning = false, 2201L),
+        MaterialDepartedRecorded(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          needsPostConditioning = false,
+          2201L,
+          Some(
+            MaterialDepartedHandoffRecord.ReservedDestinationRecord(
+              CustodyReservationId("res-ser-1"),
+              CustodyLocationRef("custody:pool-1:slot-1")
+            )
+          )
+        ),
+        MaterialDepartedRecorded(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          needsPostConditioning = true,
+          2202L,
+          Some(
+            MaterialDepartedHandoffRecord.TerminalVerifiedExitRecord(
+              operatorId = "op-exit-1",
+              reason = "verified-shipment-complete",
+              exitRef = Some("ship-doc-7")
+            )
+          )
+        ),
+        MaterialDepartedRecorded(
+          eqId,
+          areaId,
+          eabId,
+          1L,
+          needsPostConditioning = false,
+          2203L,
+          Some(
+            MaterialDepartedHandoffRecord.TerminalVerifiedExitRecord(
+              operatorId = "op-exit-2",
+              reason = "verified-scrap-exit",
+              exitRef = None
+            )
+          )
+        ),
         PostConditioningCompletedRecorded(eqId, areaId, eabId, 1L, 2300L),
         FeedbackAcked(pbId, fbId, 2400L),
         PassivationRecorded(eqId, areaId, RejectDisposition.Harmless, "PASSIVATED", keptAlive = false, 2500L),
@@ -286,7 +336,8 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
             heartbeatLost = true,
             heartbeatLostReason = Some(EquipmentHostRejectCodes.HeartbeatTimeout),
             verificationRequired = true,
-            verificationReason = Some("INTERLOCK_OPEN")
+            verificationReason = Some("INTERLOCK_OPEN"),
+            itemCount = Some(42L)
           )
         ),
         provenanceAnchor = Some(EquipmentProvenanceAnchor(eqId, areaId, eabId, 1000L, Some(2200L))),
@@ -301,6 +352,14 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
           val decoded = serializer.fromBinary(serializer.toBinary(s), EquipmentHostSerializer.StateManifest)
           decoded shouldBe s
         }
+      }
+
+      // Valid lower-boundary (Some(1L)) and absent (None) HostActiveTaskContext.itemCount snapshot round-trips (R-35)
+      Vector(Some(1L), None).foreach { countOpt =>
+        val variantState = baseState.copy(activeTask = baseState.activeTask.map(_.copy(itemCount = countOpt)))
+        serializer.manifest(variantState) shouldBe EquipmentHostSerializer.StateManifest
+        val decoded = serializer.fromBinary(serializer.toBinary(variantState), EquipmentHostSerializer.StateManifest)
+        decoded shouldBe variantState
       }
     }
 
@@ -369,6 +428,113 @@ class EquipmentHostSerializerSpec extends AnyWordSpec with Matchers with BeforeA
         )
       }
       unknownScopeKind.getMessage shouldBe "unknown rotation scope kind: 99"
+
+      // Wave 2b4 negative probes: non-positive itemCount & malformed custody handoff records
+      val validGenPo = HostTokenGenerationsPO(1L, 1L, 1L, 1L)
+      val validPayPo = HostEncodedPayloadPO("codec", 1, com.google.protobuf.ByteString.copyFromUtf8("x"))
+      Vector(0L -> "item_count must be > 0, got: 0", -1L -> "item_count must be > 0, got: -1").foreach {
+        case (badCount, expectedMsg) =>
+          intercept[IllegalArgumentException] {
+            EquipmentHostProtoConverters.eventFromProto(
+              EquipmentHostEventPO(
+                schemaVersion = 1,
+                event = EquipmentHostEventPO.Event.PrepareRequested(
+                  HostPrepareRequestedPO(
+                    equipmentId = eqId.value,
+                    areaId = areaId.value,
+                    equipmentAreaBatchId = eabId.value,
+                    workOrderId = woId.value,
+                    lotId = lotId.value,
+                    processBatchId = pbId.value,
+                    nodeId = nodeId.value,
+                    taskRunEpoch = 1L,
+                    transitionEpoch = 1L,
+                    startGen = Some(validGenPo),
+                    frozenPayload = Some(validPayPo),
+                    enteredAtMillis = 100L,
+                    itemCount = Some(badCount)
+                  )
+                )
+              )
+            )
+          }.getMessage shouldBe expectedMsg
+      }
+
+      Vector(0L -> "item_count must be > 0, got: 0", -5L -> "item_count must be > 0, got: -5").foreach {
+        case (badCount, expectedMsg) =>
+          intercept[IllegalArgumentException] {
+            EquipmentHostProtoConverters.stateFromProto(
+              EquipmentHostStatePO(
+                schemaVersion = 1,
+                equipmentId = eqId.value,
+                areaId = areaId.value,
+                executionState = 5,
+                occupancyPhase = 2,
+                activeAreaBatchId = Some(eabId.value),
+                taskRunEpoch = 1L,
+                epochValid = true,
+                activeTask = Some(
+                  HostActiveTaskPO(
+                    workOrderId = woId.value,
+                    lotId = lotId.value,
+                    processBatchId = pbId.value,
+                    nodeId = nodeId.value,
+                    equipmentAreaBatchId = eabId.value,
+                    startGen = Some(validGenPo),
+                    frozenPayload = Some(validPayPo),
+                    itemCount = Some(badCount)
+                  )
+                )
+              )
+            )
+          }.getMessage shouldBe expectedMsg
+      }
+
+      val baseDepPo = HostMaterialDepartedPO(eqId.value, areaId.value, eabId.value, 1L, needsPostConditioning = false, 200L)
+      val badHandoffs: Vector[(HostMaterialDepartedPO, String)] = Vector(
+        baseDepPo.copy(custodyHandoffKind = Some("UnknownKind")) -> "unknown custody_handoff_kind: UnknownKind",
+        baseDepPo.copy(custodyHandoffKind = Some("None")) -> "unknown custody_handoff_kind: None",
+        baseDepPo.copy(custodyReservationId = Some("r1")) -> "unexpected field for custody_handoff_kind: custody_reservation_id",
+        baseDepPo.copy(custodyDestinationRef = Some("d1")) -> "unexpected field for custody_handoff_kind: custody_destination_ref",
+        baseDepPo.copy(terminalExitOperatorId = Some("op")) -> "unexpected field for custody_handoff_kind: terminal_exit_operator_id",
+        baseDepPo.copy(terminalExitReason = Some("rsn")) -> "unexpected field for custody_handoff_kind: terminal_exit_reason",
+        baseDepPo.copy(terminalExitRef = Some("ref")) -> "unexpected field for custody_handoff_kind: terminal_exit_ref",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = None, custodyDestinationRef = Some("d1")) ->
+          "missing or blank required field: custody_reservation_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("   "), custodyDestinationRef = Some("d1")) ->
+          "missing or blank required field: custody_reservation_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("r1"), custodyDestinationRef = None) ->
+          "missing or blank required field: custody_destination_ref",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("r1"), custodyDestinationRef = Some("   ")) ->
+          "missing or blank required field: custody_destination_ref",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("r1"), custodyDestinationRef = Some("d1"), terminalExitOperatorId = Some("op")) ->
+          "unexpected field for custody_handoff_kind: terminal_exit_operator_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("r1"), custodyDestinationRef = Some("d1"), terminalExitReason = Some("rsn")) ->
+          "unexpected field for custody_handoff_kind: terminal_exit_reason",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.ReservedDestinationName), custodyReservationId = Some("r1"), custodyDestinationRef = Some("d1"), terminalExitRef = Some("ref")) ->
+          "unexpected field for custody_handoff_kind: terminal_exit_ref",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = None, terminalExitReason = Some("rsn")) ->
+          "missing or blank required field: terminal_exit_operator_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("  "), terminalExitReason = Some("rsn")) ->
+          "missing or blank required field: terminal_exit_operator_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("op"), terminalExitReason = None) ->
+          "missing or blank required field: terminal_exit_reason",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("op"), terminalExitReason = Some("   ")) ->
+          "missing or blank required field: terminal_exit_reason",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("op"), terminalExitReason = Some("rsn"), terminalExitRef = Some("   ")) ->
+          "blank optional field: terminal_exit_ref",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("op"), terminalExitReason = Some("rsn"), custodyReservationId = Some("r1")) ->
+          "unexpected field for custody_handoff_kind: custody_reservation_id",
+        baseDepPo.copy(custodyHandoffKind = Some(CustodyHandoffProof.TerminalVerifiedExitName), terminalExitOperatorId = Some("op"), terminalExitReason = Some("rsn"), custodyDestinationRef = Some("d1")) ->
+          "unexpected field for custody_handoff_kind: custody_destination_ref"
+      )
+      badHandoffs.foreach { case (po, expectedMsg) =>
+        intercept[IllegalArgumentException] {
+          EquipmentHostProtoConverters.eventFromProto(
+            EquipmentHostEventPO(schemaVersion = 1, event = EquipmentHostEventPO.Event.MaterialDeparted(po))
+          )
+        }.getMessage shouldBe expectedMsg
+      }
     }
   }
 }

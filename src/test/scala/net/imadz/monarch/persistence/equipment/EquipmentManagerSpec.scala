@@ -258,6 +258,7 @@ class EquipmentManagerSpec
     // @spec: EM_PULL_GROUPED_ACTIVE, EM_PULL_GROUPED_HELD, EM_PULL_SINGLE_ACTIVE, EM_PULL_SINGLE_HELD
     "enforce GroupingPolicy AcrossWorkOrdersByGroupKey without mutating lotId and respect concurrency and exclusion" in {
       val areaId = uniqueArea("area-group")
+      val tickMs = new java.util.concurrent.atomic.AtomicLong(0L)
       val mgr = testKit.spawn(
         EquipmentManager[WholeBatchInput[String], String](
           areaId = areaId,
@@ -269,7 +270,7 @@ class EquipmentManagerSpec
             grouping = GroupingPolicy.AcrossWorkOrdersByGroupKey()
           ),
           proofVerifier = verifier,
-          clock = () => baseTime
+          clock = () => baseTime.plusMillis(tickMs.incrementAndGet())
         )
       )
 

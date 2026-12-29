@@ -2,7 +2,7 @@ package net.imadz.monarch.persistence.equipment
 
 import akka.actor.typed.scaladsl.AskPattern._
 import akka.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
-import akka.actor.typed.{ActorRef, Behavior, Scheduler}
+import akka.actor.typed.{ActorRef, Behavior, PostStop, Scheduler}
 import akka.persistence.typed.scaladsl.{Effect, EventSourcedBehavior, RetentionCriteria}
 import akka.persistence.typed.{PersistenceId, RecoveryCompleted}
 import akka.util.Timeout
@@ -64,6 +64,7 @@ object EquipmentHost {
           eventHandler = (state, event) => state.applyEvent(event)
         ).receiveSignal {
           case (state, RecoveryCompleted) => runtime.onRecoveryCompleted(state)
+          case (_, PostStop)              => timers.cancelAll()
         }.withRetention(
           RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
         ).withTagger(_ => Set(net.imadz.monarch.persistence.readside.MonarchProjectionTags.ReadSide))
@@ -175,24 +176,25 @@ object EquipmentHost {
       val now = clock()
       val target = CommandFencingTarget(cmd.workOrderId, cmd.lotId, areaId, equipmentId, activeStartGen = None)
       val validation = for {
-        _       <- requireCapability(LifecycleCommandKind.Prepare)
-        _       <- requireNotPassivating()
-        _       <- state.occupancy.requireAvailableFor(state.executionState)
-        _       <- FencingValidator.validateAtHostFinal(
-                     cmd.token,
-                     LifecycleCommandKind.Prepare,
-                     target,
-                     state.authoritative,
-                     proofVerifier,
-                     now
-                   )
-        encoded <- inputCodec.encode(cmd.input)
-      } yield encoded
+        _         <- requireCapability(LifecycleCommandKind.Prepare)
+        _         <- requireNotPassivating()
+        _         <- state.occupancy.requireAvailableFor(state.executionState)
+        _         <- FencingValidator.validateAtHostFinal(
+                       cmd.token,
+                       LifecycleCommandKind.Prepare,
+                       target,
+                       state.authoritative,
+                       proofVerifier,
+                       now
+                     )
+        itemCount <- resolvePrepareItemCount(cmd)
+        encoded   <- inputCodec.encode(cmd.input)
+      } yield (encoded, itemCount)
 
       validation match {
         case Left(reject) =>
           Effect.reply(cmd.replyTo)(HostCommandReply.Rejected(reject, state.executionState))
-        case Right(encoded) =>
+        case Right((encoded, itemCount)) =>
           val taskEpoch  = state.nextTaskRunEpoch
           val transEpoch = state.nextTransitionEpoch
           val startGen   = state.authoritative.vectorFor(cmd.workOrderId, cmd.lotId, areaId)
@@ -208,7 +210,8 @@ object EquipmentHost {
             transitionEpoch = transEpoch,
             startGen = startGen,
             frozenPayload = encoded,
-            enteredAtMillis = now.toEpochMilli
+            enteredAtMillis = now.toEpochMilli,
+            itemCount = itemCount
           )
           Effect.persist(ev).thenRun { _ =>
             activeHookTransitionEpoch = transEpoch
@@ -622,28 +625,32 @@ object EquipmentHost {
         state: EquipmentHostState,
         msg: ReportMaterialDeparted[In, RawFeedback]
     ): HostEf = {
+      val nowMillis = clock().toEpochMilli
       val validated = for {
         _     <- requireEquipmentMatch(msg.event.equipmentId)
         reply <- state.occupancy.onMaterialDeparted(msg.event)
-        _     <- reply match {
-                   case _: OccupancyTransitionReply.Applied => validateDepartedTimestamp(state, msg.event.atMillis)
-                   case _: OccupancyTransitionReply.AlreadyApplied => Right(())
-                 }
-      } yield reply
+        handoffOpt <- reply match {
+                        case _: OccupancyTransitionReply.Applied =>
+                          validateAppliedDeparture(state, msg, nowMillis)
+                        case _: OccupancyTransitionReply.AlreadyApplied =>
+                          Right(None)
+                      }
+      } yield (reply, handoffOpt)
 
       validated match {
         case Left(reject) =>
           Effect.reply(msg.replyTo)(Left(reject))
-        case Right(reply: OccupancyTransitionReply.AlreadyApplied) =>
+        case Right((reply: OccupancyTransitionReply.AlreadyApplied, _)) =>
           Effect.reply(msg.replyTo)(Right(reply))
-        case Right(reply: OccupancyTransitionReply.Applied) =>
+        case Right((reply: OccupancyTransitionReply.Applied, handoffOpt)) =>
           val ev = MaterialDepartedRecorded(
             equipmentId = equipmentId,
             areaId = areaId,
             equipmentAreaBatchId = msg.event.areaBatchId,
             taskRunEpoch = msg.event.taskRunEpoch,
             needsPostConditioning = msg.event.needsPostConditioning,
-            departedAtMillis = msg.event.atMillis
+            departedAtMillis = msg.event.atMillis,
+            handoffRecord = handoffOpt
           )
           Effect.persist(ev).thenRun { _ =>
             if (reply.capacityReleased) {
@@ -652,6 +659,41 @@ object EquipmentHost {
             msg.replyTo ! Right(reply)
           }
       }
+    }
+
+    private def validateAppliedDeparture(
+        state: EquipmentHostState,
+        msg: ReportMaterialDeparted[In, RawFeedback],
+        nowMillis: Long
+    ): Either[RejectCode, Option[MaterialDepartedHandoffRecord]] =
+      for {
+        _ <- validateDepartedTimestamp(state, msg.event.atMillis)
+        h <- EquipmentHostHandoffValidator.validate(
+               requireReservation = settings.requireCustodyReservation,
+               proofOpt = msg.custodyHandoff,
+               event = msg.event,
+               activeTask = state.activeTask,
+               nowMillis = nowMillis
+             )
+      } yield h
+
+    private def resolvePrepareItemCount(cmd: PrepareCommand[In, RawFeedback]): Either[RejectCode, Option[Long]] =
+      (cmd.itemCount, extractManifestItemCount(cmd.input)) match {
+        case (Some(n), _) if n <= 0L =>
+          Left(CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch))
+        case (Some(n), Some(m)) if m != n =>
+          Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.PrepareItemCountMismatch))
+        case (Some(n), _) =>
+          Right(Some(n))
+        case (None, Some(m)) if m <= 0L =>
+          Left(CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch))
+        case (None, manifestOpt) =>
+          Right(manifestOpt)
+      }
+
+    private def extractManifestItemCount(input: In): Option[Long] = input match {
+      case shape: BatchInputShape[_] => Some(shape.manifest.itemCount)
+      case _                         => None
     }
 
     private def handlePostConditioningCompleted(

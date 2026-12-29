@@ -3,6 +3,8 @@ package net.imadz.monarch.persistence.equipment
 import akka.actor.typed.{ActorRef, ActorSystem}
 import akka.serialization.SerializationExtension
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.controlplane.ControlActorContext
+import net.imadz.monarch.persistence.custody.{CustodyLocationRef, CustodyReservationId}
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -28,6 +30,10 @@ object EquipmentHostRejectCodes {
   val FeedbackProcessBatchMismatch: String   = "HOST_FEEDBACK_PROCESS_BATCH_MISMATCH"
   val VerificationAuditRequired: String      = "HOST_VERIFICATION_AUDIT_REQUIRED"
   val HostNotInVerification: String          = "HOST_NOT_IN_VERIFICATION"
+  val UnloadReservationRequired: String      = "UNLOAD_RESERVATION_REQUIRED"
+  val ReservationExpired: String             = "RESERVATION_EXPIRED"
+  val ReservationMismatch: String            = "RESERVATION_MISMATCH"
+  val PrepareItemCountMismatch: String       = "HOST_PREPARE_ITEM_COUNT_MISMATCH"
 }
 
 /** Validated, fully parameterized settings for `EquipmentHost` (zero hardcoded timeout or backoff defaults). */
@@ -40,7 +46,8 @@ sealed abstract case class EquipmentHostSettings private (
     transitionTimeout: Option[FiniteDuration],
     snapshotEvery: Int,
     keepNSnapshots: Int,
-    maxOccupancyHistorySize: Int
+    maxOccupancyHistorySize: Int,
+    requireCustodyReservation: Boolean
 )
 
 object EquipmentHostSettings {
@@ -54,7 +61,8 @@ object EquipmentHostSettings {
       transitionTimeout: Option[FiniteDuration],
       snapshotEvery: Int,
       keepNSnapshots: Int,
-      maxOccupancyHistorySize: Int = BoundedIdempotencyWindow.DefaultMaxSize
+      maxOccupancyHistorySize: Int = BoundedIdempotencyWindow.DefaultMaxSize,
+      requireCustodyReservation: Boolean = true
   ): Either[RejectCode, EquipmentHostSettings] =
     for {
       _ <- requirePositiveDuration("heartbeatTimeout", heartbeatTimeout)
@@ -74,7 +82,8 @@ object EquipmentHostSettings {
       transitionTimeout = transitionTimeout,
       snapshotEvery = snapshotEvery,
       keepNSnapshots = keepNSnapshots,
-      maxOccupancyHistorySize = maxOccupancyHistorySize
+      maxOccupancyHistorySize = maxOccupancyHistorySize,
+      requireCustodyReservation = requireCustodyReservation
     ) {}
 
   private def requirePositiveDuration(name: String, d: FiniteDuration): Either[RejectCode, Unit] =
@@ -147,6 +156,147 @@ object VerificationResolution {
   case object ConfirmedStoppedAwaitingUnload extends VerificationResolution
 }
 
+/** Fail-closed proof of destination custody required on `ReportMaterialDeparted` when `requireCustodyReservation` is
+  * enabled (Reserve-Before-Unload).
+  */
+sealed trait CustodyHandoffProof {
+  def kindName: String
+}
+
+object CustodyHandoffProof {
+  val NoneName: String                 = "None"
+  val ReservedDestinationName: String  = "ReservedDestination"
+  val TerminalVerifiedExitName: String = "TerminalVerifiedExit"
+
+  final case class ReservedDestination(
+      reservationId: CustodyReservationId,
+      destinationRef: CustodyLocationRef,
+      processBatchId: ProcessBatchId,
+      equipmentAreaBatchId: EquipmentAreaBatchId,
+      leaseExpiresAtMillis: Long
+  ) extends CustodyHandoffProof {
+    override val kindName: String = ReservedDestinationName
+  }
+
+  final case class TerminalVerifiedExit(
+      actor: ControlActorContext,
+      exitRef: Option[String] = None
+  ) extends CustodyHandoffProof {
+    override val kindName: String = TerminalVerifiedExitName
+  }
+}
+
+/** Durable audit record persisted on `MaterialDepartedRecorded` when a custody handoff proof is validated. */
+sealed trait MaterialDepartedHandoffRecord {
+  def kindName: String
+}
+
+object MaterialDepartedHandoffRecord {
+
+  final case class ReservedDestinationRecord(
+      reservationId: CustodyReservationId,
+      destinationRef: CustodyLocationRef
+  ) extends MaterialDepartedHandoffRecord {
+    override val kindName: String = CustodyHandoffProof.ReservedDestinationName
+  }
+
+  final case class TerminalVerifiedExitRecord(
+      operatorId: String,
+      reason: String,
+      exitRef: Option[String] = None
+  ) extends MaterialDepartedHandoffRecord {
+    override val kindName: String = CustodyHandoffProof.TerminalVerifiedExitName
+  }
+}
+
+private[equipment] object EquipmentHostHandoffValidator {
+
+  def validate(
+      requireReservation: Boolean,
+      proofOpt: Option[CustodyHandoffProof],
+      event: MaterialDeparted,
+      activeTask: Option[HostActiveTaskContext],
+      nowMillis: Long
+  ): Either[RejectCode, Option[MaterialDepartedHandoffRecord]] =
+    if (!requireReservation) {
+      Right(None)
+    } else {
+      proofOpt match {
+        case None =>
+          Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.UnloadReservationRequired))
+        case Some(proof) =>
+          validateProof(proof, event, activeTask, nowMillis).map(Some.apply)
+      }
+    }
+
+  private def validateProof(
+      proof: CustodyHandoffProof,
+      event: MaterialDeparted,
+      activeTask: Option[HostActiveTaskContext],
+      nowMillis: Long
+  ): Either[RejectCode, MaterialDepartedHandoffRecord] = proof match {
+    case res: CustodyHandoffProof.ReservedDestination =>
+      validateReserved(res, event, activeTask, nowMillis)
+    case term: CustodyHandoffProof.TerminalVerifiedExit =>
+      validateTerminalExit(term)
+  }
+
+  private def validateReserved(
+      res: CustodyHandoffProof.ReservedDestination,
+      event: MaterialDeparted,
+      activeTask: Option[HostActiveTaskContext],
+      nowMillis: Long
+  ): Either[RejectCode, MaterialDepartedHandoffRecord] = {
+    val resId = res.reservationId.value.trim
+    val dest  = res.destinationRef.value.trim
+    if (resId.isEmpty || dest.isEmpty) {
+      Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.UnloadReservationRequired))
+    } else if (nowMillis >= res.leaseExpiresAtMillis || event.atMillis >= res.leaseExpiresAtMillis) {
+      Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.ReservationExpired))
+    } else if (!reservedBatchMatches(res, event, activeTask)) {
+      Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.ReservationMismatch))
+    } else {
+      Right(
+        MaterialDepartedHandoffRecord.ReservedDestinationRecord(
+          reservationId = CustodyReservationId(resId),
+          destinationRef = CustodyLocationRef(dest)
+        )
+      )
+    }
+  }
+
+  private def reservedBatchMatches(
+      res: CustodyHandoffProof.ReservedDestination,
+      event: MaterialDeparted,
+      activeTask: Option[HostActiveTaskContext]
+  ): Boolean = activeTask match {
+    case None => false
+    case Some(task) =>
+      res.processBatchId.value.trim.nonEmpty &&
+      res.equipmentAreaBatchId.value.trim.nonEmpty &&
+      res.processBatchId == task.processBatchId &&
+      res.equipmentAreaBatchId == event.areaBatchId
+  }
+
+  private def validateTerminalExit(
+      term: CustodyHandoffProof.TerminalVerifiedExit
+  ): Either[RejectCode, MaterialDepartedHandoffRecord] = {
+    val op  = term.actor.operatorId.trim
+    val rsn = term.actor.reason.trim
+    val invalidExitRef = term.exitRef match {
+      case Some(raw) => raw.trim.isEmpty
+      case None      => false
+    }
+    if (!term.actor.role.canOperate) {
+      Left(CoreRejectCodes.harmless(CoreRejectCodes.ControlPermissionDenied))
+    } else if (op.isEmpty || rsn.isEmpty || invalidExitRef) {
+      Left(CoreRejectCodes.harmless(CoreRejectCodes.ControlAuditRequired))
+    } else {
+      Right(MaterialDepartedHandoffRecord.TerminalVerifiedExitRecord(op, rsn, term.exitRef.map(_.trim)))
+    }
+  }
+}
+
 /** Immutable read-only snapshot view returned by `GetHostSnapshot`. */
 final case class EquipmentHostView(
     equipmentId: EquipmentId,
@@ -168,7 +318,8 @@ final case class EquipmentHostView(
     pendingOutboxIds: Vector[FeedbackId],
     keepAliveAlert: Boolean,
     activeWorkOrderId: Option[WorkOrderId] = None,
-    activeLotId: Option[LotId] = None
+    activeLotId: Option[LotId] = None,
+    activeItemCount: Option[Long] = None
 )
 
 /** Sealed command hierarchy accepted by an `EquipmentHost` entity. */
@@ -191,7 +342,8 @@ object EquipmentHostCommand {
       equipmentAreaBatchId: EquipmentAreaBatchId,
       input: In,
       token: FencingToken,
-      replyTo: ActorRef[HostCommandReply]
+      replyTo: ActorRef[HostCommandReply],
+      itemCount: Option[Long] = None
   ) extends EquipmentHostCommand[In, RawFeedback]
 
   final case class StartCommand[In, RawFeedback](
@@ -230,7 +382,8 @@ object EquipmentHostCommand {
   /** Physical Moment 2: authoritative departure reported by equipment/adapter (`needsPostConditioning` flag). */
   final case class ReportMaterialDeparted[In, RawFeedback](
       event: MaterialDeparted,
-      replyTo: ActorRef[Either[RejectCode, OccupancyTransitionReply]]
+      replyTo: ActorRef[Either[RejectCode, OccupancyTransitionReply]],
+      custodyHandoff: Option[CustodyHandoffProof] = None
   ) extends EquipmentHostCommand[In, RawFeedback]
 
   /** Physical Moment 3: authoritative post-conditioning completion reported by equipment/adapter. */

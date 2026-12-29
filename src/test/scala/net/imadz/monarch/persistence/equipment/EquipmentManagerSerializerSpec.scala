@@ -120,10 +120,28 @@ class EquipmentManagerSerializerSpec
         amountMinor = 2500L,
         byteSize = 4096L,
         groupKey = GroupKey("grp-alpha"),
-        registeredAtMillis = 1000L
+        registeredAtMillis = 1000L,
+        priorityTier = 7L,
+        deadlineMillis = Some(999999L)
+      )
+      val lowerBoundEntry = queuedEntry.copy(
+        processBatchId = pb2,
+        itemCount = 1L,
+        byteSize = 1L,
+        registeredAtMillis = 0L,
+        priorityTier = 0L,
+        deadlineMillis = Some(0L)
+      )
+      val pb3 = ProcessBatchId("pb-ser-3")
+      val noDeadlineEntry = queuedEntry.copy(
+        processBatchId = pb3,
+        priorityTier = 0L,
+        deadlineMillis = None
       )
       val events: Vector[EquipmentManagerEvent] = Vector(
         EquipmentManagerEvent.AreaBatchRegistered(queuedEntry),
+        EquipmentManagerEvent.AreaBatchRegistered(lowerBoundEntry),
+        EquipmentManagerEvent.AreaBatchRegistered(noDeadlineEntry),
         EquipmentManagerEvent.AreaBatchUnregistered(pb1, 25L, 4096L, 1100L),
         EquipmentManagerEvent.AreaGroupingLoaded(
           equipmentAreaBatchId = eab1,
@@ -169,11 +187,12 @@ class EquipmentManagerSerializerSpec
       }
 
       val eab2 = EquipmentAreaBatchId("eab-ser-2")
+      val pbQueuedDistinct = ProcessBatchId("pb-ser-queued-distinct")
       val state = EquipmentManagerState(
         areaId = areaId,
         usedItems = 75L,
         usedBytes = 12288L,
-        queued = Vector(queuedEntry),
+        queued = Vector(queuedEntry.copy(processBatchId = pbQueuedDistinct)),
         inFlight = Map(
           eab2 -> ManagerInFlightEntry(
             equipmentAreaBatchId = eab2,
@@ -218,6 +237,14 @@ class EquipmentManagerSerializerSpec
         maintenanceUpdatedAtMillis = Some(1900L)
       )
       roundTrip(state, EquipmentManagerSerializer.StateManifest) shouldBe state
+
+      val lowerBoundState = EquipmentManagerState(
+        areaId = areaId,
+        usedItems = 1L,
+        usedBytes = 1L,
+        queued = Vector(lowerBoundEntry)
+      )
+      roundTrip(lowerBoundState, EquipmentManagerSerializer.StateManifest) shouldBe lowerBoundState
     }
 
     "reject unknown manifests, unknown schema versions, empty oneofs, duplicate in-flight IDs, and malformed enum codes fail-closed" in {
@@ -299,6 +326,76 @@ class EquipmentManagerSerializerSpec
       intercept[IllegalArgumentException](
         ser.fromBinary(missingRegEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
       ).getMessage shouldBe "Missing required protobuf field: registration"
+
+      val validQueuedPo = ManagerQueuedRegistrationPO(
+        processBatchId = pb1.value,
+        workOrderId = wo1.value,
+        lotId = lot1.value,
+        originalLotId = origLot1.value,
+        itemCount = 1L,
+        amountMinor = 10L,
+        byteSize = 64L,
+        groupKey = "g",
+        registeredAtMillis = 100L,
+        priorityTier = 0L,
+        deadlineMillis = Some(0L)
+      )
+
+      val badQueuedCases: Vector[(ManagerQueuedRegistrationPO, String)] = Vector(
+        validQueuedPo.copy(processBatchId = "") -> "process_batch_id must be non-blank",
+        validQueuedPo.copy(processBatchId = "   ") -> "process_batch_id must be non-blank",
+        validQueuedPo.copy(itemCount = 0L) -> "item_count must be > 0, got: 0",
+        validQueuedPo.copy(itemCount = -2L) -> "item_count must be > 0, got: -2",
+        validQueuedPo.copy(byteSize = 0L) -> "byte_size must be > 0, got: 0",
+        validQueuedPo.copy(byteSize = -5L) -> "byte_size must be > 0, got: -5",
+        validQueuedPo.copy(registeredAtMillis = -1L) -> "registered_at_millis must be >= 0, got: -1",
+        validQueuedPo.copy(priorityTier = -1L) -> "priority_tier must be >= 0, got: -1",
+        validQueuedPo.copy(deadlineMillis = Some(-1L)) -> "deadline_millis must be >= 0, got: -1"
+      )
+      badQueuedCases.foreach { case (badQueued, expectedMsg) =>
+        val badEvent = EquipmentManagerEventPO(
+          schemaVersion = 1,
+          event = EquipmentManagerEventPO.Event.BatchRegistered(AreaBatchRegisteredPO(registration = Some(badQueued)))
+        )
+        intercept[IllegalArgumentException](
+          ser.fromBinary(badEvent.toByteArray, EquipmentManagerSerializer.EventManifest)
+        ).getMessage shouldBe expectedMsg
+
+        val badSnap = EquipmentManagerStatePO(
+          schemaVersion = 1,
+          areaId = areaId.value,
+          queued = Vector(badQueued)
+        )
+        intercept[IllegalArgumentException](
+          ser.fromBinary(badSnap.toByteArray, EquipmentManagerSerializer.StateManifest)
+        ).getMessage shouldBe expectedMsg
+      }
+
+      val dupQueuedState = EquipmentManagerStatePO(
+        schemaVersion = 1,
+        areaId = areaId.value,
+        queued = Vector(validQueuedPo, validQueuedPo.copy(itemCount = 2L))
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(dupQueuedState.toByteArray, EquipmentManagerSerializer.StateManifest)
+      ).getMessage shouldBe "duplicate process_batch_id in manager snapshot queued"
+
+      val overlapState = EquipmentManagerStatePO(
+        schemaVersion = 1,
+        areaId = areaId.value,
+        queued = Vector(validQueuedPo),
+        inFlight = Vector(
+          ManagerInFlightAllocationPO(
+            equipmentAreaBatchId = eab1.value,
+            processBatchIds = Vector(pb1.value),
+            itemCount = 1L,
+            byteSize = 64L
+          )
+        )
+      )
+      intercept[IllegalArgumentException](
+        ser.fromBinary(overlapState.toByteArray, EquipmentManagerSerializer.StateManifest)
+      ).getMessage shouldBe s"duplicate process_batch_id across queued and in_flight in manager snapshot: ${pb1.value}"
 
       intercept[IllegalArgumentException](ser.manifest("not-manager-type")).getMessage shouldBe
         "Unsupported equipment manager type: java.lang.String"

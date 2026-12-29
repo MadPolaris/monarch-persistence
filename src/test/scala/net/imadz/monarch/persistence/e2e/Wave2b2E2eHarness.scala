@@ -308,7 +308,8 @@ object Wave2b2E2eHarness {
 
   def makeHostSettings(
       heartbeatTimeout: FiniteDuration = 5.minutes,
-      transitionTimeout: Option[FiniteDuration] = None
+      transitionTimeout: Option[FiniteDuration] = None,
+      requireCustodyReservation: Boolean = false
   ): EquipmentHostSettings =
     EquipmentHostSettings
       .create(
@@ -319,7 +320,8 @@ object Wave2b2E2eHarness {
         passivateMaxRetries = 2,
         transitionTimeout = transitionTimeout,
         snapshotEvery = 100,
-        keepNSnapshots = 2
+        keepNSnapshots = 2,
+        requireCustodyReservation = requireCustodyReservation
       )
       .fold(e => throw new IllegalStateException(e.toString), identity)
 

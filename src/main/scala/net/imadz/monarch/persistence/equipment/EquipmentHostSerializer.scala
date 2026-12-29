@@ -4,6 +4,7 @@ import akka.actor.ExtendedActorSystem
 import akka.serialization.SerializerWithStringManifest
 import com.google.protobuf.ByteString
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{CustodyLocationRef, CustodyReservationId}
 import net.imadz.monarch.persistence.equipment.proto._
 
 /** Journal/snapshot Protobuf serializer for `EquipmentHost` (Wave 2a1).
@@ -213,7 +214,8 @@ private[equipment] object EquipmentHostProtoConverters {
           transitionEpoch = e.transitionEpoch,
           startGen = Some(gensToProto(e.startGen)),
           frozenPayload = Some(payloadToProto(e.frozenPayload)),
-          enteredAtMillis = e.enteredAtMillis
+          enteredAtMillis = e.enteredAtMillis,
+          itemCount = e.itemCount
         )
       )
     case e: PrepareSucceeded =>
@@ -322,16 +324,7 @@ private[equipment] object EquipmentHostProtoConverters {
         HostHeartbeatLostPO(e.equipmentId.value, e.areaId.value, e.equipmentAreaBatchId.value, e.taskRunEpoch, e.reason, e.detectedAtMillis)
       )
     case e: MaterialDepartedRecorded =>
-      Event.MaterialDeparted(
-        HostMaterialDepartedPO(
-          e.equipmentId.value,
-          e.areaId.value,
-          e.equipmentAreaBatchId.value,
-          e.taskRunEpoch,
-          e.needsPostConditioning,
-          e.departedAtMillis
-        )
-      )
+      Event.MaterialDeparted(materialDepartedToProto(e))
     case e: PostConditioningCompletedRecorded =>
       Event.PostConditioningCompleted(
         HostPostConditioningCompletedPO(e.equipmentId.value, e.areaId.value, e.equipmentAreaBatchId.value, e.taskRunEpoch, e.completedAtMillis)
@@ -381,7 +374,8 @@ private[equipment] object EquipmentHostProtoConverters {
           transitionEpoch = p.transitionEpoch,
           startGen = gensFromProto(requirePresent(p.startGen, "start_gen")),
           frozenPayload = payloadFromProto(requirePresent(p.frozenPayload, "frozen_payload")),
-          enteredAtMillis = p.enteredAtMillis
+          enteredAtMillis = p.enteredAtMillis,
+          itemCount = validateOptionalPositiveLong(p.itemCount, "item_count")
         )
       )
     case Event.PrepareSucceeded(p) =>
@@ -532,16 +526,7 @@ private[equipment] object EquipmentHostProtoConverters {
         )
       )
     case Event.MaterialDeparted(p) =>
-      Some(
-        MaterialDepartedRecorded(
-          EquipmentId(p.equipmentId),
-          AreaId(p.areaId),
-          EquipmentAreaBatchId(p.equipmentAreaBatchId),
-          p.taskRunEpoch,
-          p.needsPostConditioning,
-          p.departedAtMillis
-        )
-      )
+      Some(materialDepartedFromProto(p))
     case Event.PostConditioningCompleted(p) =>
       Some(
         PostConditioningCompletedRecorded(
@@ -641,7 +626,8 @@ private[equipment] object EquipmentHostProtoConverters {
       heartbeatLost = t.heartbeatLost,
       heartbeatLostReason = t.heartbeatLostReason,
       verificationRequired = t.verificationRequired,
-      verificationReason = t.verificationReason
+      verificationReason = t.verificationReason,
+      itemCount = t.itemCount
     )
 
   private def activeTaskFromProto(p: HostActiveTaskPO): HostActiveTaskContext =
@@ -657,8 +643,103 @@ private[equipment] object EquipmentHostProtoConverters {
       heartbeatLost = p.heartbeatLost,
       heartbeatLostReason = p.heartbeatLostReason,
       verificationRequired = p.verificationRequired,
-      verificationReason = p.verificationReason
+      verificationReason = p.verificationReason,
+      itemCount = validateOptionalPositiveLong(p.itemCount, "item_count")
     )
+
+  private def validateOptionalPositiveLong(opt: Option[Long], fieldName: String): Option[Long] =
+    opt match {
+      case Some(v) if v <= 0L => throw new IllegalArgumentException(s"$fieldName must be > 0, got: $v")
+      case other              => other
+    }
+
+  private def requireNonBlankOpt(opt: Option[String], fieldName: String): String =
+    opt match {
+      case Some(raw) if raw.trim.nonEmpty => raw
+      case _                              => throw new IllegalArgumentException(s"missing or blank required field: $fieldName")
+    }
+
+  private def requireAbsentOpt(opt: Option[String], fieldName: String): Unit =
+    if (opt.isDefined) {
+      throw new IllegalArgumentException(s"unexpected field for custody_handoff_kind: $fieldName")
+    }
+
+  private def validateOptionalNonBlank(opt: Option[String], fieldName: String): Option[String] =
+    opt match {
+      case Some(raw) if raw.trim.isEmpty => throw new IllegalArgumentException(s"blank optional field: $fieldName")
+      case other                         => other
+    }
+
+  private def materialDepartedToProto(e: MaterialDepartedRecorded): HostMaterialDepartedPO = {
+    val base = HostMaterialDepartedPO(
+      equipmentId = e.equipmentId.value,
+      areaId = e.areaId.value,
+      equipmentAreaBatchId = e.equipmentAreaBatchId.value,
+      taskRunEpoch = e.taskRunEpoch,
+      needsPostConditioning = e.needsPostConditioning,
+      departedAtMillis = e.departedAtMillis
+    )
+    e.handoffRecord match {
+      case None => base
+      case Some(r: MaterialDepartedHandoffRecord.ReservedDestinationRecord) =>
+        base.copy(
+          custodyHandoffKind = Some(r.kindName),
+          custodyReservationId = Some(r.reservationId.value),
+          custodyDestinationRef = Some(r.destinationRef.value)
+        )
+      case Some(t: MaterialDepartedHandoffRecord.TerminalVerifiedExitRecord) =>
+        base.copy(
+          custodyHandoffKind = Some(t.kindName),
+          terminalExitOperatorId = Some(t.operatorId),
+          terminalExitReason = Some(t.reason),
+          terminalExitRef = t.exitRef
+        )
+    }
+  }
+
+  private def materialDepartedFromProto(p: HostMaterialDepartedPO): MaterialDepartedRecorded =
+    MaterialDepartedRecorded(
+      equipmentId = EquipmentId(p.equipmentId),
+      areaId = AreaId(p.areaId),
+      equipmentAreaBatchId = EquipmentAreaBatchId(p.equipmentAreaBatchId),
+      taskRunEpoch = p.taskRunEpoch,
+      needsPostConditioning = p.needsPostConditioning,
+      departedAtMillis = p.departedAtMillis,
+      handoffRecord = decodeHandoffRecord(p)
+    )
+
+  private def decodeHandoffRecord(p: HostMaterialDepartedPO): Option[MaterialDepartedHandoffRecord] =
+    p.custodyHandoffKind match {
+      case None =>
+        requireAbsentOpt(p.custodyReservationId, "custody_reservation_id")
+        requireAbsentOpt(p.custodyDestinationRef, "custody_destination_ref")
+        requireAbsentOpt(p.terminalExitOperatorId, "terminal_exit_operator_id")
+        requireAbsentOpt(p.terminalExitReason, "terminal_exit_reason")
+        requireAbsentOpt(p.terminalExitRef, "terminal_exit_ref")
+        None
+      case Some(CustodyHandoffProof.ReservedDestinationName) =>
+        requireAbsentOpt(p.terminalExitOperatorId, "terminal_exit_operator_id")
+        requireAbsentOpt(p.terminalExitReason, "terminal_exit_reason")
+        requireAbsentOpt(p.terminalExitRef, "terminal_exit_ref")
+        Some(
+          MaterialDepartedHandoffRecord.ReservedDestinationRecord(
+            reservationId = CustodyReservationId(requireNonBlankOpt(p.custodyReservationId, "custody_reservation_id")),
+            destinationRef = CustodyLocationRef(requireNonBlankOpt(p.custodyDestinationRef, "custody_destination_ref"))
+          )
+        )
+      case Some(CustodyHandoffProof.TerminalVerifiedExitName) =>
+        requireAbsentOpt(p.custodyReservationId, "custody_reservation_id")
+        requireAbsentOpt(p.custodyDestinationRef, "custody_destination_ref")
+        Some(
+          MaterialDepartedHandoffRecord.TerminalVerifiedExitRecord(
+            operatorId = requireNonBlankOpt(p.terminalExitOperatorId, "terminal_exit_operator_id"),
+            reason = requireNonBlankOpt(p.terminalExitReason, "terminal_exit_reason"),
+            exitRef = validateOptionalNonBlank(p.terminalExitRef, "terminal_exit_ref")
+          )
+        )
+      case Some(other) =>
+        throw new IllegalArgumentException(s"unknown custody_handoff_kind: $other")
+    }
 
   private def outboxToProto(e: HostFeedbackEnvelope): HostOutboxEntryPO =
     HostOutboxEntryPO(

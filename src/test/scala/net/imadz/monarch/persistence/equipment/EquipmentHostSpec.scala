@@ -61,7 +61,8 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       feedbackAckRetryInterval: FiniteDuration = 5.seconds,
       passivateRetryBackoff: FiniteDuration = 50.millis,
       passivateMaxRetries: Int = 2,
-      transitionTimeout: Option[FiniteDuration] = None
+      transitionTimeout: Option[FiniteDuration] = None,
+      requireCustodyReservation: Boolean = false
   ): EquipmentHostSettings =
     EquipmentHostSettings
       .create(
@@ -72,7 +73,8 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
         passivateMaxRetries = passivateMaxRetries,
         transitionTimeout = transitionTimeout,
         snapshotEvery = 10,
-        keepNSnapshots = 2
+        keepNSnapshots = 2,
+        requireCustodyReservation = requireCustodyReservation
       )
       .toOption
       .get
@@ -219,6 +221,7 @@ class EquipmentHostSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       ok.toOption.get.passivateMaxRetries shouldBe 0
       ok.toOption.get.transitionTimeout shouldBe Some(3.seconds)
       ok.toOption.get.maxOccupancyHistorySize shouldBe 64
+      ok.toOption.get.requireCustodyReservation shouldBe true
     }
   }
 

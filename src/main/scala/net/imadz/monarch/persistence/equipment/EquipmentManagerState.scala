@@ -1,6 +1,7 @@
 package net.imadz.monarch.persistence.equipment
 
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{BatchDispatchCandidate, BatchDispatchComparator}
 
 /** Sealed journal event hierarchy for `EquipmentManager` (strictly 1:1 with P0 §2 rows 20-26, 64-65: 9 events). */
 sealed trait EquipmentManagerEvent
@@ -121,6 +122,27 @@ final case class EquipmentManagerState(
 
   def nextAreaBatchId: EquipmentAreaBatchId =
     EquipmentAreaBatchId(s"eab-${areaId.value}-${batchSequence + 1L}")
+
+  /** Deterministic dispatch ranking delegated to the single-source stateless `BatchDispatchComparator` SPI. */
+  def rankedQueued(
+      preferredGroupKey: Option[GroupKey],
+      nowMillis: Long
+  ): Either[RejectCode, Vector[ManagerQueuedEntry]] = {
+    val byId = queued.map(e => e.processBatchId -> e).toMap
+    val candidates = queued.map { entry =>
+      BatchDispatchCandidate(
+        processBatchId = entry.processBatchId,
+        itemCount = entry.itemCount,
+        priorityTier = entry.priorityTier,
+        deadlineMillis = entry.deadlineMillis,
+        contextAffinity = preferredGroupKey.contains(entry.groupKey),
+        registeredAtMillis = entry.registeredAtMillis
+      )
+    }
+    BatchDispatchComparator.sortCandidates(candidates, nowMillis).map { sorted =>
+      sorted.flatMap(c => byId.get(c.processBatchId))
+    }
+  }
 
   def toView(
       capacity: Capacity,

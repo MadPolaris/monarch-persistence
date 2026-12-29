@@ -15,7 +15,8 @@ final case class HostActiveTaskContext(
     heartbeatLost: Boolean = false,
     heartbeatLostReason: Option[String] = None,
     verificationRequired: Boolean = false,
-    verificationReason: Option[String] = None
+    verificationReason: Option[String] = None,
+    itemCount: Option[Long] = None
 )
 
 /** Sealed journal event hierarchy for `EquipmentHost` partitioned into 5 sub-hierarchies for bounded CCN. */
@@ -47,7 +48,8 @@ object EquipmentHostEvent {
       transitionEpoch: Long,
       startGen: TokenGenerations,
       frozenPayload: EncodedPayload,
-      enteredAtMillis: Long
+      enteredAtMillis: Long,
+      itemCount: Option[Long] = None
   ) extends HostPrepareStartEvent
 
   final case class PrepareSucceeded(
@@ -203,7 +205,8 @@ object EquipmentHostEvent {
       equipmentAreaBatchId: EquipmentAreaBatchId,
       taskRunEpoch: Long,
       needsPostConditioning: Boolean,
-      departedAtMillis: Long
+      departedAtMillis: Long,
+      handoffRecord: Option[MaterialDepartedHandoffRecord] = None
   ) extends HostCompletionAndOccupancyEvent
 
   final case class PostConditioningCompletedRecorded(
@@ -303,7 +306,8 @@ final case class EquipmentHostState(
       pendingOutboxIds = orderedOutboxEntries.map(_.feedbackId),
       keepAliveAlert = keepAliveAlert,
       activeWorkOrderId = activeTask.map(_.workOrderId),
-      activeLotId = activeTask.map(_.lotId)
+      activeLotId = activeTask.map(_.lotId),
+      activeItemCount = activeTask.flatMap(_.itemCount)
     )
 
   def applyEvent(event: EquipmentHostEvent): EquipmentHostState = event match {
@@ -410,7 +414,8 @@ final case class EquipmentHostState(
       nodeId = ev.nodeId,
       equipmentAreaBatchId = ev.equipmentAreaBatchId,
       startGen = ev.startGen,
-      frozenPayload = ev.frozenPayload
+      frozenPayload = ev.frozenPayload,
+      itemCount = ev.itemCount
     )
     val anchor = EquipmentProvenanceAnchor(
       equipmentId = ev.equipmentId,

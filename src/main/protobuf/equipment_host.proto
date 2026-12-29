@@ -77,6 +77,7 @@ message HostActiveTaskPO {
   optional string heartbeat_lost_reason = 10;
   bool verification_required = 11;
   optional string verification_reason = 12;
+  optional int64 item_count = 13;
 }
 
 message HostAuthoritativeGenerationUpdatedPO {
@@ -98,6 +99,7 @@ message HostPrepareRequestedPO {
   HostTokenGenerationsPO start_gen = 10;
   HostEncodedPayloadPO frozen_payload = 11;
   int64 entered_at_millis = 12;
+  optional int64 item_count = 13;
 }
 
 message HostPrepareSucceededPO {
@@ -227,6 +229,12 @@ message HostMaterialDepartedPO {
   int64 task_run_epoch = 4;
   bool needs_post_conditioning = 5;
   int64 departed_at_millis = 6;
+  optional string custody_handoff_kind = 7;
+  optional string custody_reservation_id = 8;
+  optional string custody_destination_ref = 9;
+  optional string terminal_exit_operator_id = 10;
+  optional string terminal_exit_reason = 11;
+  optional string terminal_exit_ref = 12;
 }
 
 message HostPostConditioningCompletedPO {

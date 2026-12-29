@@ -2,11 +2,12 @@ package net.imadz.monarch.persistence.equipment
 
 import akka.actor.typed.scaladsl.AskPattern._
 import akka.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
-import akka.actor.typed.{ActorRef, Behavior, Scheduler}
+import akka.actor.typed.{ActorRef, Behavior, PostStop, Scheduler}
 import akka.persistence.typed.scaladsl.{Effect, EventSourcedBehavior, RetentionCriteria}
 import akka.persistence.typed.{PersistenceId, RecoveryCompleted}
 import akka.util.Timeout
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.CustodyPoolRejectCodes
 
 import java.time.Instant
 import scala.util.{Failure, Success}
@@ -57,6 +58,7 @@ object EquipmentManager {
           eventHandler = (state, event) => state.applyEvent(event)
         ).receiveSignal {
           case (state, RecoveryCompleted) => runtime.onRecoveryCompleted(state)
+          case (_, PostStop)              => timers.cancelAll()
         }.withRetention(
           RetentionCriteria.snapshotEvery(settings.snapshotEvery, settings.keepNSnapshots)
         ).withTagger(_ => Set(net.imadz.monarch.persistence.readside.MonarchProjectionTags.ReadSide))
@@ -177,7 +179,7 @@ object EquipmentManager {
     }
 
     private def handleRegister(state: EquipmentManagerState, cmd: RegisterBatchCommand[In, RawFeedback]): MgrEf =
-      validateRegistration(state, cmd.registration, cmd.targetEquipmentId) match {
+      validateRegistration(state, cmd) match {
         case Left(err) =>
           Effect.reply(cmd.replyTo)(Left(err))
         case Right(entry) =>
@@ -188,14 +190,16 @@ object EquipmentManager {
 
     private def validateRegistration(
         state: EquipmentManagerState,
-        reg: AreaBatchRegistration[In],
-        targetEquipmentId: EquipmentId
-    ): Either[RejectCode, ManagerQueuedEntry] =
+        cmd: RegisterBatchCommand[In, RawFeedback]
+    ): Either[RejectCode, ManagerQueuedEntry] = {
+      val reg       = cmd.registration
+      val nowMillis = clock().toEpochMilli
       for {
         _ <- requireAreaOpen()
         _ <- requireAreaNotDraining(state)
-        _ <- runGate1(reg, targetEquipmentId)
+        _ <- runGate1(reg, cmd.targetEquipmentId)
         _ <- checkRegIdentityAndQty(state, reg)
+        _ <- checkRegDispatchMetadata(cmd.priorityTier, cmd.deadlineMillis, nowMillis)
         _ <- checkRegCapacity(state, reg)
       } yield {
         val pb = reg.processBatch
@@ -208,8 +212,27 @@ object EquipmentManager {
           amountMinor = pb.input.manifest.totalAmountMinor,
           byteSize = reg.byteSize,
           groupKey = reg.groupKey,
-          registeredAtMillis = clock().toEpochMilli
+          registeredAtMillis = nowMillis,
+          priorityTier = cmd.priorityTier,
+          deadlineMillis = cmd.deadlineMillis
         )
+      }
+    }
+
+    private def checkRegDispatchMetadata(
+        priorityTier: Long,
+        deadlineMillis: Option[Long],
+        registeredAtMillis: Long
+    ): Either[RejectCode, Unit] =
+      if (priorityTier < 0L) {
+        Left(CoreRejectCodes.harmless(CustodyPoolRejectCodes.ComparatorInvalidPriority))
+      } else if (registeredAtMillis < 0L) {
+        Left(CoreRejectCodes.harmless(CustodyPoolRejectCodes.ComparatorInvalidTimestamp))
+      } else {
+        deadlineMillis match {
+          case Some(d) if d < 0L => Left(CoreRejectCodes.harmless(CustodyPoolRejectCodes.ComparatorInvalidTimestamp))
+          case _                 => Right(())
+        }
       }
 
     private def requireAreaOpen(): Either[RejectCode, Unit] =
@@ -226,6 +249,8 @@ object EquipmentManager {
     private def checkRegIdentityAndQty(state: EquipmentManagerState, reg: AreaBatchRegistration[In]): Either[RejectCode, Unit] =
       if (reg.processBatch.targetAreaId != areaId) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.TokenScopeAreaMismatch))
+      } else if (reg.processBatch.processBatchId.value.trim.isEmpty) {
+        Left(CoreRejectCodes.harmless(CustodyPoolRejectCodes.ComparatorInvalidBatch))
       } else if (state.isAlreadyRegistered(reg.processBatch.processBatchId)) {
         Left(CoreRejectCodes.harmless(s"${CoreRejectCodes.AreaRegistrationAlreadyExists}:${reg.processBatch.processBatchId.value}"))
       } else if (reg.itemCount <= 0L) {
@@ -240,9 +265,9 @@ object EquipmentManager {
       val cap = settings.capacity
       if (reg.itemCount > cap.maxBatchItems) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaBatchItemLimitExceeded))
-      } else if (state.usedItems + reg.itemCount > cap.maxItems) {
+      } else if (reg.itemCount > cap.maxItems - state.usedItems) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaCapacityExceeded))
-      } else if (state.usedBytes + reg.byteSize > cap.maxBytes) {
+      } else if (reg.byteSize > cap.maxBytes - state.usedBytes) {
         Left(CoreRejectCodes.harmless(CoreRejectCodes.AreaByteCapacityExceeded))
       } else {
         Right(())
@@ -271,16 +296,17 @@ object EquipmentManager {
     private def planPull(
         state: EquipmentManagerState,
         cmd: PullBatchCommand[In, RawFeedback]
-    ): Either[RejectCode, (EquipmentManagerEvent, AreaPullResult)] =
+    ): Either[RejectCode, (EquipmentManagerEvent, AreaPullResult)] = {
+      val nowMs = clock().toEpochMilli
       for {
         _      <- requireAreaOpen()
         _      <- checkConcurrencyAndQueue(state)
+        ranked <- state.rankedQueued(cmd.preferredGroupKey, nowMs)
         eabId   = state.nextAreaBatchId
-        cohort  = if (cmd.grouped) selectCompatibleCohort(state.queued) else Vector(state.queued.head)
+        cohort  = if (cmd.grouped) selectCompatibleCohort(ranked) else Vector(ranked.head)
         descs  <- buildCohortDescriptors(eabId, cohort, cmd.customBuilder)
         _      <- verifyCrossWorkOrderLotIntegrity(cohort, descs)
       } yield {
-        val nowMs = clock().toEpochMilli
         if (cmd.grouped && cohort.size > 1) {
           val ev = AreaGroupingLoaded(
             equipmentAreaBatchId = eabId,
@@ -309,6 +335,7 @@ object EquipmentManager {
           (ev, AreaPullResult(eabId, grouped = false, batches = descs))
         }
       }
+    }
 
     private def checkConcurrencyAndQueue(state: EquipmentManagerState): Either[RejectCode, Unit] =
       if (state.inFlight.size >= settings.capacity.maxConcurrentBatches) {
@@ -319,10 +346,10 @@ object EquipmentManager {
         Right(())
       }
 
-    private def selectCompatibleCohort(queued: Vector[ManagerQueuedEntry]): Vector[ManagerQueuedEntry] = {
-      val anchor = queued.head
-      val (selected, _) = queued.tail.foldLeft((Vector(anchor), anchor.itemCount)) { case ((sel, accItems), candidate) =>
-        if (isPolicyCompatible(anchor, candidate) && accItems + candidate.itemCount <= settings.capacity.maxBatchItems) {
+    private def selectCompatibleCohort(ranked: Vector[ManagerQueuedEntry]): Vector[ManagerQueuedEntry] = {
+      val anchor = ranked.head
+      val (selected, _) = ranked.tail.foldLeft((Vector(anchor), anchor.itemCount)) { case ((sel, accItems), candidate) =>
+        if (isPolicyCompatible(anchor, candidate) && candidate.itemCount <= settings.capacity.maxBatchItems - accItems) {
           (sel :+ candidate, accItems + candidate.itemCount)
         } else {
           (sel, accItems)

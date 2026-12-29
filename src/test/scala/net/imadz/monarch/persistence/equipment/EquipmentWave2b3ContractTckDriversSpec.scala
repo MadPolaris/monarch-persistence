@@ -2,9 +2,12 @@ package net.imadz.monarch.persistence.equipment
 
 import akka.actor.testkit.typed.scaladsl.ActorTestKit
 import akka.actor.typed.ActorRef
-import akka.persistence.testkit.scaladsl.{EventSourcedBehaviorTestKit, PersistenceTestKit}
+import akka.persistence.testkit.SnapshotMeta
+import akka.persistence.testkit.scaladsl.{EventSourcedBehaviorTestKit, PersistenceTestKit, SnapshotTestKit}
 import com.typesafe.config.ConfigFactory
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.controlplane.ControlActorContext
+import net.imadz.monarch.persistence.custody.{CustodyLocationRef, CustodyReservationId}
 import net.imadz.monarch.persistence.equipment.EquipmentHostCommand._
 import net.imadz.monarch.persistence.equipment.EquipmentManagerCommand._
 import org.scalatest.BeforeAndAfterAll
@@ -138,6 +141,9 @@ private[equipment] object EquipmentWave2b3TckHarness {
   }
 
   def hostSettings: EquipmentHostSettings =
+    hostSettingsWithCustody(requireCustodyReservation = true)
+
+  def hostSettingsWithCustody(requireCustodyReservation: Boolean): EquipmentHostSettings =
     EquipmentHostSettings
       .create(
         payloadCodecSettings = CodecSettings,
@@ -147,7 +153,8 @@ private[equipment] object EquipmentWave2b3TckHarness {
         passivateMaxRetries = 1,
         transitionTimeout = None,
         snapshotEvery = 50,
-        keepNSnapshots = 2
+        keepNSnapshots = 2,
+        requireCustodyReservation = requireCustodyReservation
       )
       .fold(e => throw new IllegalStateException(e.toString), identity)
 
@@ -1011,6 +1018,175 @@ final class EquipmentManagerRegisterBatchTckDriverSpec
     }
     val after = snapOf(managerSnapshot(testKit, ctx.manager))
     testKit.stop(ctx.manager)
+    ExecutionResult(before, outcome, after)
+  }
+}
+
+final class EquipmentHostReportMaterialDepartedTckDriverSpec
+    extends EquipmentHostReportMaterialDepartedEarsContractSpec
+    with BeforeAndAfterAll {
+  import EquipmentHostReportMaterialDepartedEarsContract._
+  import EquipmentWave2b3TckHarness._
+
+  private val testKit = newTestKit("EquipmentHostReportMaterialDepartedTckDriverSpec")
+
+  override protected def afterAll(): Unit = {
+    testKit.shutdownTestKit()
+    super.afterAll()
+  }
+
+  private def snapOf(v: EquipmentHostView): StateSnapshot =
+    StateSnapshot(
+      enteredAtMillis = v.provenanceAnchor.map(_.enteredAtMillis).getOrElse(0L),
+      epochValid = v.epochValid,
+      execState = v.executionState.toString,
+      inFlightHookActive = false,
+      occupancy = v.occupancyPhase.toString,
+      taskRunEpoch = v.taskRunEpoch
+    )
+
+  private def parseExecState(name: String): EquipmentState =
+    EquipmentState.all
+      .find(_.toString == name)
+      .getOrElse(
+        throw new IllegalArgumentException(s"Unknown EquipmentState: $name")
+      )
+
+  private def parseOccupancyPhase(name: String): OccupancyPhase =
+    OccupancyPhase.all
+      .find(_.toString == name)
+      .getOrElse(
+        throw new IllegalArgumentException(s"Unknown OccupancyPhase: $name")
+      )
+
+  private def buildHandoff(
+      w: Witness,
+      activePb: ProcessBatchId,
+      activeEab: EquipmentAreaBatchId
+  ): Option[CustodyHandoffProof] = w.custodyHandoffKind match {
+    case CustodyHandoffProof.NoneName => None
+    case CustodyHandoffProof.ReservedDestinationName =>
+      val leaseExpiresAt =
+        if (w.handoffReservationFresh) w.departedAtMillis + 60000L else w.departedAtMillis
+      val pb =
+        if (w.handoffBatchMatches) activePb else ProcessBatchId("pb-handoff-mismatch")
+      Some(
+        CustodyHandoffProof.ReservedDestination(
+          reservationId = CustodyReservationId("res-tck-dep-1"),
+          destinationRef = CustodyLocationRef("custody:pool-tck-1:slot-1"),
+          processBatchId = pb,
+          equipmentAreaBatchId = activeEab,
+          leaseExpiresAtMillis = leaseExpiresAt
+        )
+      )
+    case CustodyHandoffProof.TerminalVerifiedExitName =>
+      val role =
+        if (w.terminalExitOperatorAuthorized) ControlPlaneRole.ControlOperator
+        else ControlPlaneRole.MonitorReadOnly
+      val opId = if (w.terminalExitOperatorPresent) "op-tck-exit" else ""
+      val rsn = if (w.terminalExitReasonPresent) "verified-terminal-exit" else ""
+      Some(
+        CustodyHandoffProof.TerminalVerifiedExit(
+          actor = ControlActorContext(opId, role, rsn),
+          exitRef = Some("exit-doc-tck-1")
+        )
+      )
+    case other =>
+      throw new IllegalArgumentException(s"Unknown custodyHandoffKind: $other")
+  }
+
+  override protected def driveReportMaterialDeparted(w: Witness): ExecutionResult = {
+    val eqId = EquipmentId(s"eq-dep-${UUID.randomUUID().toString.take(8)}")
+    val hostPid = EquipmentHost.persistenceIdFor(AreaIdVal, eqId)
+    val activeEab = EquipmentAreaBatchId("eab-dep-tck-1")
+    val activePb = ProcessBatchId("pb-dep-tck-1")
+    val occPhase = parseOccupancyPhase(w.state.occupancy)
+    val execState = parseExecState(w.state.execState)
+    val hasTask = occPhase != OccupancyPhase.Available
+    val departures =
+      if (w.alreadyApplied) Vector((activeEab, w.evEpoch)) else Vector.empty
+    val occupancy = OccupancyLifecycle
+      .fromPersisted(
+        phase = occPhase,
+        activeAreaBatchId = if (hasTask) Some(activeEab) else None,
+        taskRunEpoch = w.state.taskRunEpoch,
+        epochValid = w.state.epochValid,
+        departures = departures,
+        conditionings = Vector.empty,
+        maxHistorySize = 64
+      )
+      .fold(e => throw new IllegalStateException(e.toString), identity)
+    val codec = new ToggleDecodeCodec(new AtomicBoolean(false))
+    val frozenPayload = codec.encode("dep-payload").fold(e => throw new IllegalStateException(e.toString), identity)
+    val activeTask =
+      if (hasTask)
+        Some(
+          HostActiveTaskContext(
+            workOrderId = WoId,
+            lotId = LotIdVal,
+            processBatchId = activePb,
+            nodeId = NodeIdVal,
+            equipmentAreaBatchId = activeEab,
+            startGen = TokenGenerations(1L, 1L, 1L, 1L),
+            frozenPayload = frozenPayload,
+            itemCount = Some(10L)
+          )
+        )
+      else None
+    val anchor =
+      if (hasTask || w.state.enteredAtMillis > 0L)
+        Some(EquipmentProvenanceAnchor(eqId, AreaIdVal, activeEab, w.state.enteredAtMillis, None))
+      else None
+    val seededState = EquipmentHostState(
+      equipmentId = eqId,
+      areaId = AreaIdVal,
+      executionState = execState,
+      occupancy = occupancy,
+      activeTask = activeTask,
+      provenanceAnchor = anchor
+    )
+    SnapshotTestKit(testKit.system).persistForRecovery(
+      hostPid,
+      (SnapshotMeta(1L, w.state.enteredAtMillis), seededState)
+    )
+    val host = testKit.spawn(
+      EquipmentHost[String, String](
+        equipmentId = eqId,
+        areaId = AreaIdVal,
+        behavior = new ControllableHostBehavior(LifecycleCommandKind.all, LifecycleCommandKind.Prepare),
+        inputCodec = codec,
+        rawFeedbackCodec = new PlainFeedbackCodec(),
+        proofVerifier = Verifier,
+        settings = hostSettingsWithCustody(w.requireCustodyReservation),
+        clock = () => Instant.ofEpochMilli(w.departedAtMillis)
+      )
+    )
+    val before = snapOf(hostSnapshot(testKit, host))
+    val eventsBefore = persistedEventNames(testKit, hostPid).size
+    val evEq = if (w.equipmentMatches) eqId else EquipmentId("eq-dep-wrong")
+    val evEab = if (w.alreadyApplied || w.batchMatches) activeEab else EquipmentAreaBatchId("eab-dep-wrong")
+    val ev = MaterialDeparted(
+      equipmentId = evEq,
+      areaBatchId = evEab,
+      taskRunEpoch = w.evEpoch,
+      needsPostConditioning = w.needsPostConditioning,
+      atMillis = w.departedAtMillis
+    )
+    val handoffOpt = buildHandoff(w, activePb, activeEab)
+    val probe = testKit.createTestProbe[Either[RejectCode, OccupancyTransitionReply]]()
+    host ! ReportMaterialDeparted(ev, probe.ref, handoffOpt)
+    val outcome: Outcome = probe.receiveMessage() match {
+      case Left(code) => Outcome.Rejected(normalizeRejectCode(code.businessCode))
+      case Right(_) =>
+        val delta = persistedEventNames(testKit, hostPid).drop(eventsBefore)
+        delta match {
+          case Vector() => Outcome.SucceededEmpty
+          case Vector(single) => Outcome.Emitted(single)
+          case many => throw new IllegalStateException(s"Expected 0 or 1 persisted event, got: $many")
+        }
+    }
+    val after = snapOf(hostSnapshot(testKit, host))
+    testKit.stop(host)
     ExecutionResult(before, outcome, after)
   }
 }

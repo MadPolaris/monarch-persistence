@@ -122,7 +122,9 @@ final case class ManagerQueuedEntry(
     amountMinor: Long,
     byteSize: Long,
     groupKey: GroupKey,
-    registeredAtMillis: Long
+    registeredAtMillis: Long,
+    priorityTier: Long = 0L,
+    deadlineMillis: Option[Long] = None
 )
 
 /** In-flight batch allocation persisted in `EquipmentManagerState` including `heldSinceMillis` for verification visibility. */
@@ -201,7 +203,9 @@ object EquipmentManagerCommand {
   final case class RegisterBatchCommand[In <: BatchInputShape[_], RawFeedback](
       registration: AreaBatchRegistration[In],
       targetEquipmentId: EquipmentId,
-      replyTo: ActorRef[Either[RejectCode, EquipmentManagerView]]
+      replyTo: ActorRef[Either[RejectCode, EquipmentManagerView]],
+      priorityTier: Long = 0L,
+      deadlineMillis: Option[Long] = None
   ) extends EquipmentManagerCommand[In, RawFeedback]
 
   /** Cancels a queued (not yet pulled) registration and refunds its exact items and bytes immediately. */
@@ -215,7 +219,8 @@ object EquipmentManagerCommand {
       requestingEquipmentId: EquipmentId,
       grouped: Boolean,
       customBuilder: Option[Vector[ManagerQueuedEntry] => Either[RejectCode, Vector[PulledBatchDescriptor]]] = None,
-      replyTo: ActorRef[Either[RejectCode, AreaPullResult]]
+      replyTo: ActorRef[Either[RejectCode, AreaPullResult]],
+      preferredGroupKey: Option[GroupKey] = None
   ) extends EquipmentManagerCommand[In, RawFeedback]
 
   /** Gate-2 3-way `prepare` failure capacity accounting (`Retryable` / `Harmless` / `DangerousKeepAlive`). */
