@@ -1,0 +1,228 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.custody.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 CustodyPool (Wave 2b4, zero Java/Jackson serialization).
+// Serializer ID: 77102182, manifests: "pool.v1.event" (events), "pool.v1.state" (snapshots).
+
+message CustodyPartitionCapPO {
+  string partition_id = 1;
+  int64 max_batch_slots = 2;
+  int64 max_total_items = 3;
+}
+
+message CustodyPoolAuditPO {
+  string operator_id = 1;
+  string reason = 2;
+  int64 updated_at_millis = 3;
+}
+
+message CustodyReservedSlotPO {
+  string slot_id = 1;
+  string reservation_id = 2;
+  string partition_id = 3;
+  string process_batch_id = 4;
+  string work_order_id = 5;
+  string lot_id = 6;
+  string original_lot_id = 7;
+  int64 item_count = 8;
+  int64 amount_minor = 9;
+  int64 reserved_at_millis = 10;
+  int64 lease_expires_at_millis = 11;
+}
+
+message CustodyMaterialEntryPO {
+  string slot_id = 1;
+  string entry_id = 2;
+  string reservation_id = 3;
+  string partition_id = 4;
+  string process_batch_id = 5;
+  string work_order_id = 6;
+  string lot_id = 7;
+  string original_lot_id = 8;
+  string custody_key = 9;
+  int64 item_count = 10;
+  int64 amount_minor = 11;
+  int64 stored_at_millis = 12;
+  // 1 = None, 2 = Warning, 3 = Escalated
+  uint32 dwell_alert_level = 13;
+  optional int64 dwell_escalated_at_millis = 14;
+  optional string locked_rebatch_id = 15;
+  optional int64 locked_at_millis = 16;
+}
+
+// 14 canonical P0 §2 CustodyPool events (rows 66-79)
+
+message CustodyPoolInitializedPO {
+  string pool_id = 1;
+  // 1 = AreaOutput, 2 = AreaStaging, 3 = SharedStaging
+  uint32 zone_kind = 2;
+  optional string bound_area_id = 3;
+  int64 max_batch_slots = 4;
+  int64 max_total_items = 5;
+  repeated CustodyPartitionCapPO partition_caps = 6;
+  string operator_id = 7;
+  string reason = 8;
+  int64 at_millis = 9;
+}
+
+message CustodySlotReservedPO {
+  string pool_id = 1;
+  CustodyReservedSlotPO reservation = 2;
+}
+
+message CustodyReservationRenewedPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string reservation_id = 3;
+  string process_batch_id = 4;
+  int64 new_lease_expires_at_millis = 5;
+  int64 at_millis = 6;
+}
+
+message CustodyReservationCancelledPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string reservation_id = 3;
+  string partition_id = 4;
+  string process_batch_id = 5;
+  int64 released_item_count = 6;
+  int64 released_amount_minor = 7;
+  string reason = 8;
+  int64 at_millis = 9;
+}
+
+message CustodyReservationExpiredPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string reservation_id = 3;
+  string partition_id = 4;
+  string process_batch_id = 5;
+  int64 released_item_count = 6;
+  int64 released_amount_minor = 7;
+  int64 at_millis = 8;
+}
+
+message CustodyEntryDepositedPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string reservation_id = 4;
+  string partition_id = 5;
+  string process_batch_id = 6;
+  string work_order_id = 7;
+  string lot_id = 8;
+  string original_lot_id = 9;
+  string custody_key = 10;
+  int64 item_count = 11;
+  int64 amount_minor = 12;
+  int64 stored_at_millis = 13;
+}
+
+message CustodyEntryWithdrawnPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string partition_id = 4;
+  string process_batch_id = 5;
+  int64 withdrawn_item_count = 6;
+  int64 withdrawn_amount_minor = 7;
+  int64 at_millis = 8;
+}
+
+message CustodyEntryLockedForReBatchPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string rebatch_id = 4;
+  string work_order_id = 5;
+  int64 at_millis = 6;
+}
+
+message CustodyReBatchLockReleasedPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string rebatch_id = 4;
+  string reason = 5;
+  int64 at_millis = 6;
+}
+
+message CustodyLockedEntryConsumedPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string partition_id = 4;
+  string rebatch_id = 5;
+  string process_batch_id = 6;
+  int64 consumed_item_count = 7;
+  int64 consumed_amount_minor = 8;
+  int64 at_millis = 9;
+}
+
+message CustodyDwellAlertEscalatedPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  // 2 = Warning, 3 = Escalated
+  uint32 new_level = 4;
+  int64 at_millis = 5;
+}
+
+message CustodyPoolDrainStartedPO {
+  string pool_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message CustodyPoolResumedPO {
+  string pool_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message CustodyPoolClosedPO {
+  string pool_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message CustodyPoolEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    CustodyPoolInitializedPO pool_initialized = 2;
+    CustodySlotReservedPO slot_reserved = 3;
+    CustodyReservationRenewedPO reservation_renewed = 4;
+    CustodyReservationCancelledPO reservation_cancelled = 5;
+    CustodyReservationExpiredPO reservation_expired = 6;
+    CustodyEntryDepositedPO entry_deposited = 7;
+    CustodyEntryWithdrawnPO entry_withdrawn = 8;
+    CustodyEntryLockedForReBatchPO entry_locked_for_rebatch = 9;
+    CustodyReBatchLockReleasedPO rebatch_lock_released = 10;
+    CustodyLockedEntryConsumedPO locked_entry_consumed = 11;
+    CustodyDwellAlertEscalatedPO dwell_alert_escalated = 12;
+    CustodyPoolDrainStartedPO drain_started = 13;
+    CustodyPoolResumedPO pool_resumed = 14;
+    CustodyPoolClosedPO pool_closed = 15;
+  }
+}
+
+message CustodyPoolStatePO {
+  uint32 schema_version = 1;
+  string pool_id = 2;
+  // 1 = Uninitialized, 2 = Active, 3 = Draining, 4 = Closed
+  uint32 pool_phase = 3;
+  // 0 when Uninitialized; 1 = AreaOutput, 2 = AreaStaging, 3 = SharedStaging
+  uint32 zone_kind = 4;
+  optional string bound_area_id = 5;
+  int64 max_batch_slots = 6;
+  int64 max_total_items = 7;
+  repeated CustodyPartitionCapPO partition_caps = 8;
+  repeated CustodyReservedSlotPO reserved_slots = 9;
+  repeated CustodyMaterialEntryPO material_entries = 10;
+  optional CustodyPoolAuditPO audit = 11;
+}
