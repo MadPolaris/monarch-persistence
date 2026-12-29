@@ -256,8 +256,10 @@ export const RotationBarrierDtoSchema = z.object({
   reason: z.string(),
 }).strict();
 
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
 export const TokenAuditDtoSchema = z.object({
-  tokenFingerprintSha256: z.string().min(1),
+  tokenFingerprintSha256: z.string().regex(SHA256_HEX_REGEX),
   issuerId: z.string(),
   keyId: z.string(),
   scopeSummary: z.string(),

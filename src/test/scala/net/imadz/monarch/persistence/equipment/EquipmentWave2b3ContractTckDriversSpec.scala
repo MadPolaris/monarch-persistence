@@ -985,7 +985,12 @@ final class EquipmentManagerRegisterBatchTckDriverSpec
     val eventsBefore = persistedEventNames(testKit, mgrPid).size
     gate1Flag.set(w.gate1Passed)
     val pbName =
-      if (w.duplicateRegistration) ctx.existingPbId.getOrElse("pb-dup-fallback")
+      if (w.duplicateRegistration)
+        ctx.existingPbId.getOrElse {
+          if (w.state.usedItems > 0L || w.state.usedBytes > 0L)
+            fail("R-34: duplicateRegistration witness had seeded capacity but existingPbId was None")
+          "pb-unseeded-empty-area"
+        }
       else s"pb-new-${UUID.randomUUID().toString.take(8)}"
     val pid = ProcessBatchId(pbName)
     val manifest = BatchManifest(pid, OrigLotId, LotIdVal, w.itemCount, 100L, Vector.empty)

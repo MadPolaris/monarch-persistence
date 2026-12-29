@@ -48,6 +48,11 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
   "HYGIENE_FOR_UPDATE_TABLE_DELETED",
   "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
+  "HYGIENE_TIMERS_WITHOUT_POSTSTOP_CANCEL",
+  "HYGIENE_SEALED_SILENT_WILDCARD",
+  "HYGIENE_CAP_ADDITION_OVERFLOW",
+  "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
+  "HYGIENE_DEAD_SETTINGS_FIELD",
 ]);
 
 const RULES = [
@@ -68,6 +73,11 @@ const RULES = [
   "HYGIENE_JDBC_SLOT_META_WITHOUT_FOR_UPDATE",
   "HYGIENE_FOR_UPDATE_TABLE_DELETED",
   "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
+  "HYGIENE_TIMERS_WITHOUT_POSTSTOP_CANCEL",
+  "HYGIENE_SEALED_SILENT_WILDCARD",
+  "HYGIENE_CAP_ADDITION_OVERFLOW",
+  "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
+  "HYGIENE_DEAD_SETTINGS_FIELD",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -196,6 +206,11 @@ const META_WATERMARK_CURSOR_RE = /\b(?:pollAfter|eventsByTag|currentEventsByTag)
 const READSIDE_STORE_SCHEMA_FILE_RE = /(?:Store|Schema)\.scala$/;
 const META_WRITE_SQL_RE = /\b(?:UPDATE\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta|INSERT\s+INTO\s+(?:[a-zA-Z0-9_]+\.)?monarch_rs_projection_meta)\b/i;
 const FOR_UPDATE_SERIALIZATION_RE = /\bFOR\s+UPDATE\b|\bloadMetaRowForUpdate\b|\bloadFoldStateForUpdate\b/;
+const STRICT_NEW_WAVE_RE = /\/(?:readside|custody)\//;
+const SEALED_SILENT_WILDCARD_RE = /\bcase\s+_\s*=>\s*(?:Effect\.none|this|state|ledger|false|\(\))\s*(?:[;}]\s*)*$/;
+const CAP_ADDITION_OVERFLOW_RE =
+  /\b(?:occupied|reserved|used|current|activeWip|inFlight)[A-Za-z0-9_]*\s*\+\s*[A-Za-z0-9_.]*(?:Items|Amount|Slots|Count|Bytes|Reserved|Occupied|Delta)\b[^\n;{}]*(?:<=|>=|<|>)|\b(?:itemCount|amountMinor|delta[A-Za-z0-9_]*)\s*\+\s*(?:occupied|reserved|used|current|activeWip|inFlight)[A-Za-z0-9_]*\b[^\n;{}]*(?:<=|>=|<|>)/;
+const STALE_TIMER_WILDCARD_CANCEL_RE = /\bcase\s+_\s*=>[\s\S]{0,160}?\btimers\.cancel\s*\(/g;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -207,7 +222,37 @@ function scanFile(filePath, repoRoot) {
   const isJsonCodecFile = JSON_CODEC_FILE_RE.test(rel);
   const isSerializerFile = SERIALIZER_FILE_RE.test(rel);
   const isReadSideFile = rel.includes("/readside/");
+  const isStrictNewWaveFile = STRICT_NEW_WAVE_RE.test(`/${rel}`);
   const isReadSideDomainFile = isReadSideFile && READSIDE_DOMAIN_FILE_RE.test(rel);
+
+  // R-34 (ZERO TOLERANCE in strict v0.4 waves): Behaviors.withTimers MUST wire PostStop => timers.cancelAll()
+  if (
+    isStrictNewWaveFile &&
+    /\bBehaviors\.withTimers\b/.test(fullText) &&
+    (!/\bPostStop\b/.test(fullText) || !/\btimers\.cancelAll\s*\(\s*\)/.test(fullText))
+  ) {
+    findings.push({
+      file: rel,
+      line: 1,
+      rule: "HYGIENE_TIMERS_WITHOUT_POSTSTOP_CANCEL",
+      excerpt: "uses Behaviors.withTimers without wiring PostStop => timers.cancelAll() (R-34)",
+    });
+  }
+
+  // R-34 (ZERO TOLERANCE in strict v0.4 waves): stale timer tick handler MUST NOT cancel shared TimerKey inside wildcard `case _`
+  if (isStrictNewWaveFile && /\b(?:TimerTick|handle[A-Za-z0-9_]*Tick)\b/.test(fullText)) {
+    STALE_TIMER_WILDCARD_CANCEL_RE.lastIndex = 0;
+    let tm;
+    while ((tm = STALE_TIMER_WILDCARD_CANCEL_RE.exec(fullText)) !== null) {
+      const lineNo = fullText.slice(0, tm.index).split(/\r?\n/).length;
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
+        excerpt: `${tm[0].replace(/\s+/g, " ").slice(0, 100)} (explicitly match Some(_) => Effect.none vs None => timers.cancel per R-34)`,
+      });
+    }
+  }
 
   // R-27 (ZERO TOLERANCE): readside Store/Schema files mutating monarch_rs_projection_meta MUST serialize via FOR UPDATE
   if (
@@ -321,6 +366,32 @@ function scanFile(filePath, repoRoot) {
         line: lineNo,
         rule: "HYGIENE_PLAY_ENVIRONMENT_SIMPLE_IN_PROD",
         excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // R-19 / R-34 (ZERO TOLERANCE in strict v0.4 waves): ban silent domain/ADT `case _ => Effect.none|this|state|ledger|false|true|()`
+    if (
+      isStrictNewWaveFile &&
+      !isSerializerFile &&
+      !isJsonCodecFile &&
+      !/\/\/\s*hygiene:primitive-wildcard\b/.test(raw) &&
+      SEALED_SILENT_WILDCARD_RE.test(trimmed)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_SEALED_SILENT_WILDCARD",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
+    // R-34 (ZERO TOLERANCE in strict v0.4 waves): ban unchecked 64-bit Long addition overflow in capacity/amount comparisons
+    if (isStrictNewWaveFile && CAP_ADDITION_OVERFLOW_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_CAP_ADDITION_OVERFLOW",
+        excerpt: `${raw.trim().slice(0, 100)} (use subtraction delta <= max - used per R-34)`,
       });
     }
 
@@ -496,10 +567,12 @@ function main() {
   const allFindings = [];
   const forUpdateTables = new Set();
   const deleteLocations = [];
+  const fileTexts = new Map();
   for (const f of files) {
-    allFindings.push(...scanFile(f, repoRoot));
     const rel = path.relative(repoRoot, f).replace(/\\/g, "/");
     const src = fs.readFileSync(f, "utf8");
+    fileTexts.set(rel, src);
+    allFindings.push(...scanFile(f, repoRoot));
     for (const m of src.matchAll(/\bSELECT\b[\s\S]{0,400}?\bFROM\s+([a-z_][a-z0-9_]*)\b[\s\S]{0,200}?\bFOR\s+UPDATE\b/gi)) {
       forUpdateTables.add(m[1].toLowerCase());
     }
@@ -509,6 +582,47 @@ function main() {
         deleteLocations.push({ file: rel, line: idx + 1, table: m[1].toLowerCase(), excerpt: ln.trim().slice(0, 120) });
       }
     });
+  }
+  // R-34 / C-05 (ZERO TOLERANCE in custody/ strict waves): every field on `*Settings` case class MUST have >= 1 runtime reader
+  for (const [rel, src] of fileTexts.entries()) {
+    if (!/\/custody\//.test(`/${rel}`)) continue;
+    const settingsRe = /\bfinal\s+case\s+class\s+([A-Za-z0-9_]+Settings)\s*\(([\s\S]*?)\)/g;
+    let sm;
+    while ((sm = settingsRe.exec(src)) !== null) {
+      const clsName = sm[1];
+      const paramsBlock = sm[2];
+      const baseLine = src.slice(0, sm.index).split(/\r?\n/).length;
+      for (const pm of paramsBlock.matchAll(/^\s*([a-z][A-Za-z0-9_]*)\s*:/gm)) {
+        const fieldName = pm[1];
+        const fieldUseRe = new RegExp(`\\.${fieldName}\\b`);
+        let usedOutsideValidation = false;
+        for (const [otherRel, otherSrc] of fileTexts.entries()) {
+          if (otherRel !== rel && fieldUseRe.test(otherSrc)) {
+            usedOutsideValidation = true;
+            break;
+          }
+          if (otherRel === rel) {
+            // Strip companion object / validate block inside the same file only if clsName object wraps it; check usage outside Settings class
+            const withoutSettingsBlock = otherSrc.slice(0, sm.index) + otherSrc.slice(sm.index + sm[0].length);
+            const nonValidateUses = withoutSettingsBlock
+              .split(/\r?\n/)
+              .filter((ln) => fieldUseRe.test(ln) && !/\bvalidate\b/.test(ln) && !/^\s*\/\//.test(ln));
+            if (nonValidateUses.length > 0 && !new RegExp(`object\\s+${clsName}\\b`).test(otherSrc.slice(sm.index))) {
+              usedOutsideValidation = true;
+              break;
+            }
+          }
+        }
+        if (!usedOutsideValidation) {
+          allFindings.push({
+            file: rel,
+            line: baseLine,
+            rule: "HYGIENE_DEAD_SETTINGS_FIELD",
+            excerpt: `${clsName}.${fieldName} has 0 runtime readers outside Settings declaration (C-05 / R-34)`,
+          });
+        }
+      }
+    }
   }
   for (const dl of deleteLocations) {
     if (forUpdateTables.has(dl.table) && dl.table !== "monarch_rs_projection_meta") {

@@ -494,6 +494,64 @@ if (fs.existsSync(bindingScript) && fs.existsSync(path.resolve(repoRoot, "../kno
   }
 }
 
+// 16. R-34 Wave 2b4 Zero-Tolerance Hygiene Probes (PostStop, sealed wildcard, Long overflow, stale timer ABA, dead Settings)
+results.push(
+  runHygieneProbe(
+    "probe-R34-timers-without-poststop-cancel-rejected",
+    "src/custody/BadTimerActor.scala",
+    `package demo\nobject BadTimerActor { def apply() = Behaviors.withTimers[Int] { timers => Behaviors.empty } }\n`,
+    "HYGIENE_TIMERS_WITHOUT_POSTSTOP_CANCEL"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-timers-with-poststop-cancel-allowed",
+    "src/custody/GoodTimerActor.scala",
+    `package demo\nobject GoodTimerActor { def apply() = Behaviors.withTimers[Int] { timers => val _ = (PostStop, timers.cancelAll()); Behaviors.empty } }\n`,
+    null
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-sealed-silent-wildcard-ledger-rejected",
+    "src/custody/BadWildcardLedger.scala",
+    `package demo\nobject BadWildcardLedger { def f(x: Any, ledger: Int): Int = x match { case 1 => ledger; case _ => ledger } }\n`,
+    "HYGIENE_SEALED_SILENT_WILDCARD"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-cap-addition-overflow-rejected",
+    "src/custody/BadCapOverflow.scala",
+    `package demo\nobject BadCapOverflow { def ok(occupiedItems: Long, reservedItems: Long, maxItems: Long): Boolean = occupiedItems + reservedItems >= maxItems }\n`,
+    "HYGIENE_CAP_ADDITION_OVERFLOW"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-cap-subtraction-safe-allowed",
+    "src/custody/GoodCapSafe.scala",
+    `package demo\nobject GoodCapSafe { def ok(occupiedItems: Long, reservedItems: Long, maxItems: Long): Boolean = occupiedItems >= maxItems - reservedItems }\n`,
+    null
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-stale-timer-wildcard-cancel-rejected",
+    "src/custody/BadStaleTimer.scala",
+    `package demo\nobject BadStaleTimer { def handleLeaseTick(opt: Option[Int], timers: { def cancel(k: Int): Unit }): Unit = opt match { case Some(1) => (); case _ => timers.cancel(1) } }\n`,
+    "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R34-dead-settings-field-rejected",
+    "src/custody/BadDeadSettings.scala",
+    `package demo\nfinal case class DemoSettings(unusedLeaseTtl: Long)\n`,
+    "HYGIENE_DEAD_SETTINGS_FIELD"
+  )
+);
+
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {
   console.log(`${r.ok ? "PASS" : "FAIL"} [${r.name}]: ${r.detail}`);

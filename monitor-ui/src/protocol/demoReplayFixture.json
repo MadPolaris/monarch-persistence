@@ -297,7 +297,7 @@
       "maxIssuedExpiresAtMillis": { "system": 1700003100000 },
       "issuedTokenAudits": [
         {
-          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb924",
+          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "issuerId": "CTRL-01",
           "keyId": "key-v4",
           "scopeSummary": "LOT-2201",
@@ -528,7 +528,7 @@
       "maxIssuedExpiresAtMillis": { "system": 1700003100000 },
       "issuedTokenAudits": [
         {
-          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb924",
+          "tokenFingerprintSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "issuerId": "CTRL-01",
           "keyId": "key-v4",
           "scopeSummary": "LOT-2201",

@@ -19,6 +19,7 @@ const V4_EXACT_DIRS = [
   "src/main/scala/net/imadz/monarch/persistence/controlplane",
   "src/main/scala/net/imadz/monarch/persistence/workorder",
   "src/main/scala/net/imadz/monarch/persistence/lot",
+  "src/main/scala/net/imadz/monarch/persistence/custody",
   "src/main/scala/net/imadz/monarch/persistence/slice",
   "src/main/scala/net/imadz/monarch/persistence/readside",
 ];
@@ -74,6 +75,7 @@ function parseArgs(argv) {
     top: 15,
     showUncovered: false,
     allowEmpty: false,
+    ccnOnly: false,
     json: false,
   };
 
@@ -89,6 +91,7 @@ function parseArgs(argv) {
     else if (arg === "--top" && argv[i + 1]) opts.top = Number(argv[++i]);
     else if (arg === "--show-uncovered") opts.showUncovered = true;
     else if (arg === "--allow-empty") opts.allowEmpty = true;
+    else if (arg === "--ccn-only") opts.ccnOnly = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
@@ -511,11 +514,46 @@ function summarizeWholeRepo(cwd, repoRoot, stmtsBySource) {
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cwd = process.cwd();
+  const scalaFiles = opts.targets ? collectScalaFiles(opts.targets) : discoverV4Targets(cwd);
+
+  if (opts.ccnOnly) {
+    if (scalaFiles.length === 0) {
+      if (opts.allowEmpty) {
+        console.log("PASS [scala-ccn-only]: 0 target files (--allow-empty)");
+        process.exit(0);
+      }
+      console.error("FAIL [scala-ccn-only]: 0 target files matched.");
+      process.exit(1);
+    }
+    const ccnReports = [];
+    for (const file of scalaFiles) {
+      const relPath = path.relative(cwd, file);
+      const rawSrc = fs.readFileSync(file, "utf8");
+      const stripped = stripScalaCommentsAndStrings(rawSrc);
+      const methods = extractScalaMethods(stripped, rawSrc);
+      for (const m of methods) {
+        const ccn = computeCcn(m.bodyText);
+        ccnReports.push({ file: relPath, method: m.displayName, startLine: m.startLine, endLine: m.endLine, ccn });
+      }
+    }
+    const violations = ccnReports.filter((m) => m.ccn > opts.maxCcn);
+    const maxCcn = ccnReports.reduce((acc, m) => Math.max(acc, m.ccn), 0);
+    if (violations.length > 0) {
+      console.error(`FAIL [scala-ccn-only]: ${violations.length} method(s) exceed CCN <= ${opts.maxCcn}:`);
+      for (const v of violations) {
+        console.error(`  - ${v.file}:${v.startLine}-${v.endLine} ${v.method} CCN=${v.ccn} (limit <= ${opts.maxCcn})`);
+      }
+      process.exit(1);
+    }
+    console.log(
+      `PASS [scala-ccn-only]: ${ccnReports.length} method(s) across ${scalaFiles.length} file(s) satisfy CCN <= ${opts.maxCcn} (max CCN=${maxCcn}).`
+    );
+    process.exit(0);
+  }
+
   const scoveragePath = path.resolve(cwd, opts.scoverage);
   const stmtsBySource = parseScoverageXml(scoveragePath);
   const repoSummary = summarizeWholeRepo(cwd, opts.repoRoot, stmtsBySource);
-
-  const scalaFiles = opts.targets ? collectScalaFiles(opts.targets) : discoverV4Targets(cwd);
 
   if (scalaFiles.length === 0) {
     console.log("=== Scala CRAP & Scoverage Gate (monarch-persistence) ===");

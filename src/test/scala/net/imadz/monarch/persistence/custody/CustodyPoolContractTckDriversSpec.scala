@@ -144,7 +144,12 @@ final class CustodyPoolReserveSlotContractDriverSpec
     val reqPoolId = if (w.poolIdMatches) seeded.poolId else CustodyPoolId("pool-mismatch")
     val reqPart = if (w.partitionExists) TrackedPartition else CustodyPartitionId("part-missing")
     val reqResId =
-      if (w.duplicateReservation) seeded.anyExistingReservationId.getOrElse(CustodyReservationId("res-dup-fallback"))
+      if (w.duplicateReservation)
+        seeded.anyExistingReservationId.getOrElse {
+          if (s.occupiedSlots > 0L || s.reservedSlots > 0L)
+            fail("R-34: duplicateReservation witness had seeded slots but anyExistingReservationId was None")
+          CustodyReservationId("res-unseeded-empty-pool")
+        }
       else CustodyReservationId("res-fresh-new")
     val outcome = executeAndClassify(
       testKit,

@@ -57,6 +57,10 @@ const UNSAFE_DOM_OR_SECRET_RE =
   /\bdangerouslySetInnerHTML\b|\.\s*innerHTML\b|\bdocument\.write\s*\(|\bPrivateKey\b|BEGIN\s+PRIVATE\s+KEY/;
 const RXJS_BYPASS_RE =
   /\bfetch\s*\(|\bnew\s+EventSource\s*\(|\.\s*subscribe\s*\(/;
+const LOOSE_FINGERPRINT_SCHEMA_RE =
+  /\b[A-Za-z0-9_]*FingerprintSha256\s*:\s*z\.string\(\)\.(?:min|nonempty)\s*\(/;
+const RXJS_TAP_NEXT_RE = /\btap\s*\([\s\S]{0,260}?\.next\s*\(/g;
+const RXJS_TAKE_UNTIL_RE = /\btakeUntil\s*\(/;
 
 const STATE_FORBIDDEN_IMPORT_RE =
   /\bfrom\s+["'](?:react|react-dom|rxjs(?:\/[^"']*)?|lucide-react|(?:\.\.\/)+(?:streams|components)\/[^"']*)["']/;
@@ -243,7 +247,21 @@ function scanProductionFile(filePath, rootDir) {
   });
 
   if (rel === "index.html") {
-    return findings;
+    // 17. R-30: ban synchronous Subject.next() inside RxJS tap() when piped with takeUntil() (swallows terminal frame)
+  if (rel.startsWith("src/streams/") && RXJS_TAKE_UNTIL_RE.test(strippedFull)) {
+    RXJS_TAP_NEXT_RE.lastIndex = 0;
+    let tapMatch;
+    while ((tapMatch = RXJS_TAP_NEXT_RE.exec(strippedFull)) !== null) {
+      findings.push({
+        file: rel,
+        line: lineNumberAtOffset(strippedFull, tapMatch.index),
+        rule: "TS_HYGIENE_RXJS_TAP_CANCEL_SUBJECT",
+        excerpt: tapMatch[0].replace(/\s+/g, " ").slice(0, 120),
+      });
+    }
+  }
+
+  return findings;
   }
 
   // 11. Single production file LOC <= 600
@@ -368,6 +386,16 @@ function scanProductionFile(filePath, rootDir) {
       });
     }
 
+    // 16. R-33: cryptographic SHA-256 fingerprint fields in Zod schemas MUST enforce 64-hex regex (never z.string().min(1))
+    if (LOOSE_FINGERPRINT_SCHEMA_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "TS_HYGIENE_LOOSE_FINGERPRINT_SCHEMA",
+        excerpt: raw.trim().slice(0, 120),
+      });
+    }
+
     // 7. Scattered inline error codes (single/double/backtick quotes) outside constant pools & protocol schemas
     if (!isConstPoolFile && !isProtocolFile && SCATTERED_ERROR_CODE_RE.test(raw)) {
       findings.push({
@@ -427,6 +455,20 @@ function scanProductionFile(filePath, rootDir) {
         line: lineNo,
         rule: "TS_HYGIENE_SWALLOWED_ERROR",
         excerpt: mlMatch[0].replace(/\s+/g, " ").slice(0, 120),
+      });
+    }
+  }
+
+  // 17. R-30: ban synchronous Subject.next() inside RxJS tap() when piped with takeUntil() (swallows terminal frame)
+  if (rel.startsWith("src/streams/") && RXJS_TAKE_UNTIL_RE.test(strippedFull)) {
+    RXJS_TAP_NEXT_RE.lastIndex = 0;
+    let tapMatch;
+    while ((tapMatch = RXJS_TAP_NEXT_RE.exec(strippedFull)) !== null) {
+      findings.push({
+        file: rel,
+        line: lineNumberAtOffset(strippedFull, tapMatch.index),
+        rule: "TS_HYGIENE_RXJS_TAP_CANCEL_SUBJECT",
+        excerpt: tapMatch[0].replace(/\s+/g, " ").slice(0, 120),
       });
     }
   }
@@ -497,7 +539,7 @@ function main() {
   }
 
   console.log(
-    `PASS [ts-hygiene-gate]: 0 violations across ${prodFiles.length} production file(s) & ${testFiles.length} test file(s) (15 zero-tolerance rules)`
+    `PASS [ts-hygiene-gate]: 0 violations across ${prodFiles.length} production file(s) & ${testFiles.length} test file(s) (17 zero-tolerance rules)`
   );
 }
 

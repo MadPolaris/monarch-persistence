@@ -1328,37 +1328,40 @@ def collect_cross_repo_diff(
     base_ref: str = "HEAD",
     max_chars: int = 48_000,
 ) -> str:
-    """Collect lean unified diff + compact untracked manifest from sub-repo AND read-only extra_diff_repos."""
-    sections: list[str] = []
+    """Collect lean unified diff + non-truncatable file manifest from sub-repo AND read-only extra_diff_repos.
 
+    Budget discipline (Ring 5 W2b1-W2b4 forensic fix):
+      1. Complete file manifests (`git status --short`, `git diff --stat`, `Untracked New Files Manifest`)
+         are placed BEFORE raw unified diff hunks and are NEVER truncated away.
+      2. Clean extra_diff_repos consume only their tiny `(no uncommitted changes)` header (~100 chars)
+         instead of stealing equal 1/(1+N) budget from the primary code sub-repo.
+      3. When extra repos have changes, primary code sub-repo still keeps >= 70% of remaining diff budget.
+    """
     extra_entries = config.get("git", {}).get("extra_diff_repos", [])
-    per_section_budget = max(4000, max_chars // (1 + len(extra_entries)))
 
-    def trim_section(text: str, budget: int) -> str:
+    def trim_diff_body(text: str, budget: int) -> str:
         if len(text) > budget:
-            return text[:budget] + f"\n\n... [SECTION TRUNCATED: {len(text) - budget} chars omitted; inspect files directly]"
+            return text[: max(1000, budget)] + f"\n\n... [DIFF BODY TRUNCATED: {len(text) - max(1000, budget)} chars omitted; open files from manifest above directly]"
         return text
 
-    # 1. Current code sub-repo
+    # 1. Primary code sub-repo: collect manifest (never truncated) + diff body separately
     cwd = REPO_ROOT
     rc_stat, stat_out, _, _ = run_subprocess(["git", "status", "--short"], timeout_sec=15)
     rc_dstat, dstat_out, _, _ = run_subprocess(["git", "diff", "--stat", base_ref], timeout_sec=15)
     rc_diff, diff_out, _, _ = run_subprocess(["git", "diff", base_ref], timeout_sec=30)
     untracked_sub = _collect_untracked_manifest(cwd, None)
-    sub_body_parts = []
-    if rc_stat == 0 and stat_out.strip():
-        sub_body_parts.append(f"### git status --short\n```\n{stat_out.strip()}\n```")
-    if rc_dstat == 0 and dstat_out.strip():
-        sub_body_parts.append(f"### git diff --stat {base_ref}\n```\n{dstat_out.strip()}\n```")
-    if rc_diff == 0 and diff_out.strip():
-        sub_body_parts.append(f"### git diff {base_ref}\n```diff\n{diff_out.strip()}\n```")
-    if untracked_sub:
-        sub_body_parts.append(f"### Untracked New Files Manifest\n{untracked_sub}")
-    if not sub_body_parts:
-        sub_body_parts.append(f"(no diff against {base_ref} in current sub-repo)")
-    sections.append(trim_section(f"## Primary Code Sub-Repo (`{cwd.name}`)\n\n" + "\n\n".join(sub_body_parts), per_section_budget))
 
-    # 2. Extra read-only diff repos (directories or single files in parent repo)
+    sub_manifest_parts = []
+    if rc_stat == 0 and stat_out.strip():
+        sub_manifest_parts.append(f"### git status --short\n```\n{stat_out.strip()}\n```")
+    if rc_dstat == 0 and dstat_out.strip():
+        sub_manifest_parts.append(f"### git diff --stat {base_ref}\n```\n{dstat_out.strip()}\n```")
+    if untracked_sub:
+        sub_manifest_parts.append(f"### Untracked New Files Manifest\n{untracked_sub}")
+    sub_diff_block = f"### git diff {base_ref}\n```diff\n{diff_out.strip()}\n```" if (rc_diff == 0 and diff_out.strip()) else ""
+
+    # 2. Extra read-only diff repos: collect first so clean repos do NOT steal budget
+    extra_records: list[dict[str, Any]] = []
     for entry in extra_entries:
         if isinstance(entry, str):
             label = entry
@@ -1369,7 +1372,7 @@ def collect_cross_repo_diff(
 
         target = pathlib.Path(raw_path).resolve()
         if not target.exists():
-            sections.append(f"## Extra Diff Repo: {label} (`{raw_path}`)\n\n(path not found)")
+            extra_records.append({"header": f"## Extra Diff Repo: {label} (`{raw_path}`)", "manifest": "(path not found)", "diff": "", "dirty": False})
             continue
 
         git_dir_arg = target if target.is_dir() else target.parent
@@ -1378,7 +1381,7 @@ def collect_cross_repo_diff(
             timeout_sec=10,
         )
         if rc_top != 0 or not top_out.strip():
-            sections.append(f"## Extra Diff Repo: {label} (`{raw_path}`)\n\n(not inside a git repo)")
+            extra_records.append({"header": f"## Extra Diff Repo: {label} (`{raw_path}`)", "manifest": "(not inside a git repo)", "diff": "", "dirty": False})
             continue
 
         top_root = pathlib.Path(top_out.strip()).resolve()
@@ -1393,16 +1396,55 @@ def collect_cross_repo_diff(
         rc_ed, ed_out, _, _ = run_subprocess(diff_cmd, timeout_sec=30)
         untracked_extra = _collect_untracked_manifest(top_root, rel_scope)
 
-        extra_parts = []
+        ex_manifest_parts = []
         if rc_es == 0 and es_out.strip():
-            extra_parts.append(f"### git status --short -- {rel_scope}\n```\n{es_out.strip()}\n```")
-        if rc_ed == 0 and ed_out.strip():
-            extra_parts.append(f"### git diff HEAD -- {rel_scope}\n```diff\n{ed_out.strip()}\n```")
+            ex_manifest_parts.append(f"### git status --short -- {rel_scope}\n```\n{es_out.strip()}\n```")
         if untracked_extra:
-            extra_parts.append(f"### Untracked New Files Manifest under {rel_scope}\n{untracked_extra}")
-        if not extra_parts:
-            extra_parts.append("(no uncommitted changes)")
-        sections.append(trim_section(f"## Extra Read-Only Repo: {label} (`{raw_path}`)\n\n" + "\n\n".join(extra_parts), per_section_budget))
+            ex_manifest_parts.append(f"### Untracked New Files Manifest under {rel_scope}\n{untracked_extra}")
+        ex_diff_block = f"### git diff HEAD -- {rel_scope}\n```diff\n{ed_out.strip()}\n```" if (rc_ed == 0 and ed_out.strip()) else ""
+        dirty = bool(ex_manifest_parts or ex_diff_block)
+        extra_records.append(
+            {
+                "header": f"## Extra Read-Only Repo: {label} (`{raw_path}`)",
+                "manifest": "\n\n".join(ex_manifest_parts) if ex_manifest_parts else "(no uncommitted changes)",
+                "diff": ex_diff_block,
+                "dirty": dirty,
+            }
+        )
+
+    # 3. Dynamic budget redistribution: reserve full manifests first, then allocate >= 70% diff budget to primary
+    sub_header = f"## Primary Code Sub-Repo (`{cwd.name}`)"
+    sub_manifest_text = "\n\n".join(sub_manifest_parts)
+    fixed_overhead = len(sub_header) + len(sub_manifest_text) + sum(
+        len(r["header"]) + len(r["manifest"]) + 16 for r in extra_records
+    )
+    remaining_for_diffs = max(8_000, max_chars - fixed_overhead)
+    dirty_extras_with_diff = [r for r in extra_records if r["diff"]]
+    if not dirty_extras_with_diff:
+        primary_diff_budget = remaining_for_diffs
+        extra_diff_budget = 0
+    elif not sub_diff_block:
+        primary_diff_budget = 0
+        extra_diff_budget = max(4_000, remaining_for_diffs // len(dirty_extras_with_diff))
+    else:
+        primary_diff_budget = max(int(remaining_for_diffs * 0.70), 8_000)
+        extra_diff_budget = max(4_000, (remaining_for_diffs - primary_diff_budget) // len(dirty_extras_with_diff))
+
+    sections: list[str] = []
+    primary_parts = [sub_header]
+    if sub_manifest_text:
+        primary_parts.append(sub_manifest_text)
+    if sub_diff_block:
+        primary_parts.append(trim_diff_body(sub_diff_block, primary_diff_budget))
+    if not sub_manifest_text and not sub_diff_block:
+        primary_parts.append(f"(no diff against {base_ref} in current sub-repo)")
+    sections.append("\n\n".join(primary_parts))
+
+    for r in extra_records:
+        parts = [r["header"], r["manifest"]]
+        if r["diff"]:
+            parts.append(trim_diff_body(r["diff"], extra_diff_budget))
+        sections.append("\n\n".join(parts))
 
     return "\n\n".join(sections)
 
@@ -2125,12 +2167,13 @@ def run_agent(
     is_reviewer: bool = False,
     resume_conversation_id: Optional[str] = None,
     fallback_extra_sections: Optional[list[tuple[str, str]]] = None,
+    timeout_override_sec: Optional[int] = None,
     dry_run: bool = False,
 ) -> tuple[int, str, float, dict[str, Any]]:
     # Reviewers MUST NEVER resume a prior conversation (guarantees zero author blind spots).
     effective_resume_id = None if is_reviewer else resume_conversation_id
     agent_cfg = config["agent"]
-    timeout_sec = int(agent_cfg.get("timeout_sec", 1200))
+    timeout_sec = int(timeout_override_sec if timeout_override_sec is not None else agent_cfg.get("timeout_sec", 1200))
     if is_reviewer and "reviewer_command_template" in agent_cfg:
         template = agent_cfg["reviewer_command_template"]
     elif not is_reviewer and "worker_command_template" in agent_cfg:
@@ -2372,7 +2415,7 @@ _FINDINGS_SECTION_RE = re.compile(
 )
 _HEADING_LEVEL_RE = re.compile(r"^(#{1,6})\s+\S")
 _NEXT_HEADING_RE = re.compile(r"^#{1,4}\s+\S")
-_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:#{3,6}\s+)?(?:(?:Defect|Finding)\s+)?(\d+)[\.\):]\s+\S", re.IGNORECASE)
+_NUMBERED_ITEM_RE = re.compile(r"^\s{0,1}(?:#{3,6}\s+)?(?:(?:Defect|Finding)\s+)?(\d+)[\.\):]\s+\S", re.IGNORECASE)
 _HEADING_NUMBERED_DEFECT_RE = re.compile(r"^\s*#{3,5}\s+(?:(?:Defect|Finding)\s+)?(\d+)[\.\):]\s+\S", re.IGNORECASE)
 _EXPLICIT_FINDINGS_COUNT_RE = re.compile(r"^\s*FINDINGS_COUNT\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _BULLET_FINDING_TAG_RE = re.compile(r"^\s*[-*]\s+\*\*`?\[?(?:F|D|B|ISSUE)[-_]?\d+\]?`?\*\*")
@@ -2507,7 +2550,7 @@ def parse_reviewer_findings(output: str, verdict: str) -> dict[str, Any]:
             by_severity["blocking"] = by_severity.get("blocking", 0) + 1
 
     return {
-        "findings_count": len(item_blocks),
+        "findings_count": explicit_count if explicit_count is not None else len(item_blocks),
         "findings_by_origin": by_origin if by_origin else None,
         "findings_by_severity": by_severity if by_severity else None,
     }
@@ -2729,6 +2772,7 @@ def run_stage(
                 },
                 dry_run=dry_run,
             )
+            stage_worker_timeout = stage_cfg.get("worker_timeout_sec")
             rc, worker_out, w_elapsed, w_meta = run_agent(
                 config=config,
                 model=model,
@@ -2739,6 +2783,7 @@ def run_stage(
                 log_tag=f"{slice_obj['id']}_{stage_name}_worker_a{attempt}",
                 is_reviewer=False,
                 resume_conversation_id=active_conv_id,
+                timeout_override_sec=int(stage_worker_timeout) if stage_worker_timeout is not None else None,
                 dry_run=dry_run,
             )
             if resume_enabled and w_meta.get("conversation_id"):
@@ -2803,25 +2848,25 @@ def run_stage(
 
             if rc == 124:
                 worker_timed_out = True
-                if attempt < max_retries:
-                    msg = (
-                        f"Worker hit hard timeout (rc=124) after {w_elapsed:.1f}s on Attempt {attempt}/{max_retries}. "
+                msg = (
+                    f"Worker hit hard timeout (rc=124) after {w_elapsed:.1f}s on Attempt {attempt}/{max_retries}. "
+                    + (
                         "Skipping heavy deterministic gate on partial work and resuming directly in next attempt."
+                        if attempt < max_retries
+                        else "Exhausted retries on timeout — skipping heavy gate & reviewer on partial work (inspect working tree and resume with --start-at-gate if edits are complete)."
                     )
-                    log(f"[{slice_obj['id']}:{stage_name}] {msg}", "WARN")
-                    if not dry_run:
-                        existing_fb = FEEDBACK_FILE.read_text(encoding="utf-8").strip() if FEEDBACK_FILE.exists() else ""
-                        combined_fb = f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n\n---\n{existing_fb}" if existing_fb else f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n"
-                        atomic_write_text(FEEDBACK_FILE, combined_fb)
-                    record_round_feedback(
-                        slice_obj["id"], stage_name, attempt, "worker_timeout", model, "rc=124", msg, dry_run=dry_run
-                    )
-                    continue
-                log(
-                    f"[{slice_obj['id']}:{stage_name}] Worker hit timeout (rc=124) after {w_elapsed:.1f}s on final Attempt {attempt}/{max_retries} — "
-                    "checking deterministic gates on disk as last-chance rescue (preserves completed edits)...",
-                    "WARN",
                 )
+                log(f"[{slice_obj['id']}:{stage_name}] {msg}", "WARN" if attempt < max_retries else "ERROR")
+                if not dry_run:
+                    existing_fb = FEEDBACK_FILE.read_text(encoding="utf-8").strip() if FEEDBACK_FILE.exists() else ""
+                    combined_fb = f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n\n---\n{existing_fb}" if existing_fb else f"# WORKER TIMEOUT (rc=124, Attempt {attempt})\n{msg}\n"
+                    atomic_write_text(FEEDBACK_FILE, combined_fb)
+                record_round_feedback(
+                    slice_obj["id"], stage_name, attempt, "worker_timeout", model, "rc=124", msg, dry_run=dry_run
+                )
+                if attempt < max_retries:
+                    continue
+                return "failed", None, msg
             elif rc != 0:
                 msg = f"Worker process exited with code {rc} (model={model}):\n{worker_out[-4000:]}"
                 if not dry_run:

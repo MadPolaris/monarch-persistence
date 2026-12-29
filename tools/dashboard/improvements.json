@@ -198,5 +198,45 @@
     "fix": "在 equipmentControlStateMachine.ts 实现与 EquipmentHost.requireVerificationEligible 1:1 对齐的按决议判定并在 EquipmentAreasPanel.tsx 独立门控两颗验证按钮；在 controlPlaneClient.ts 强制 /^[0-9a-f]{64}$/ 校验并在缺失 resolution 时本地 fail-closed 拒发 fetch；在 App.tsx 编排边界统一 .trim() 审计字段（1c858b0），Fresh R2 0 缺陷通过且全仓 48/48 锁定 TCK 实现 100% 闭环",
     "expect": "消除前端故障恢复死角与令牌指纹边界宽松风险，48/48 锁定 Contract TCK 全量接通无需 --tck-scope 豁免",
     "after": "W2b3-03"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "W2b4-01 code Run2 Att2 REJECT 暴露 R-19 静态正则仅匹配 case _ => (Effect.none|this|state) 且限于 *Actor/*Entity/*State，放过了 CustodyPool.scala 与 CustodyPoolLedger.scala 中对密封层次的 case _ => ledger/false/() 兜底",
+    "fix": "升级 scripts/monarch-persistence-gate.sh 与 scripts/scala-hygiene-gate.mjs 中的 v4-no-sealed-silent-wildcard 扫描全部 v0.4 生产文件并拦截一切领域 ADT 静默 case _ =>，登记 R-34",
+    "expect": "yield(code reviewer approve率)↑，密封层次穷尽性缺陷在 Tier-0 100% 拦截不再逃逸至 LLM 审查",
+    "after": "W2b4-01"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "W2b4-01 code Run1 Att2 与 Run2 Att2 两次 P0 REJECT 暴露 64 位 Long 容量/TTL 加法溢出绕过上限与 RenewReservation 缩短租期造成快照恢复毒丸，穿透了使用无界 Int 的 Z3/EARS 与 --tier0",
+    "fix": "在 scripts/monarch-persistence-gate.sh 增加 v4-no-unchecked-long-capacity-add 静态门禁，在 ../metarch-truthsrc/lib/ears/ 补充续期单调性检查与 Int64 边界见证，并在 AGENTS.md/monarch_guardrails_catalog.md 固化 R-34",
+    "expect": "yield(code reviewer approve率)↑，消除 64 位溢出与恢复毒丸类 P0 返工",
+    "after": "W2b4-01"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "reviewer",
+    "problem": "W2b4-01 code reviewer approve 率 1/5(20.0%)，虽高于 W2b2-01(7.1%) 但显著低于 W2b3(~50%)，14 项缺陷（含 Protobuf 子集枚举/Uninitialized 负向漏检、纯 SPI 空白 ProcessBatchId、缺 autoArmTimers=true 恢复实测）分 4 轮挤牙膏式暴露耗去 1.43M 审查 tok",
+    "fix": "在 scripts/monarch-persistence-gate.sh 与 verify-slice-traceability.mjs 补充 Protobuf 负向测试、autoArmTimers 恢复实测与 TCK Harness 禁 fallback 哨兵校验，并在 ../agents/skills/ub-mode-workflow/SKILL.md 与 .pipeline/prompts/code_reviewer.md 固化 6 项首轮对抗扫雷清单",
+    "expect": "yield(code reviewer approve率)↑（向 >=50% 收敛），cost(tok/rule)↓",
+    "after": "W2b4-01"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "pipeline",
+    "problem": "回填 W2b2-01 R-27 预期：W2b4-01 --tier2 耗时由 45.0 降至 14.0 分钟(-69%)、--tier1 由 7.2 降至 4.6 分钟(-36%) 已兑现，但 worker 超时率仍高达 3/7(42.9% rc=124)，因 15-TCK/8.6k-LOC 切片与 14 分钟 --tier2 塞入 20 分钟 worker 仅余 6 分钟编码空间",
+    "fix": "在 .pipeline/prompts/harden.md 与 monarch_pipeline.py 禁止 worker 内全量跑 --tier2（改为定向 CRAP/Mutation 命令）并将 harden 超时提至 1800s，同时在 AGENTS.md 细化单切片 <=10 TCK 粒度上限",
+    "expect": "cycle(min/rule)↓（消除双跑门禁与 42.9% rc=124 超时重做），worker 超时率↓",
+    "after": "W2b4-01"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "ledger",
+    "problem": "回填 W2b2-01 ledger 修复：续跑缓存雪球已止住（峰值 23.8M→12.58M、0 次 rc=3），但 W2b4-01 audit.jsonl 仍将 code Run1 Att2 FINDINGS_COUNT:6 误记为 13、Run2 Att2 FINDINGS_COUNT:2 误记为 9，且 Run1 Att3 rc=124 漏记 worker_timeout 并放行进门禁/审查浪费 618s 与 304k tok",
+    "fix": "修复 monarch_pipeline.py 严格按独立行 ^FINDINGS_COUNT:\\s*(\\d+)$ 解析并与 findings_by_origin 对账，统一所有 attempt（含末次）的 rc=124 均写入 worker_timeout 并跳过半成品门禁/审查",
+    "expect": "ledger 良率与缺陷密度指标可信度↑，cost(tok/rule)↓（消除超时半成品无效审查浪费）",
+    "after": "W2b4-01"
   }
 ]

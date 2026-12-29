@@ -287,6 +287,12 @@ run_ears_strict_reject_waves() {
       fi
     fi
   done
+  # Also enforce --strict-reject-branches on cross-wave EARS files upgraded in Wave 2b4+ (e.g., wave_2a1/equipment_host_material_departed.ears)
+  local cross_wave_strict="${slice_dir}/wave_2a1/equipment_host_material_departed.ears"
+  if [[ -f "${cross_wave_strict}" ]]; then
+    echo "=== Tier 0: Strict Atomic Reject-Branch Check (cross-wave: wave_2a1/equipment_host_material_departed.ears) ==="
+    node "${truthsrc_bin}" check-spec --in "${cross_wave_strict}" --types "${types_file}" ${sc_args[@]+"${sc_args[@]}"} --strict-reject-branches --no-liveness --solver z3 --format human
+  fi
 }
 
 run_ears_traceability_check() {
@@ -590,8 +596,14 @@ run_ts_test_and_build() {
   npm --prefix monitor-ui run build
 }
 
+run_tier1_ccn_check() {
+  echo "=== Tier 1: Fast Static CCN Gate (CCN <= 10 across v0.4 packages, < 1s) ==="
+  node scripts/scala-crap-gate.mjs --ccn-only --max-ccn 10 --allow-empty
+}
+
 run_tier1() {
   run_tier0
+  record_step "tier1_static_ccn" run_tier1_ccn_check
   record_step "ts_test_and_build" run_ts_test_and_build
   record_step "sbt_test_only" run_tier1_sbt_test
 }

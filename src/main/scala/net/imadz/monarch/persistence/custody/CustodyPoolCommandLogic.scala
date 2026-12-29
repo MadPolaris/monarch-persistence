@@ -303,12 +303,14 @@ private[custody] object CustodyPoolCommandLogic {
       cap: CustodyPartitionCap,
       itemCount: Long
   ): Either[RejectCode, Unit] = {
-    val gSlotsFit = active.occupiedSlots + active.reservedSlots < active.config.maxBatchSlots
-    val gItemsFit = itemCount <= active.config.maxTotalItems - (active.occupiedItems + active.reservedItems)
-    val pSlots = active.ledger.partitionOccupiedSlots(partitionId) + active.ledger.partitionReservedSlots(partitionId)
-    val pItems = active.ledger.partitionOccupiedItems(partitionId) + active.ledger.partitionReservedItems(partitionId)
-    val pSlotsFit = pSlots < cap.maxBatchSlots
-    val pItemsFit = itemCount <= cap.maxTotalItems - pItems
+    val gSlotsFit = active.occupiedSlots < active.config.maxBatchSlots - active.reservedSlots
+    val gItemsFit = itemCount <= active.config.maxTotalItems - active.occupiedItems - active.reservedItems
+    val pOccSlots = active.ledger.partitionOccupiedSlots(partitionId)
+    val pResSlots = active.ledger.partitionReservedSlots(partitionId)
+    val pOccItems = active.ledger.partitionOccupiedItems(partitionId)
+    val pResItems = active.ledger.partitionReservedItems(partitionId)
+    val pSlotsFit = pOccSlots < cap.maxBatchSlots - pResSlots
+    val pItemsFit = itemCount <= cap.maxTotalItems - pOccItems - pResItems
     for {
       _ <- requireCond(gSlotsFit && gItemsFit, PoolFull)
       _ <- requireCond(pSlotsFit && pItemsFit, PartitionFull)

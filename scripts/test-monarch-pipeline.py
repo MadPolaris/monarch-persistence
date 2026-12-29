@@ -829,5 +829,63 @@ VERDICT: REJECT
                 self.assertTrue(any("CROSS_WAVE_EARS_OVERLAP" in e for e in errs_overlap))
 
 
+class TestRing5PipelineHardening(unittest.TestCase):
+    """Ring 5 regression tests for W2b1-W2b4 forensic findings:
+    1. parse_reviewer_findings respects standalone FINDINGS_COUNT trailer even with nested numbered steps.
+    2. collect_cross_repo_diff preserves primary Untracked Manifest above diff truncation & does not let clean extra repos steal budget.
+    """
+
+    def test_parse_reviewer_findings_prefers_explicit_trailer_over_nested_lists(self):
+        sample = """### Adversarial Code Review
+#### Findings
+1. **First real defect** — `origin: code-defect`
+   - Steps:
+     1. step one
+     2. step two
+     3. step three
+2. **Second real defect** — `origin: test-gap`
+   - Counterexample:
+     1. sub-case a
+     2. sub-case b
+
+FINDINGS_COUNT: 2
+VERDICT: REJECT
+"""
+        parsed = mp.parse_reviewer_findings(sample, "REJECT")
+        self.assertEqual(parsed["findings_count"], 2)
+        self.assertEqual(parsed["findings_by_origin"], {"code-defect": 1, "test-gap": 1})
+
+    def test_collect_cross_repo_diff_keeps_manifest_and_reallocates_clean_extra_budget(self):
+        big_diff = "+" + ("x" * 25_000) + "\n"
+        fake_manifest = "- `src/main/scala/NewFileA.scala` (1234 bytes, 40 lines)\n- `src/main/scala/NewFileB.scala` (5678 bytes, 150 lines)"
+        cfg = {
+            "git": {
+                "extra_diff_repos": [
+                    {"label": f"clean-{i}", "path": f"/nonexistent/clean-{i}"}
+                    for i in range(7)
+                ]
+            }
+        }
+
+        def fake_subproc(cmd, timeout_sec=15, **kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return 0, " M Foo.scala\n?? src/main/scala/NewFileA.scala\n", "", 0.01
+            if cmd[:3] == ["git", "diff", "--stat"]:
+                return 0, " Foo.scala | 500 ++++\n", "", 0.01
+            if cmd[:2] == ["git", "diff"]:
+                return 0, big_diff, "", 0.01
+            return 0, "", "", 0.01
+
+        with mock.patch.object(mp, "run_subprocess", side_effect=fake_subproc), \
+             mock.patch.object(mp, "_collect_untracked_manifest", return_value=fake_manifest):
+            out = mp.collect_cross_repo_diff(cfg, base_ref="HEAD", max_chars=20_000)
+            # Manifest MUST appear BEFORE raw diff and NEVER be truncated away
+            self.assertIn("src/main/scala/NewFileA.scala", out)
+            self.assertIn("src/main/scala/NewFileB.scala", out)
+            self.assertLess(out.index("Untracked New Files Manifest"), out.index("### git diff HEAD"))
+            # With 7 clean extra repos, primary diff MUST get well over the old 20000//8=2500 budget (>14k chars!)
+            self.assertGreater(len(out), 15_000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

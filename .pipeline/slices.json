@@ -1234,7 +1234,7 @@
       "harden"
     ],
     "title": "Slice 1 [Split · Aggregate 1] CustodyPool Complete ES Aggregate, Protobuf & BatchDispatchComparator Pure Sorting SPI (15 Locked TCKs)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-00"
     ],
@@ -1289,17 +1289,64 @@
       "src/test/scala/net/imadz/monarch/persistence/custody/CustodyPoolContractTckDriversSpec.scala"
     ],
     "ears_focus": "Implement the complete CustodyPool EventSourcedBehavior (following EquipmentManager golden exemplar + Statechart-First Core/Shell persistAndReconcile + pure derived def methods, zero stored derived booleans) with global + logical-partition dual caps (maxBatchSlots, maxTotalItems) and dual-dimension items+amountMinor conservation ledger, unconditional empty-slot lease expiry, non-evicting dwell SLA escalation (None->Warning->Escalated), custodyKey-checked withdraw, ReBatch entry lock/release/consume with idempotent same-owner retry, Protobuf SerializerWithStringManifest (77102182), pure deterministic BatchDispatchComparator, and 100% wiring of all 15 CustodyPool locked Contract TCKs.",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "e1813ce",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-01_ring5_attribution.md",
+    "round_feedback_count": 6,
+    "last_commit": "ff972fc",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-29T12:08:41.005760+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 approved: W2b4-01 CustodyPool + 4-deliverable cross-wave Reviewer/Harness/R-34/truthsrc upgrades landed & verified"
+      }
+    ],
+    "worker_sessions": {
+      "code": "22840d51-7bb2-4afb-8a0c-a470c70db3f1",
+      "harden": "4738698a-344c-4d2f-a56b-5dd56076cd02"
+    },
+    "worker_session_usage": {
+      "d208352d-21f8-4aaa-b96c-c851bffe53db": {
+        "input_tokens": 141749,
+        "output_tokens": 13251,
+        "thinking_tokens": 5487,
+        "cache_read_tokens": 2083084,
+        "total_tokens": 155000
+      },
+      "22840d51-7bb2-4afb-8a0c-a470c70db3f1": {
+        "input_tokens": 184407,
+        "output_tokens": 16992,
+        "thinking_tokens": 9209,
+        "cache_read_tokens": 3405574,
+        "total_tokens": 201399
+      },
+      "2eb18167-55e9-4466-9000-d9471f9dc2a7": {
+        "input_tokens": 251457,
+        "output_tokens": 54663,
+        "thinking_tokens": 24567,
+        "cache_read_tokens": 5681799,
+        "total_tokens": 306120
+      },
+      "4738698a-344c-4d2f-a56b-5dd56076cd02": {
+        "input_tokens": 191557,
+        "output_tokens": 14682,
+        "thinking_tokens": 8734,
+        "cache_read_tokens": 3254658,
+        "total_tokens": 206239
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
   },
   {
     "id": "W2b4-02",

@@ -493,6 +493,32 @@ const eslintProbes = [
 
 results.push(...runEslintProbeBatch(eslintProbes));
 
+// R-30 & R-33 TS Hygiene Probes (RxJS tap+takeUntil cancellation trap & loose SHA-256 fingerprint schema)
+results.push(
+  runHygieneProbe(
+    "hygiene-R30-rxjs-tap-next-with-takeUntil-rejected",
+    "src/streams/badSse.ts",
+    `import { Subject, of } from "rxjs";\nimport { tap, takeUntil } from "rxjs/operators";\nconst stop$ = new Subject<void>();\nexport const s$ = of(1).pipe(takeUntil(stop$), tap(() => { stop$.next(); }));\n`,
+    "TS_HYGIENE_RXJS_TAP_CANCEL_SUBJECT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "hygiene-R33-loose-fingerprint-zod-schema-rejected",
+    "src/protocol/badAck.ts",
+    `import { z } from "zod";\nexport const BadAck = z.object({ tokenFingerprintSha256: z.string().min(1) }).strict();\n`,
+    "TS_HYGIENE_LOOSE_FINGERPRINT_SCHEMA"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "hygiene-R33-strict-64hex-fingerprint-zod-schema-allowed",
+    "src/protocol/goodAck.ts",
+    `import { z } from "zod";\nconst SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;\nexport const GoodAck = z.object({ tokenFingerprintSha256: z.string().regex(SHA256_HEX_REGEX) }).strict();\n`,
+    null
+  )
+);
+
 let failed = 0;
 for (const r of results) {
   const icon = r.ok ? "PASS" : "FAIL";
