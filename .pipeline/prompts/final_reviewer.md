@@ -12,7 +12,7 @@ Do NOT modify any files. Inspect the FULL release-unit diff since `slice_start_s
 7. **Full Release-Unit File Coverage Proof**: List every production, `.proto`, `.conf`, and test file modified since `slice_start_sha` in a coverage table (`| File | LOC | Checked (Y/N) | Status |`) before emitting findings.
 
 ## Output Protocol (STRICT)
-Emit the File Coverage Table first, then any concrete findings (with exact file paths, line numbers, violated `R-xx`/`REQ-*`, and `origin: code-defect | spec-gap | test-gap`).
+Emit the File Coverage Table first, then any concrete findings numbered at column 0 (`1. **...** — \`origin: code-defect | spec-gap | test-gap\``) with exact file paths, line numbers, violated `R-xx`/`REQ-*`, and required fixes (use `-` sub-bullets inside findings; EVERY finding MUST include an explicit `origin: code-defect | spec-gap | test-gap` tag).
 The LAST TWO LINES of your response MUST be exact machine-parseable trailers:
 FINDINGS_COUNT: <integer, 0 on APPROVE, >= 1 on REJECT>
 VERDICT: APPROVE

@@ -1357,7 +1357,7 @@
       "harden"
     ],
     "title": "Slice 2 [Split · Aggregate 2] DeliveryTransfer L1 In-Transit Custody ES Aggregate, ConveyanceExecutor SPI & Protobuf (13 Locked TCKs)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-01"
     ],
@@ -1409,17 +1409,78 @@
       "src/test/scala/net/imadz/monarch/persistence/custody/DeliveryTransferContractTckDriversSpec.scala"
     ],
     "ears_focus": "Implement the complete L1 DeliveryTransfer EventSourcedBehavior (first-class in-transit custody holder with optional conveyanceUnitId anchor for future L2 additive evolution) + ConveyanceExecutor SPI + Protobuf SerializerWithStringManifest (77102184): Planned->Acquiring->InTransit->Depositing->Delivered/AbortedAtSource, epoch-fenced callbacks, Reserve-Before-Unload & Reserve-Before-Deposit, mid-transit destination lease loss & BindDivertedReservation (fenced on Clear), sticky VerificationRequired surviving crash until audited ResolveTransferVerification, OnRecoveryCompleted Shell re-arm, and 100% wiring of all 13 DeliveryTransfer locked Contract TCKs.",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "d43ecb7",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-02_ring5_attribution.md",
+    "round_feedback_count": 4,
+    "last_commit": "2776ee3",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-29T15:58:27.893643+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 approved: W2b4-02 DeliveryTransfer + R-35 per-file mutation floor (80%/75%), Tier-0 CCN fail-fast & FiniteDuration hygiene landed"
+      }
+    ],
+    "worker_sessions": {
+      "code": "2902f58a-e912-4774-a1ef-05afe45bdc2a",
+      "harden": "6f5fbdbe-e741-4696-b598-c12f846135e8"
+    },
+    "worker_session_usage": {
+      "c11f9434-3c38-4cdc-8af2-7dc75eb1e797": {
+        "input_tokens": 338864,
+        "output_tokens": 100963,
+        "thinking_tokens": 30447,
+        "cache_read_tokens": 9163598,
+        "total_tokens": 439827
+      },
+      "04b94a56-104c-442d-9c3b-0cf5176ff94a": {
+        "input_tokens": 67068,
+        "output_tokens": 1524,
+        "thinking_tokens": 851,
+        "cache_read_tokens": 112480,
+        "total_tokens": 68592
+      },
+      "29c22138-07b2-45bd-8aff-cc622968d059": {
+        "input_tokens": 146918,
+        "output_tokens": 15387,
+        "thinking_tokens": 8994,
+        "cache_read_tokens": 1178742,
+        "total_tokens": 162305
+      },
+      "cf60aa02-3a17-4bcc-92aa-a8724af5c5dc": {
+        "input_tokens": 179439,
+        "output_tokens": 39107,
+        "thinking_tokens": 12105,
+        "cache_read_tokens": 2286118,
+        "total_tokens": 218546
+      },
+      "2902f58a-e912-4774-a1ef-05afe45bdc2a": {
+        "input_tokens": 144542,
+        "output_tokens": 20597,
+        "thinking_tokens": 7281,
+        "cache_read_tokens": 1200347,
+        "total_tokens": 165139
+      },
+      "6f5fbdbe-e741-4696-b598-c12f846135e8": {
+        "input_tokens": 197578,
+        "output_tokens": 29340,
+        "thinking_tokens": 15504,
+        "cache_read_tokens": 3468614,
+        "total_tokens": 226918
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
   },
   {
     "id": "W2b4-03",

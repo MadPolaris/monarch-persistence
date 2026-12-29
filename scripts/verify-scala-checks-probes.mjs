@@ -551,6 +551,22 @@ results.push(
     "HYGIENE_DEAD_SETTINGS_FIELD"
   )
 );
+results.push(
+  runHygieneProbe(
+    "probe-R35-redundant-finite-duration-upper-bound-rejected",
+    "src/custody/BadDurationSettings.scala",
+    `package demo\nimport scala.concurrent.duration.FiniteDuration\nobject BadDurationSettings { def check(d: FiniteDuration): Boolean = d.toMillis >= 1L && d.toMillis <= MaxFiniteDurationMillis }\n`,
+    "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R35-finite-duration-positive-only-allowed",
+    "src/custody/GoodDurationSettings.scala",
+    `package demo\nimport scala.concurrent.duration.FiniteDuration\nobject GoodDurationSettings { def check(d: FiniteDuration): Boolean = d.toMillis >= 1L }\n`,
+    null
+  )
+);
 
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

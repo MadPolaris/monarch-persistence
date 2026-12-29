@@ -53,6 +53,7 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_CAP_ADDITION_OVERFLOW",
   "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
   "HYGIENE_DEAD_SETTINGS_FIELD",
+  "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
 ]);
 
 const RULES = [
@@ -78,6 +79,7 @@ const RULES = [
   "HYGIENE_CAP_ADDITION_OVERFLOW",
   "HYGIENE_STALE_TIMER_CANCEL_ON_OTHER",
   "HYGIENE_DEAD_SETTINGS_FIELD",
+  "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -211,6 +213,8 @@ const SEALED_SILENT_WILDCARD_RE = /\bcase\s+_\s*=>\s*(?:Effect\.none|this|state|
 const CAP_ADDITION_OVERFLOW_RE =
   /\b(?:occupied|reserved|used|current|activeWip|inFlight)[A-Za-z0-9_]*\s*\+\s*[A-Za-z0-9_.]*(?:Items|Amount|Slots|Count|Bytes|Reserved|Occupied|Delta)\b[^\n;{}]*(?:<=|>=|<|>)|\b(?:itemCount|amountMinor|delta[A-Za-z0-9_]*)\s*\+\s*(?:occupied|reserved|used|current|activeWip|inFlight)[A-Za-z0-9_]*\b[^\n;{}]*(?:<=|>=|<|>)/;
 const STALE_TIMER_WILDCARD_CANCEL_RE = /\bcase\s+_\s*=>[\s\S]{0,160}?\btimers\.cancel\s*\(/g;
+const REDUNDANT_FINITE_DURATION_UPPER_RE =
+  /\b[A-Za-z0-9_]+\.toMillis\s*<=\s*(?:MaxFiniteDurationMillis|Long\.MaxValue\s*\/\s*1_?000_?000L?)\b|\b(?:ms|millis)\s*<=\s*(?:MaxFiniteDurationMillis|Long\.MaxValue\s*\/\s*1_?000_?000L?)\b/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -392,6 +396,20 @@ function scanFile(filePath, repoRoot) {
         line: lineNo,
         rule: "HYGIENE_CAP_ADDITION_OVERFLOW",
         excerpt: `${raw.trim().slice(0, 100)} (use subtraction delta <= max - used per R-34)`,
+      });
+    }
+
+    // R-35 (ZERO TOLERANCE in strict v0.4 waves): ban tautological upper-bound checks on FiniteDuration (equivalent-mutant trap)
+    if (
+      isStrictNewWaveFile &&
+      /\bFiniteDuration\b/.test(fullText) &&
+      REDUNDANT_FINITE_DURATION_UPPER_RE.test(trimmed)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
+        excerpt: `${raw.trim().slice(0, 100)} (FiniteDuration already guarantees |toNanos| <= Long.MaxValue; check >= 1L only per R-35)`,
       });
     }
 

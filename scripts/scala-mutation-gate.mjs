@@ -200,6 +200,9 @@ function parseArgs(argv) {
     fullCrossPackage: false,
     allowEmpty: false,
     minKillRate: 85,
+    minFileKillRate: 75,
+    minShellKillRate: 80,
+    minFileMutants: 10,
     maxCompileErrors: 0,
     json: false,
     verbose: false,
@@ -219,12 +222,15 @@ function parseArgs(argv) {
     else if (arg === "--full-cross-package") opts.fullCrossPackage = true;
     else if (arg === "--allow-empty") opts.allowEmpty = true;
     else if (arg === "--min-kill-rate" && argv[i + 1]) opts.minKillRate = Number(argv[++i]);
+    else if (arg === "--min-file-kill-rate" && argv[i + 1]) opts.minFileKillRate = Number(argv[++i]);
+    else if (arg === "--min-shell-kill-rate" && argv[i + 1]) opts.minShellKillRate = Number(argv[++i]);
+    else if (arg === "--min-file-mutants" && argv[i + 1]) opts.minFileMutants = Number(argv[++i]);
     else if (arg === "--max-compile-errors" && argv[i + 1]) opts.maxCompileErrors = Number(argv[++i]);
     else if (arg === "--json") opts.json = true;
     else if (arg === "--verbose") opts.verbose = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/scala-mutation-gate.mjs [--targets f1,f2] [--changed-since gitRef] [--allow-empty] [--suites s1,s2] [--classpath cp] [--scalac path] [--jobs N] [--cold-jvm] [--min-kill-rate pct] [--max-compile-errors N] [--json] [--verbose]"
+        "Usage: node scripts/scala-mutation-gate.mjs [--targets f1,f2] [--changed-since gitRef] [--allow-empty] [--suites s1,s2] [--classpath cp] [--scalac path] [--jobs N] [--cold-jvm] [--min-kill-rate pct] [--min-file-kill-rate pct] [--min-shell-kill-rate pct] [--min-file-mutants N] [--max-compile-errors N] [--json] [--verbose]"
       );
       process.exit(0);
     } else {
@@ -1217,11 +1223,30 @@ async function main() {
     const killRate = allMutants.length === 0 ? 100 : valid > 0 ? (killed / valid) * 100 : 0;
 
     console.log("\n=== Per-File Mutation Breakdown (All Target Files) ===");
+    const fileFloorViolations = [];
     for (const s of byFile.values()) {
+      const fileRate = s.valid > 0 ? (s.killed / s.valid) * 100 : 100;
       const pctStr =
-        s.totalCandidates === 0 ? "   N/A" : s.valid > 0 ? `${((s.killed / s.valid) * 100).toFixed(2)}%`.padStart(7) : "  0.00%";
+        s.totalCandidates === 0 ? "   N/A" : s.valid > 0 ? `${fileRate.toFixed(2)}%`.padStart(7) : "  0.00%";
+      const isShell = /\bEventSourcedBehavior\b/.test(sourceByFile.get(s.file) || "");
+      const floor = isShell ? opts.minShellKillRate : opts.minFileKillRate;
+      const floorApplies = floor > 0 && s.valid >= opts.minFileMutants;
+      const floorFailed = floorApplies && fileRate < floor;
+      if (floorFailed) {
+        fileFloorViolations.push({
+          file: s.file,
+          kind: isShell ? "EventSourcedBehavior shell" : "production file",
+          killed: s.killed,
+          valid: s.valid,
+          rate: fileRate,
+          floor,
+        });
+      }
+      const floorTag = floorApplies
+        ? ` [floor >=${floor}%${isShell ? " shell" : ""}: ${floorFailed ? "FAIL" : "OK"}]`
+        : "";
       console.log(
-        `  ${path.basename(s.file).padEnd(30)} cand=${String(s.totalCandidates).padStart(3)} valid=${String(s.valid).padStart(3)} compErr=${String(s.compileError).padStart(2)} killed=${String(s.killed).padStart(3)} survived=${String(s.survived).padStart(2)} (${pctStr})`
+        `  ${path.basename(s.file).padEnd(30)} cand=${String(s.totalCandidates).padStart(3)} valid=${String(s.valid).padStart(3)} compErr=${String(s.compileError).padStart(2)} killed=${String(s.killed).padStart(3)} survived=${String(s.survived).padStart(2)} (${pctStr})${floorTag}`
       );
     }
     console.log("\n=== Mutation Summary ===");
@@ -1232,6 +1257,7 @@ async function main() {
     console.log(`  Killed:         ${killed}`);
     console.log(`  Survived:       ${survived}`);
     console.log(`  Kill rate:      ${killed} / ${valid} = ${killRate.toFixed(2)}%`);
+    console.log(`  File floors:    shell>=${opts.minShellKillRate}% / file>=${opts.minFileKillRate}% (when valid>=${opts.minFileMutants}, violations=${fileFloorViolations.length})`);
     console.log(`  Elapsed:        ${elapsedSec}s`);
 
     const compErrors = results.filter((r) => r.status === "COMPILE_ERROR");
@@ -1258,6 +1284,14 @@ async function main() {
     }
     if (opts.minKillRate !== null && killRate < opts.minKillRate) {
       console.error(`FAIL: Mutation kill rate ${killRate.toFixed(2)}% < required threshold ${opts.minKillRate}%`);
+      process.exit(1);
+    }
+    if (fileFloorViolations.length > 0) {
+      for (const v of fileFloorViolations) {
+        console.error(
+          `FAIL [MUTATION_FILE_FLOOR_FAIL]: ${v.file} (${v.kind}) kill rate ${v.rate.toFixed(2)}% (${v.killed}/${v.valid}) < required per-file floor ${v.floor}% (R-35)`
+        );
+      }
       process.exit(1);
     }
   } finally {

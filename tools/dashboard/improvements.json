@@ -238,5 +238,45 @@
     "fix": "修复 monarch_pipeline.py 严格按独立行 ^FINDINGS_COUNT:\\s*(\\d+)$ 解析并与 findings_by_origin 对账，统一所有 attempt（含末次）的 rc=124 均写入 worker_timeout 并跳过半成品门禁/审查",
     "expect": "ledger 良率与缺陷密度指标可信度↑，cost(tok/rule)↓（消除超时半成品无效审查浪费）",
     "after": "W2b4-01"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "W2b4-02 harden pre_gate_baseline(--tier2) 在核心运行壳 DeliveryTransfer.scala 变异击杀率仅 65.00% 时仍因全仓均值达标而假绿放行，迫使 harden reviewer Att1 REJECT(4项/216k tok) 并重跑 13.5m --tier2",
+    "fix": "在 scripts/monarch-persistence-gate.sh 与 scripts/scala-mutation-gate.mjs 增加单文件变异击杀率底线（EventSourcedBehavior 壳 >=80%、普通文件 >=75%，mutants>=10 生效）并登记 R-35",
+    "expect": "yield(harden reviewer approve率)↑，消除单文件变异悬崖假绿与二次 --tier2 浪费，cycle(min/rule)↓",
+    "after": "W2b4-02"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "gate",
+    "problem": "W2b4-02 code Run1 Att1 的 <1s 静态 CCN 门禁(tier1_static_ccn)排在 --tier1 第 17/19 步，跑完 9.84m sbt/Scapegoat 后才报 4 个方法 CCN 11-13 超限，引发 162k tok 与 ~26m 慢失败返工",
+    "fix": "在 scripts/monarch-persistence-gate.sh 将 <1s 的 scala-ccn-only(CCN<=10) 前移至 --tier0 毫秒级拦截，并在 scala-hygiene-gate.mjs 增加 HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
+    "expect": "cycle(min/rule)↓，code gate 一次通过率↑，cost(tok/rule)↓",
+    "after": "W2b4-02"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "reviewer",
+    "problem": "回填 W2b4-01 门禁/审查改进：code approve 率由 20.0%(1/5) 升至 33.3%(1/3)、代码审查 tok 由 1.43M 降至 840k(-41%) 且 0 次 case_/Int64 逃逸，但仍未达 >=50% 目标，因 W2b4-02 code Att1-2 遗漏多阶段对称测试(AcquireFault/DepositFault 空白回退、InTransit 恢复)与序列化器下边界/改道快照去遮蔽负向探针",
+    "fix": "在 ../.agents/skills/ub-mode-workflow/SKILL.md、../metarch-truthsrc/lib/ears/ 与 verify-slice-traceability.mjs 固化 ActiveStage×VerificationStatus 恢复矩阵检查及序列化器“R-11非零哨兵+合法下边界+分条件去遮蔽负向”双夹具律，并登记 R-35",
+    "expect": "yield(code reviewer approve率)↑（向 >=50% 收敛），cost(tok/rule)↓",
+    "after": "W2b4-02"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "pipeline",
+    "problem": "回填 W2b4-01 pipeline 修复：worker rc=124 超时率由 42.9%(3/7) 归零至 0.0%(0/6) 且 --tier2 稳在 13.5-14.9m 已兑现；新暴露 W2b4-02 code Run1 Att2 冷启动(resumed=false, 31.4s, 112k cache) 瞬态 rc=3 无重试导致停摆 ~68 分钟",
+    "fix": "在 monarch_pipeline.py 为冷启动瞬态 rc=3 增加最多 2 次短退避自动重试，并维持单切片 <=10 锁定 TCK 粒度上限",
+    "expect": "cycle(min/rule)↓（消除瞬态 rc=3 人工重启等待），端到端无人值守完成率↑",
+    "after": "W2b4-02"
+  },
+  {
+    "date": "2026-12-29",
+    "link": "ledger",
+    "problem": "回填 W2b4-01 ledger 修复：W2b4-02 所有 REJECT 的 FINDINGS_COUNT(5/3/4) 100% 准确已兑现；新暴露 harden reviewer Att1 缺失 findings_by_origin 字段，且 Run1→Run2 重启重置 attempt=1 却未在 worker/reviewer 记录写入 run_id",
+    "fix": "在 .pipeline/prompts/harden_reviewer.md 对齐 code_reviewer.md 强制输出结构化 [ORIGIN] 标签，并在 monarch_pipeline.py 为所有 worker/reviewer 审计行统一写入 run_id",
+    "expect": "ledger 跨阶段缺陷来源归因覆盖率达 100%，重启轮次可审计性↑",
+    "after": "W2b4-02"
   }
 ]

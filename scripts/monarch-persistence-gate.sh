@@ -556,10 +556,18 @@ run_ts_eslint_and_probes() {
   fi
 }
 
+run_static_ccn_check() {
+  echo "=== Tier 0: Fast Static CCN Gate (CCN <= 10 across v0.4 packages, < 1s, R-35) ==="
+  node scripts/scala-crap-gate.mjs --ccn-only --max-ccn 10 --allow-empty
+}
+
 run_tier0() {
   record_step "grep_redlines" run_grep_redlines
   record_step "journal_protobuf_gate" run_journal_protobuf_gate
   record_step "scala_hygiene" run_scala_hygiene
+  if [[ "${SPEC_LOCK}" != "true" ]]; then
+    record_step "tier0_static_ccn" run_static_ccn_check
+  fi
   record_step "scala_check_probes" run_scala_check_probes
   record_step "ts_hygiene" run_ts_hygiene
   record_step "ts_eslint_and_probes" run_ts_eslint_and_probes
@@ -596,14 +604,8 @@ run_ts_test_and_build() {
   npm --prefix monitor-ui run build
 }
 
-run_tier1_ccn_check() {
-  echo "=== Tier 1: Fast Static CCN Gate (CCN <= 10 across v0.4 packages, < 1s) ==="
-  node scripts/scala-crap-gate.mjs --ccn-only --max-ccn 10 --allow-empty
-}
-
 run_tier1() {
   run_tier0
-  record_step "tier1_static_ccn" run_tier1_ccn_check
   record_step "ts_test_and_build" run_ts_test_and_build
   record_step "sbt_test_only" run_tier1_sbt_test
 }
@@ -705,7 +707,7 @@ run_coverage_crap_clean_test_and_mima() {
 
 run_mutation_gate() {
   local extra=("$@")
-  local cmd=(node scripts/scala-mutation-gate.mjs --min-kill-rate 85 --max-compile-errors 0)
+  local cmd=(node scripts/scala-mutation-gate.mjs --min-kill-rate 85 --min-file-kill-rate 75 --min-shell-kill-rate 80 --min-file-mutants 10 --max-compile-errors 0)
   if [[ -n "${CACHED_TEST_CLASSPATH:-}" ]]; then
     cmd+=(--classpath "${CACHED_TEST_CLASSPATH}")
   fi
