@@ -370,14 +370,74 @@ final class CustodyReBatchSpec extends AnyFunSuite with BeforeAndAfterAll {
       ("empty-sources", _.copy(sources = Vector.empty), EmptySources),
       ("empty-targets", _.copy(targets = Vector.empty), EmptyTargets),
       ("cross-wo-source", _.copy(sources = Vector(srcSpec(1, wo = wo2))), CrossWorkOrderForbidden),
+      (
+        "multi-src-cross-wo",
+        _.copy(
+          sources = Vector(
+            srcSpec(1, items = 5L, amt = 500L),
+            srcSpec(2, wo = wo2, items = 5L, amt = 500L)
+          )
+        ),
+        CrossWorkOrderForbidden
+      ),
       ("cross-wo-target", _.copy(targets = Vector(tgtSpec(1, wo = wo2))), CrossWorkOrderForbidden),
+      (
+        "multi-tgt-cross-wo",
+        _.copy(
+          targets = Vector(
+            tgtSpec(1, items = 5L, amt = 500L),
+            tgtSpec(2, wo = wo2, items = 5L, amt = 500L)
+          )
+        ),
+        CrossWorkOrderForbidden
+      ),
       ("lot-mutated-source", _.copy(sources = Vector(srcSpec(1, lot = lot2))), LotIdMutationForbidden),
+      (
+        "multi-src-lot-mutated",
+        _.copy(
+          sources = Vector(
+            srcSpec(1, items = 5L, amt = 500L),
+            srcSpec(2, lot = lot2, items = 5L, amt = 500L)
+          )
+        ),
+        LotIdMutationForbidden
+      ),
       ("lot-mutated-target", _.copy(targets = Vector(tgtSpec(1, lot = lot2))), LotIdMutationForbidden),
+      (
+        "multi-tgt-lot-mutated",
+        _.copy(
+          targets = Vector(
+            tgtSpec(1, items = 5L, amt = 500L),
+            tgtSpec(2, lot = lot2, items = 5L, amt = 500L)
+          )
+        ),
+        LotIdMutationForbidden
+      ),
       ("blank-src-pool", _.copy(sources = Vector(srcSpec(1).copy(poolId = CustodyPoolId(" ")))), InvalidId),
+      (
+        "multi-src-blank-pool",
+        _.copy(
+          sources = Vector(
+            srcSpec(1, items = 5L, amt = 500L),
+            srcSpec(2, items = 5L, amt = 500L).copy(poolId = CustodyPoolId(" "))
+          )
+        ),
+        InvalidId
+      ),
       ("blank-src-slot", _.copy(sources = Vector(srcSpec(1).copy(slotId = CustodySlotId(" ")))), InvalidId),
       ("blank-src-entry", _.copy(sources = Vector(srcSpec(1).copy(entryId = CustodyEntryId(" ")))), InvalidId),
       ("blank-src-pb", _.copy(sources = Vector(srcSpec(1).copy(processBatchId = ProcessBatchId(" ")))), InvalidId),
       ("blank-tgt-pool", _.copy(targets = Vector(tgtSpec(1).copy(targetPoolId = CustodyPoolId(" ")))), InvalidId),
+      (
+        "multi-tgt-blank-pool",
+        _.copy(
+          targets = Vector(
+            tgtSpec(1, items = 5L, amt = 500L),
+            tgtSpec(2, items = 5L, amt = 500L).copy(targetPoolId = CustodyPoolId(" "))
+          )
+        ),
+        InvalidId
+      ),
       (
         "blank-tgt-pb",
         _.copy(targets = Vector(tgtSpec(1).copy(targetProcessBatchId = ProcessBatchId(" ")))),
@@ -487,6 +547,26 @@ final class CustodyReBatchSpec extends AnyFunSuite with BeforeAndAfterAll {
     assert(blankEntityRes == Left(CoreRejectCodes.harmless(InvalidId)))
     assert(journalSize(rbId) == 0)
     assert(query(ref).reBatchPhase == Uninitialized)
+
+    // Exact Long.MaxValue multi-element sum boundary MUST succeed without false overflow rejection (R-34)
+    val maxSources = Vector(
+      srcSpec(1, items = Long.MaxValue - 10L, amt = Long.MaxValue - 100L),
+      srcSpec(2, items = 10L, amt = 100L)
+    )
+    val maxTargets = Vector(
+      tgtSpec(1, items = Long.MaxValue - 25L, amt = Long.MaxValue - 250L),
+      tgtSpec(2, items = 25L, amt = 250L)
+    )
+    val maxView = expectRight(send(ref, r => InitiateReBatchCommand(rbId, wo1, lot1, maxSources, maxTargets, r)))
+    assert(
+      maxView.reBatchPhase == LockingSources &&
+        maxView.sourceItemsTotal == Long.MaxValue &&
+        maxView.sourceAmountMinorTotal == Long.MaxValue &&
+        maxView.targetItemsTotal == 0L &&
+        maxView.targetAmountMinorTotal == 0L &&
+        maxView.sources == maxSources &&
+        maxView.targets == maxTargets
+    )
     testKit.stop(ref)
   }
 

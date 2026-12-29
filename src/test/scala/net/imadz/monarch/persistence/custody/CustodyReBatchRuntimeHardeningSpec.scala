@@ -132,7 +132,7 @@ final class CustodyReBatchRuntimeHardeningSpec extends AnyFunSuite with BeforeAn
   test("full ActivePhase x {Clear, VerificationRequired} recovery matrix with autoArmTimers=true (R-34, R-35)") {
     val probe = testKit.createTestProbe[CustodyReBatchView]()
 
-    // 1. LockingSources(Clear): recovery re-arms lockSources AND auto-armed lockAcquisitionTimeout fires
+    // 1. LockingSources(Clear): recovery re-arms lockSources (idempotent reconcile) AND default autoArmTimers=true fires at exact deadline
     val rbLock = nextRbId()
     val clockLock = new AtomicLong(1000000L)
     val refLock1 = testKit.spawn(
@@ -147,17 +147,25 @@ final class CustodyReBatchRuntimeHardeningSpec extends AnyFunSuite with BeforeAn
     testKit.stop(refLock1)
 
     val recLockExec = new RecordingExecutor()
-    clockLock.addAndGet(100L)
     val refLock2 = testKit.spawn(
       CustodyReBatch(
         rbLock,
         makeSettings(lockTimeout = 40.millis),
         executor = recLockExec,
         clock = () => Instant.ofEpochMilli(clockLock.get()),
-        autoArmTimers = true,
         autoArmDriverOnRecovery = true
       )
     )
+    val vLockRec = query(refLock2)
+    assert(vLockRec.reBatchPhase == LockingSources && vLockRec.driverHookActive && recLockExec.lockCount.get() == 1)
+    refLock2 ! ReconcileReBatchRecoveryCommand(probe.ref)
+    val vLockReconciled = probe.receiveMessage()
+    assert(
+      vLockReconciled.reBatchPhase == LockingSources &&
+        vLockReconciled.driverHookActive &&
+        recLockExec.lockCount.get() == 1
+    )
+    clockLock.addAndGet(40L)
     probe.awaitAssert(
       {
         assert(recLockExec.lockCount.get() == 1)
@@ -275,7 +283,7 @@ final class CustodyReBatchRuntimeHardeningSpec extends AnyFunSuite with BeforeAn
     val vCompRecovered = query(refCompClear2)
     assert(vCompRecovered.reBatchPhase == CompensatingLocks && vCompRecovered.driverHookActive)
     assert(recCompClear.compensateCount.get() == 1)
-    clockComp.addAndGet(100L)
+    clockComp.addAndGet(30L)
     probe.awaitAssert(
       {
         assert(recCompClear.compensateCount.get() >= 2)
@@ -767,6 +775,9 @@ final class CustodyReBatchRuntimeHardeningSpec extends AnyFunSuite with BeforeAn
     assert(CustodyReBatch.safeDeadlineMillis(Long.MaxValue - 5L, 10L) == Long.MaxValue)
     assert(CustodyReBatch.safeDeadlineMillis(1000L, 500L) == 1500L)
     assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 900L, 500L) == 500L)
+    assert(
+      CustodyReBatch.safeRemainingDelayMillis(Long.MaxValue - 10L, Long.MaxValue, Long.MaxValue - 10L, 100L) == 10L
+    )
     assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 1500L, 500L) == 1L)
     assert(CustodyReBatch.safeRemainingDelayMillis(1000L, 1500L, 1200L, 500L) == 300L)
     assert(
