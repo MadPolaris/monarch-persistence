@@ -1,0 +1,176 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.custody.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 DeliveryTransfer (Wave 2b4, zero Java/Jackson serialization).
+// Serializer ID: 77102184, manifests: "xfer.v1.event" (events), "xfer.v1.state" (snapshots).
+
+message TransferPlanInfoPO {
+  string transfer_id = 1;
+  string process_batch_id = 2;
+  string work_order_id = 3;
+  string lot_id = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+  string source_location = 7;
+  optional string conveyance_unit_id = 8;
+  int64 planned_at_millis = 9;
+}
+
+message DestinationReservationPO {
+  string dest_location = 1;
+  string reservation_id = 2;
+  int64 lease_expires_at_millis = 3;
+}
+
+message TransferFaultDetailPO {
+  string reason = 1;
+  int64 recorded_at_millis = 2;
+}
+
+message TransferTerminalRecordPO {
+  // 1 = DepositConfirmed, 2 = PlannedAborted, 3 = VerificationResolved
+  uint32 kind = 1;
+  string reason = 2;
+  optional string operator_id = 3;
+  optional string deposit_receipt_id = 4;
+  // 1 = ConfirmedDelivered, 2 = ConfirmedReturnedToSource (only when kind == 3)
+  optional uint32 verification_resolution = 5;
+  int64 completed_at_millis = 6;
+}
+
+// 12 canonical P0 §2 DeliveryTransfer events (rows 80-91)
+
+message TransferPlannedPO {
+  string transfer_id = 1;
+  string process_batch_id = 2;
+  string work_order_id = 3;
+  string lot_id = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+  string source_location = 7;
+  string dest_location = 8;
+  string reservation_id = 9;
+  int64 lease_expires_at_millis = 10;
+  optional string conveyance_unit_id = 11;
+  int64 at_millis = 12;
+}
+
+message PlannedTransferAbortedPO {
+  string transfer_id = 1;
+  string reason = 2;
+  int64 at_millis = 3;
+}
+
+message TransferAcquireStartedPO {
+  string transfer_id = 1;
+  int64 attempt_epoch = 2;
+  int64 at_millis = 3;
+}
+
+message TransferMaterialAcquiredPO {
+  string transfer_id = 1;
+  int64 attempt_epoch = 2;
+  int64 at_millis = 3;
+}
+
+message TransferAcquireFaultRecordedPO {
+  string transfer_id = 1;
+  int64 next_attempt_epoch = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message TransferInTransitFaultRecordedPO {
+  string transfer_id = 1;
+  int64 next_attempt_epoch = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message TransferReservationLostInTransitPO {
+  string transfer_id = 1;
+  string lost_reservation_id = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message TransferDivertedReservationBoundPO {
+  string transfer_id = 1;
+  string new_dest_location = 2;
+  string new_reservation_id = 3;
+  int64 new_lease_expires_at_millis = 4;
+  int64 divert_count = 5;
+  int64 at_millis = 6;
+}
+
+message TransferDepositStartedPO {
+  string transfer_id = 1;
+  string custody_key = 2;
+  int64 attempt_epoch = 3;
+  int64 at_millis = 4;
+}
+
+message TransferDepositConfirmedPO {
+  string transfer_id = 1;
+  int64 attempt_epoch = 2;
+  string deposit_receipt_id = 3;
+  int64 at_millis = 4;
+}
+
+message TransferDepositFaultRecordedPO {
+  string transfer_id = 1;
+  int64 next_attempt_epoch = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message TransferVerificationResolvedPO {
+  string transfer_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  // 1 = ConfirmedDelivered, 2 = ConfirmedReturnedToSource
+  uint32 resolution = 4;
+  int64 at_millis = 5;
+}
+
+message DeliveryTransferEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    TransferPlannedPO transfer_planned = 2;
+    PlannedTransferAbortedPO planned_transfer_aborted = 3;
+    TransferAcquireStartedPO transfer_acquire_started = 4;
+    TransferMaterialAcquiredPO transfer_material_acquired = 5;
+    TransferAcquireFaultRecordedPO transfer_acquire_fault_recorded = 6;
+    TransferInTransitFaultRecordedPO transfer_in_transit_fault_recorded = 7;
+    TransferReservationLostInTransitPO transfer_reservation_lost_in_transit = 8;
+    TransferDivertedReservationBoundPO transfer_diverted_reservation_bound = 9;
+    TransferDepositStartedPO transfer_deposit_started = 10;
+    TransferDepositConfirmedPO transfer_deposit_confirmed = 11;
+    TransferDepositFaultRecordedPO transfer_deposit_fault_recorded = 12;
+    TransferVerificationResolvedPO transfer_verification_resolved = 13;
+  }
+}
+
+message DeliveryTransferStatePO {
+  uint32 schema_version = 1;
+  string transfer_id = 2;
+  // 1 = Uninitialized, 2 = Planned, 3 = Acquiring, 4 = InTransit, 5 = Depositing, 6 = Delivered, 7 = AbortedAtSource
+  uint32 custody_stage = 3;
+  // 1 = Unbound, 2 = Reserved
+  uint32 dest_binding = 4;
+  // 1 = Clear, 2 = VerificationRequired
+  uint32 verification_status = 5;
+  optional TransferPlanInfoPO plan_info = 6;
+  optional DestinationReservationPO active_reservation = 7;
+  optional string last_dest_location = 8;
+  optional string unbound_reason = 9;
+  optional int64 unbound_at_millis = 10;
+  optional string custody_key = 11;
+  optional TransferFaultDetailPO fault_detail = 12;
+  int64 attempt_epoch = 13;
+  int64 divert_count = 14;
+  optional TransferTerminalRecordPO terminal_record = 15;
+  int64 updated_at_millis = 16;
+}
