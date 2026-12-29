@@ -868,7 +868,7 @@
   },
   {
     "id": "W2b3-01",
-    "slice_kind": "domain",
+    "slice_kind": "rules",
     "profile": "scala-persistence",
     "stages": [
       "code",
@@ -1076,6 +1076,393 @@
         "note": "W2b3-03 approved by Barry after Bank 6-Area live Play/ControlPlane/Chromium walkthrough (1c858b0 / f6dafec: Fresh R2 APPROVE/0, --tier2 GATE PASSED 48/48 locked TCKs wired=48 with zero deferred, 66/66 MonitorUi TCKs, 372/372 readside+PG16+MiMa, 96.03%/92.36% cov, Vitest 29/29, Playwright 2/2; spatial buffer & extension ergonomics pre-study logged to knowledge_base/monarch/spatial_buffer_and_ergonomics_gap_audit_2026_12_28.md); Wave 2b3 closed."
       }
     ],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-00",
+    "slice_kind": "spec",
+    "profile": "scala-persistence",
+    "stages": [
+      "specify"
+    ],
+    "title": "Wave 2b4 Stage 1 Spec Lock (CustodyPool + L1 DeliveryTransfer + CustodyReBatch upstreamTruth Statecharts, I-11 Spatial Conservation, BatchDispatchComparator & wave_2b4 Locked Contract TCKs)",
+    "status": "pending",
+    "depends_on": [
+      "W2b3-03"
+    ],
+    "slice_spec": "*EarsContractSpec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-4.1",
+      "REQ-5.1",
+      "REQ-5.5",
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-01",
+      "F-05",
+      "F-10",
+      "F-13",
+      "R-01",
+      "R-06",
+      "R-10",
+      "R-12",
+      "R-13",
+      "R-14",
+      "R-15",
+      "R-16",
+      "R-20",
+      "R-21",
+      "R-22"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "../knowledge_base/monarch/slice_specs/monarch_types.json",
+      "../knowledge_base/monarch/slice_specs/monarch_statecharts.json",
+      "../knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md",
+      "../knowledge_base/monarch/slice_specs/wave_2b4/*.ears",
+      "src/test/scala/net/imadz/monarch/persistence/custody/*EarsContractSpec.scala"
+    ],
+    "ears_focus": "Promote Barry-approved Slice 0A L1 Statechart Skeleton (knowledge_base/monarch/drafts/wave_2b4_custody_skeleton_*.json) into monarch_types.json + monarch_statecharts.json with upstreamTruth=true and pure derivedFields (zero redundant booleans in stateFields); author wave_2b4/*.ears (arithmetic dual-cap conservation maxBatchSlots/maxTotalItems + logical partition caps + I-11 spatial conservation across Equipment/CustodyPool/DeliveryTransfer + happy path + standalone fail-closed negative probes: full pool blocks unload, unload without reservation, duplicate custody conflict, missing/wrong custodyKey withdraw, unconditional empty-slot lease expiry vs InTransit re-reservation/divert & VerificationRequired, I-11 ledger mismatch halt); lock BatchDispatchComparator pure-function sorting facts & EquipmentHost.ReportMaterialDeparted custody handoff; pass Z3 P0-P5 + --tier0 --spec-lock + populate disjoint ears_files partition across W2b4-00..W2b4-04.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-01a",
+    "slice_kind": "rules",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 1A Backend Vertical Loop (CustodyPool Core + L1 DeliveryTransfer + GracefulStop Reserve-Before-Unload + ReadSide I-11 & UX-1/Queued-Time Fields)",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-00"
+    ],
+    "slice_spec": "Custody*Spec DeliveryTransfer*Spec ReadSide*Spec EquipmentHost*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment,CustodyPool,DeliveryTransfer",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-5.1",
+      "REQ-5.5",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-10",
+      "F-13",
+      "R-01",
+      "R-06",
+      "R-10",
+      "R-11",
+      "R-15",
+      "R-17",
+      "R-21",
+      "R-22",
+      "R-24",
+      "R-28",
+      "R-32"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/protobuf/custody_pool.proto",
+      "src/main/protobuf/delivery_transfer.proto",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPoolProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPoolState.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPool.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPoolSerializer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransferProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransferState.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransfer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransferSerializer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/ConveyanceExecutor.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHostProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentHost.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideViews.scala",
+      "src/main/scala/net/imadz/monarch/persistence/readside/ReadSideFold.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyPoolSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/DeliveryTransferSpec.scala"
+    ],
+    "ears_focus": "Close GracefulStop unload -> ReserveSlot -> ReportMaterialDeparted(handoff proof) -> DeliveryTransfer InTransit -> ConfirmDeposit -> Lot custody location update with all 5 core negative probes; project CustodyPoolView, DeliveryTransferView, and real-time I-11 spatial conservation check into ReadSide; repay UX-1 (EquipmentUnitRow activeWorkOrderId/activeLotId/activeItemCount) and expose AreaQueuedBatchRow.registeredAtMillis.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-01b",
+    "slice_kind": "ui",
+    "profile": "monitor-frontend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 1B Frontend Vertical Loop (Monitor UI Spatial Conservation I-11 Bar, Custody & Transfers Panel, UX-1 Equipment Card & UX-2 Route Graph IN-FLIGHT)",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-01a"
+    ],
+    "slice_spec": "monitor-ui",
+    "tier2_extra_args": "--allow-empty",
+    "reqs": [
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "R-10",
+      "R-30",
+      "R-33"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "monitor-ui/src/protocol/readSideSchemas.ts",
+      "monitor-ui/src/state/monitorStateMachine.ts",
+      "monitor-ui/src/components/TopConservationBar.tsx",
+      "monitor-ui/src/components/EquipmentAreasPanel.tsx",
+      "monitor-ui/src/components/RouteAndInspectorColumn.tsx",
+      "monitor-ui/src/components/CustodyZonesPanel.tsx"
+    ],
+    "ears_focus": "Display SPATIAL I-11 PASS/FAIL and staged/in-transit summary in TopConservationBar; add CustodyZonesPanel showing pool capacity bars, dwell list & live wait duration, active transfers, and click-to-highlight Lot; repay UX-1 (equipment card workOrderId/lotId/itemCount + explicit timezone) and UX-2 (Route Graph live IN-FLIGHT count badge); full R-30..R-33 lint/Vitest/Playwright gates.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-02",
+    "slice_kind": "rules",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 2 AreaOutput Buffer & Normal Completion Unload vs Direct Transport",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-01b"
+    ],
+    "slice_spec": "Custody*Spec DeliveryTransfer*Spec EquipmentHost*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment,CustodyPool,DeliveryTransfer",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-5.1",
+      "REQ-5.5"
+    ],
+    "anti_regression": [
+      "R-01",
+      "R-10",
+      "R-17",
+      "R-21",
+      "R-22"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPool.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransfer.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/AreaOutputUnloadSpec.scala"
+    ],
+    "ears_focus": "Bind ZoneKind.AreaOutput pools to EquipmentAreas so completed or stopped batches unload into near-area output slots (freeing machine slots immediately) or execute direct transport to an available downstream EquipmentManager without detouring through shared staging; enforce fail-closed backpressure when AreaOutput is full.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-03",
+    "slice_kind": "rules",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 3 Shared Partitioned CustodyPool Hardening, Mid-Transit Divert & BatchDispatchComparator Priority SPI",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-02"
+    ],
+    "slice_spec": "Custody*Spec DeliveryTransfer*Spec EquipmentManager*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment,CustodyPool,DeliveryTransfer",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-5.1",
+      "REQ-6.1"
+    ],
+    "anti_regression": [
+      "F-10",
+      "R-06",
+      "R-10",
+      "R-12",
+      "R-13",
+      "R-17",
+      "R-21",
+      "R-22"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/custody/BatchDispatchComparator.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyPool.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/DeliveryTransfer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/equipment/EquipmentManager.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/BatchDispatchComparatorSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/DeliveryTransferDivertAndRecoverySpec.scala"
+    ],
+    "ears_focus": "Complete multi-partition logical caps + global dual caps, dwell SLA escalation alerts (None->Warning->Escalated without auto-eviction), custodyKey withdraw verification, unconditional empty-slot lease expiry vs InTransit re-reservation/divert & dual-boundary VerificationRequired recovery; introduce deterministic pure-function BatchDispatchComparator (static priority facts via audited events + clock-derived wait/deadline facts computed on pull + equipment context) shared identically by EquipmentManager pull and CustodyPool delivery.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-04",
+    "slice_kind": "rules",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 4 CustodyDeliveryCoordinator Runtime Orchestration (Outbox->Classifier->Lot->RouteEdge.convert->Pull) & Explicit CustodyReBatch Saga",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-03"
+    ],
+    "slice_spec": "Custody*Spec DeliveryTransfer*Spec Equipment*Spec Lot*Spec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment,CustodyPool,DeliveryTransfer,CustodyReBatch",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-4.1",
+      "REQ-5.1",
+      "REQ-5.5"
+    ],
+    "anti_regression": [
+      "F-01",
+      "F-05",
+      "F-10",
+      "R-01",
+      "R-06",
+      "R-10",
+      "R-15",
+      "R-17",
+      "R-21",
+      "R-22"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/protobuf/custody_rebatch.proto",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyReBatchProtocol.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyReBatchState.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyReBatch.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyReBatchSerializer.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinator.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyReBatchSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinatorSpec.scala"
+    ],
+    "ears_focus": "Wire stateless CustodyDeliveryCoordinator to relay EquipmentHost Outbox -> Classifier -> Lot.SettleFeedback -> RouteFactory/RouteEdge.convert (F-01 single source) -> DeliveryTransfer -> EquipmentManager RegisterBatch/PullBatch (completely replacing manual step-by-step demo drivers); implement explicit lineage-preserving CustodyReBatch Saga with LockedForReBatch concurrency guard, exact item/amount conservation, and strict ban on cross-WorkOrder lotId mutation.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-05",
+    "slice_kind": "e2e",
+    "profile": "readside-backend",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 5 Six-Area Domain-Isomorphic Real Play + PG16 + Chromium End-to-End Acceptance (Zero Manual Orchestration Scripts)",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-04"
+    ],
+    "slice_spec": "CustodyDeliveryE2eSpec PostgresJdbcProjectionSpec",
+    "tier2_extra_args": "--tck-scope WorkOrder,Lot,ControlPlane,ReadSide,Equipment,CustodyPool,DeliveryTransfer,CustodyReBatch",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-4.1",
+      "REQ-5.1",
+      "REQ-5.5",
+      "REQ-6.1",
+      "REQ-6.2"
+    ],
+    "anti_regression": [
+      "F-01",
+      "F-10",
+      "F-13",
+      "R-10",
+      "R-22",
+      "R-23",
+      "R-24",
+      "R-28",
+      "R-29",
+      "R-30"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/test/scala/net/imadz/monarch/persistence/e2e/CustodyDeliveryE2eSpec.scala"
+    ],
+    "ears_focus": "End-to-end 6-area acceptance on real Play + PostgreSQL 16 + Monitor UI Chromium proving digital conservation (I-1..I-10) and spatial conservation (I-11) hold simultaneously across direct transport, AreaOutput buffering, GracefulStop unload into shared partitioned CustodyPool, priority pull via BatchDispatchComparator, explicit CustodyReBatch, and zero manual step-by-step orchestration scripts.",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
     "worker_sessions": {},
     "worker_session_usage": {}
   }

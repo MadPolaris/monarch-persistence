@@ -20,7 +20,7 @@ const WORKSPACE_ROOT = path.resolve(PERSISTENCE_ROOT, "..");
 const P0_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md");
 const TYPES_PATH = path.resolve(WORKSPACE_ROOT, "knowledge_base/monarch/slice_specs/monarch_types.json");
 const V4_PERSISTENCE_ROOT = path.resolve(PERSISTENCE_ROOT, "src/main/scala/net/imadz/monarch/persistence");
-const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "slice"];
+const V4_SUBPACKAGES = ["equipment", "controlplane", "workorder", "lot", "custody", "slice"];
 
 // Events explicitly scheduled for Wave 2b1 in P0 §2 (auto-cleared once implemented in ControlPlaneState.scala).
 const OPTIONAL_2B1_CP_EVENTS = new Set(["cp.BreakpointWaitEscalated.v1"]);
@@ -31,6 +31,9 @@ const AGGREGATE_PREFIX = {
   EquipmentManager: "area",
   EquipmentHost: "host",
   ControlPlane: "cp",
+  CustodyPool: "pool",
+  DeliveryTransfer: "xfer",
+  CustodyReBatch: "rebatch",
 };
 
 function discoverImplementedStateFiles() {

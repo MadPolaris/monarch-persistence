@@ -77,6 +77,14 @@
     "commit_prefix": "pipeline",
     "extra_diff_repos": [
       {
+        "label": "knowledge_base/monarch/slice_specs/wave_2b4 (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/wave_2b4"
+      },
+      {
+        "label": "knowledge_base/monarch/slice_specs/wave_2b3 (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/wave_2b3"
+      },
+      {
         "label": "knowledge_base/monarch/slice_specs/wave_2b2 (parent repo, read-only diff — never auto-committed)",
         "path": "../knowledge_base/monarch/slice_specs/wave_2b2"
       },
@@ -85,12 +93,16 @@
         "path": "../knowledge_base/monarch/slice_specs/wave_2b1"
       },
       {
-        "label": "knowledge_base/monarch/slice_specs/wave_2a2/control_plane_on_recovery_completed.ears (parent repo, read-only diff — never auto-committed)",
-        "path": "../knowledge_base/monarch/slice_specs/wave_2a2/control_plane_on_recovery_completed.ears"
-      },
-      {
         "label": "knowledge_base/monarch/slice_specs/monarch_types.json (parent repo, read-only diff — never auto-committed)",
         "path": "../knowledge_base/monarch/slice_specs/monarch_types.json"
+      },
+      {
+        "label": "knowledge_base/monarch/slice_specs/monarch_statecharts.json (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/slice_specs/monarch_statecharts.json"
+      },
+      {
+        "label": "knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md (parent repo, read-only diff — never auto-committed)",
+        "path": "../knowledge_base/monarch/monarch_v0_4_p0_event_and_projection_contract.md"
       }
     ]
   },

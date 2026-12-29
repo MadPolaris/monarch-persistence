@@ -170,7 +170,7 @@ fail_if_grep_matches() {
 collect_v4_main_files() {
   local files=()
   shopt -s nullglob
-  for d in equipment controlplane workorder lot slice readside; do
+  for d in equipment controlplane workorder lot custody slice readside; do
     if [[ -d "src/main/scala/net/imadz/monarch/persistence/${d}" ]]; then
       while IFS= read -r f; do
         files+=("$f")
@@ -185,7 +185,7 @@ collect_v4_main_files() {
 
 collect_v4_test_dirs() {
   local dirs=()
-  for d in equipment controlplane workorder lot slice readside e2e; do
+  for d in equipment controlplane workorder lot custody slice readside e2e; do
     if [[ -d "src/test/scala/net/imadz/monarch/persistence/${d}" ]]; then
       dirs+=("src/test/scala/net/imadz/monarch/persistence/${d}")
     fi
@@ -598,7 +598,7 @@ run_tier1() {
 
 collect_v4_test_patterns() {
   local scope_pkgs="$1" # optional space-separated list of v4 subpackages
-  local dirs=(equipment controlplane workorder lot slice readside e2e)
+  local dirs=(equipment controlplane workorder lot custody slice readside e2e)
   if [[ -n "${scope_pkgs}" ]]; then
     read -r -a dirs <<< "${scope_pkgs}"
   fi
@@ -618,7 +618,7 @@ discover_changed_v4_packages() {
   local pkgs=()
   local changed_files
   changed_files="$({ git diff --name-only "${base_ref}" 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u)"
-  for d in equipment controlplane workorder lot slice readside e2e; do
+  for d in equipment controlplane workorder lot custody slice readside e2e; do
     if printf '%s\n' "${changed_files}" | grep -qE "^src/(main|test)/scala/net/imadz/monarch/persistence/${d}/"; then
       pkgs+=("${d}")
     fi
@@ -662,7 +662,7 @@ run_coverage_crap_clean_test_and_mima() {
       # Guardrail-only commit before first v0.4 suite exists: run one fast non-JVM spec to verify toolchain + scoverage + MiMa
       test_cmd="testOnly net.imadz.monarch.persistence.EquipmentManagerSpec"
     else
-      echo "FAIL [--tier2]: 0 v0.4 test suites found under src/test/scala/net/imadz/monarch/persistence/{equipment,controlplane,workorder,lot,slice,readside,e2e}. Pass --allow-empty for guardrail-only commits." >&2
+      echo "FAIL [--tier2]: 0 v0.4 test suites found under src/test/scala/net/imadz/monarch/persistence/{equipment,controlplane,workorder,lot,custody,slice,readside,e2e}. Pass --allow-empty for guardrail-only commits." >&2
       exit 1
     fi
   fi
