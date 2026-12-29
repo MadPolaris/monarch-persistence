@@ -1,0 +1,4 @@
+-Xms1G
+-Xmx4G
+-XX:ReservedCodeCacheSize=512M
+-XX:+UseG1GC
