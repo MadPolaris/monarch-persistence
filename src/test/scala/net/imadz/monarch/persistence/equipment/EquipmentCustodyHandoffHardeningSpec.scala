@@ -186,6 +186,24 @@ final class EquipmentCustodyHandoffHardeningSpec
         nowMillis = 1000L
       ) shouldBe Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.ReservationExpired))
 
+      // Isolated blank reservationId (destinationRef valid) -> UNLOAD_RESERVATION_REQUIRED (kills || -> &&)
+      EquipmentHostHandoffValidator.validate(
+        requireReservation = true,
+        proofOpt = Some(validProof.copy(reservationId = CustodyReservationId("   "))),
+        event = depEvent,
+        activeTask = Some(activeTask),
+        nowMillis = 1000L
+      ) shouldBe Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.UnloadReservationRequired))
+
+      // Isolated blank destinationRef (reservationId valid) -> UNLOAD_RESERVATION_REQUIRED (kills || -> &&)
+      EquipmentHostHandoffValidator.validate(
+        requireReservation = true,
+        proofOpt = Some(validProof.copy(destinationRef = CustodyLocationRef("   "))),
+        event = depEvent,
+        activeTask = Some(activeTask),
+        nowMillis = 1000L
+      ) shouldBe Left(CoreRejectCodes.harmless(EquipmentHostRejectCodes.UnloadReservationRequired))
+
       // activeTask = None -> RESERVATION_MISMATCH
       EquipmentHostHandoffValidator.validate(
         requireReservation = true,
@@ -268,10 +286,43 @@ final class EquipmentCustodyHandoffHardeningSpec
         pbId,
         node1,
         eabId,
+        WholeBatchInput("zero-explicit", posManifest),
+        tok,
+        rp.ref,
+        itemCount = Some(0L)
+      )
+      rp.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch),
+        EquipmentState.Idle
+      )
+
+      wholeHost ! PrepareCommand(
+        wo1,
+        lot1,
+        pbId,
+        node1,
+        eabId,
         WholeBatchInput("valid-1", posManifest),
         tok,
         rp.ref,
         itemCount = Some(-1L)
+      )
+      rp.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch),
+        EquipmentState.Idle
+      )
+
+      val zeroManifest = BatchManifest(pbId, origLot1, lot1, 0L, 100L, Vector.empty)
+      wholeHost ! PrepareCommand(
+        wo1,
+        lot1,
+        pbId,
+        node1,
+        eabId,
+        WholeBatchInput("zero-manifest", zeroManifest),
+        tok,
+        rp.ref,
+        itemCount = None
       )
       rp.receiveMessage() shouldBe HostCommandReply.Rejected(
         CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch),
@@ -325,6 +376,12 @@ final class EquipmentCustodyHandoffHardeningSpec
           clock = clock
         )
       )
+      strHost ! PrepareCommand(wo1, lot1, pbId, node1, eabId, "plain-payload", tok, rp.ref, itemCount = Some(0L))
+      rp.receiveMessage() shouldBe HostCommandReply.Rejected(
+        CoreRejectCodes.harmless(CoreRejectCodes.EmptyProcessBatch),
+        EquipmentState.Idle
+      )
+
       strHost ! PrepareCommand(wo1, lot1, pbId, node1, eabId, "plain-payload", tok, rp.ref, itemCount = None)
       rp.receiveMessage() shouldBe HostCommandReply.TransitionCompleted(EquipmentState.Ready)
       strHost ! GetHostSnapshot(wp.ref)
@@ -387,6 +444,47 @@ final class EquipmentCustodyHandoffHardeningSpec
       mgr ! PullBatchCommand(eq1, grouped = false, customBuilder = None, replyTo = pullP.ref)
       val second = pullP.receiveMessage().fold(e => fail(e.toString), identity)
       second.batches.map(_.processBatchId) shouldBe Vector(ProcessBatchId("pb-no-dl-t0"))
+    }
+  }
+
+  "EquipmentManagerView and EquipmentManagerState.toView" should {
+    "default fanoutHookActive to false and enforce the exact 2x2 safeForPatch truth table" in {
+      val areaId = AreaId("area-view-hardening")
+      val cap = managerSettings.capacity
+
+      val defaultView = EquipmentManagerView(
+        areaId = areaId,
+        capacity = cap,
+        admissionMode = AreaAdmissionMode.Open,
+        occupancyMode = AreaOccupancyMode.Empty,
+        genSyncPhase = AreaGenSyncPhase.Idle,
+        usedItems = 0L,
+        usedBytes = 0L,
+        queuedItems = 0L,
+        inFlightItems = 0L,
+        queuedCount = 0,
+        inFlightCount = 0,
+        heldVerificationCount = 0,
+        waitRatePct = 0,
+        authoritativeGenerations = AuthoritativeGenerations(),
+        pendingFanoutHosts = Set.empty
+      )
+      defaultView.fanoutHookActive shouldBe false
+
+      // 2x2 safeForPatch truth table: maintenanceMode == Draining && usedItems == 0L
+      defaultView.copy(maintenanceMode = AreaMaintenanceMode.Draining, usedItems = 0L).safeForPatch shouldBe true
+      defaultView.copy(maintenanceMode = AreaMaintenanceMode.Normal, usedItems = 0L).safeForPatch shouldBe false
+      defaultView.copy(maintenanceMode = AreaMaintenanceMode.Draining, usedItems = 1L).safeForPatch shouldBe false
+      defaultView.copy(maintenanceMode = AreaMaintenanceMode.Normal, usedItems = 1L).safeForPatch shouldBe false
+
+      // EquipmentManagerState.toView default fanoutHookActive = false vs explicit true
+      val emptyState = EquipmentManagerState.empty(areaId)
+      val stateDefaultView = emptyState.toView(cap, AreaAdmissionMode.Open)
+      stateDefaultView.fanoutHookActive shouldBe false
+      stateDefaultView.safeForPatch shouldBe false
+
+      val stateActiveHookView = emptyState.toView(cap, AreaAdmissionMode.Open, fanoutHookActive = true)
+      stateActiveHookView.fanoutHookActive shouldBe true
     }
   }
 }
