@@ -1,0 +1,146 @@
+syntax = "proto3";
+package net.imadz.monarch.persistence.custody.proto;
+import "scalapb/scalapb.proto";
+option (scalapb.options) = { flat_package: true };
+
+// Protobuf wire & persistence schema for Monarch 0.4.0 CustodyReBatch (Wave 2b4, zero Java/Jackson serialization).
+// Serializer ID: 77102186, manifests: "rebatch.v1.event" (events), "rebatch.v1.state" (snapshots).
+
+message ReBatchSourceSpecPO {
+  string pool_id = 1;
+  string slot_id = 2;
+  string entry_id = 3;
+  string process_batch_id = 4;
+  string work_order_id = 5;
+  string lot_id = 6;
+  int64 item_count = 7;
+  int64 amount_minor = 8;
+}
+
+message ReBatchTargetSpecPO {
+  string target_pool_id = 1;
+  string target_process_batch_id = 2;
+  string work_order_id = 3;
+  string lot_id = 4;
+  int64 item_count = 5;
+  int64 amount_minor = 6;
+}
+
+message ReBatchPlanInfoPO {
+  string rebatch_id = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  repeated ReBatchSourceSpecPO sources = 4;
+  repeated ReBatchTargetSpecPO targets = 5;
+  int64 source_items_total = 6;
+  int64 source_amount_minor_total = 7;
+  int64 initiated_at_millis = 8;
+}
+
+message ReBatchFaultDetailPO {
+  string reason = 1;
+  int64 recorded_at_millis = 2;
+}
+
+message ReBatchTerminalRecordPO {
+  // 1 = CompletedByMaterialization, 2 = AbortedOnLockFailure, 3 = AbortedAfterCompensation, 4 = ResolvedByVerification
+  uint32 kind = 1;
+  string reason = 2;
+  optional string operator_id = 3;
+  // 1 = ConfirmedCompleted, 2 = ConfirmedAborted (only when kind == 4)
+  optional uint32 verification_resolution = 4;
+  int64 completed_at_millis = 5;
+}
+
+// 8 canonical P0 §2 CustodyReBatch events (rows 92-99)
+
+message ReBatchInitiatedPO {
+  string rebatch_id = 1;
+  string work_order_id = 2;
+  string lot_id = 3;
+  repeated ReBatchSourceSpecPO sources = 4;
+  repeated ReBatchTargetSpecPO targets = 5;
+  int64 source_items_total = 6;
+  int64 source_amount_minor_total = 7;
+  int64 at_millis = 8;
+}
+
+message ReBatchSourcesLockedPO {
+  string rebatch_id = 1;
+  int64 locked_items_total = 2;
+  int64 locked_amount_minor_total = 3;
+  int64 at_millis = 4;
+}
+
+message ReBatchSourceLockFailedPO {
+  string rebatch_id = 1;
+  bool has_partial_locks = 2;
+  string reason = 3;
+  int64 at_millis = 4;
+}
+
+message ReBatchLineageCommittedPO {
+  string rebatch_id = 1;
+  string lineage_receipt_id = 2;
+  int64 at_millis = 3;
+}
+
+message ReBatchTargetsMaterializedPO {
+  string rebatch_id = 1;
+  int64 materialized_items_total = 2;
+  int64 materialized_amount_minor_total = 3;
+  int64 at_millis = 4;
+}
+
+message ReBatchLocksCompensatedPO {
+  string rebatch_id = 1;
+  int64 at_millis = 2;
+}
+
+message ReBatchFaultRecordedPO {
+  string rebatch_id = 1;
+  string reason = 2;
+  int64 at_millis = 3;
+}
+
+message ReBatchVerificationResolvedPO {
+  string rebatch_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+  // 1 = ConfirmedCompleted, 2 = ConfirmedAborted
+  uint32 resolution = 4;
+  int64 verified_target_items_total = 5;
+  int64 verified_target_amount_minor_total = 6;
+  int64 at_millis = 7;
+}
+
+message CustodyReBatchEventPO {
+  uint32 schema_version = 1;
+  oneof event {
+    ReBatchInitiatedPO rebatch_initiated = 2;
+    ReBatchSourcesLockedPO rebatch_sources_locked = 3;
+    ReBatchSourceLockFailedPO rebatch_source_lock_failed = 4;
+    ReBatchLineageCommittedPO rebatch_lineage_committed = 5;
+    ReBatchTargetsMaterializedPO rebatch_targets_materialized = 6;
+    ReBatchLocksCompensatedPO rebatch_locks_compensated = 7;
+    ReBatchFaultRecordedPO rebatch_fault_recorded = 8;
+    ReBatchVerificationResolvedPO rebatch_verification_resolved = 9;
+  }
+}
+
+message CustodyReBatchStatePO {
+  uint32 schema_version = 1;
+  string rebatch_id = 2;
+  // 1 = Uninitialized, 2 = LockingSources, 3 = CommittingLineage, 4 = MaterializingTargets, 5 = CompensatingLocks, 6 = Completed, 7 = Aborted
+  uint32 rebatch_phase = 3;
+  // 1 = Clear, 2 = VerificationRequired
+  uint32 verification_status = 4;
+  optional ReBatchPlanInfoPO plan_info = 5;
+  optional string lineage_receipt_id = 6;
+  optional string lock_failure_reason = 7;
+  optional ReBatchFaultDetailPO fault_detail = 8;
+  int64 target_items_total = 9;
+  int64 target_amount_minor_total = 10;
+  optional ReBatchTerminalRecordPO terminal_record = 11;
+  int64 updated_at_millis = 12;
+}
