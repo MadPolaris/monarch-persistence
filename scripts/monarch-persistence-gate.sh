@@ -231,9 +231,14 @@ run_z3_invariants() {
 run_ears_check_spec_all() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
+  local statecharts_file="${slice_dir}/monarch_statecharts.json"
   local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  local sc_args=()
+  if [[ -f "${statecharts_file}" ]]; then
+    sc_args=(--statecharts "${statecharts_file}")
+  fi
   echo "=== Tier 0: Slice EARS Tier-1 SMT Check (check-spec --no-liveness --types monarch_types.json --solver z3) ==="
-  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" --no-liveness --solver z3 --format human
+  node "${truthsrc_bin}" check-spec --in "${slice_dir}" --types "${types_file}" ${sc_args[@]+"${sc_args[@]}"} --no-liveness --solver z3 --format human
 }
 
 run_ears_statechart_verify() {
@@ -252,15 +257,25 @@ run_ears_statechart_verify() {
 run_ears_coverage_matrix() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
+  local statecharts_file="${slice_dir}/monarch_statecharts.json"
   local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  local sc_args=()
+  if [[ -f "${statecharts_file}" ]]; then
+    sc_args=(--statecharts "${statecharts_file}")
+  fi
   echo "=== Tier 0: Machine-Generated Cartesian Coverage Matrix, Liveness & Crash-No-Bypass Gate ==="
-  node "${truthsrc_bin}" coverage-matrix --in "${slice_dir}" --types "${types_file}" --solver z3 --format human
+  node "${truthsrc_bin}" coverage-matrix --in "${slice_dir}" --types "${types_file}" ${sc_args[@]+"${sc_args[@]}"} --solver z3 --format human
 }
 
 run_ears_strict_reject_waves() {
   local slice_dir="${REPO_ROOT}/../knowledge_base/monarch/slice_specs"
   local types_file="${slice_dir}/monarch_types.json"
+  local statecharts_file="${slice_dir}/monarch_statecharts.json"
   local truthsrc_bin="${REPO_ROOT}/../metarch-truthsrc/bin/truthsrc.js"
+  local sc_args=()
+  if [[ -f "${statecharts_file}" ]]; then
+    sc_args=(--statecharts "${statecharts_file}")
+  fi
   local strict_wave_dir
   for strict_wave_dir in "${slice_dir}"/wave_2b* "${slice_dir}"/wave_2c*; do
     if [[ -d "${strict_wave_dir}" ]]; then
@@ -268,7 +283,7 @@ run_ears_strict_reject_waves() {
       wave_ears_count="$(find "${strict_wave_dir}" -name '*.ears' ! -name '*.zh.ears' | wc -l | tr -d ' ')"
       if [[ "${wave_ears_count}" != "0" ]]; then
         echo "=== Tier 0: Strict Atomic Reject-Branch Check ($(basename "${strict_wave_dir}")) ==="
-        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" --strict-reject-branches --no-liveness --solver z3 --format human
+        node "${truthsrc_bin}" check-spec --in "${strict_wave_dir}" --types "${types_file}" ${sc_args[@]+"${sc_args[@]}"} --strict-reject-branches --no-liveness --solver z3 --format human
       fi
     fi
   done
