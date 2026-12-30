@@ -19,6 +19,7 @@ object JdbcReadSideSchema {
   sealed trait SqlParam
   object SqlParam {
     final case class Str(value: String) extends SqlParam
+    final case class OptStr(value: Option[String]) extends SqlParam
     final case class Lng(value: Long) extends SqlParam
     final case class IntVal(value: Int) extends SqlParam
     final case class Bool(value: Boolean) extends SqlParam
@@ -104,6 +105,7 @@ object JdbcReadSideSchema {
       _ <- writeViolations(conn, state.violations)
       _ <- writeSplitMergeEdges(conn, state.splitMergeEdges)
       _ <- writeBranches(conn, state.branches.values.toVector)
+      _ <- JdbcCustodyReadSideSchema.writeCustodyTables(conn, state)
     } yield ()
   }
 
@@ -123,6 +125,8 @@ object JdbcReadSideSchema {
       val position = idx + 1
       param match {
         case SqlParam.Str(v) => ps.setString(position, v)
+        case SqlParam.OptStr(Some(v)) => ps.setString(position, v)
+        case SqlParam.OptStr(None) => ps.setNull(position, java.sql.Types.VARCHAR)
         case SqlParam.Lng(v) => ps.setLong(position, v)
         case SqlParam.IntVal(v) => ps.setInt(position, v)
         case SqlParam.Bool(v) => ps.setBoolean(position, v)

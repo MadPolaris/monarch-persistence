@@ -82,6 +82,7 @@ object InvariantValidator {
       .orElse(checkI8TimestampsAndIdleAvailable(state, external))
       .orElse(checkI9ActivationAndTombstone(state, external))
       .orElse(checkI10SplitMergeConservation(state))
+      .orElse(SpatialConservationValidator.findStructuralBreach(state))
 
   // --- I-3: Area occupancy equality, items/bytes caps, and FeedbackAck release isolation ---
 

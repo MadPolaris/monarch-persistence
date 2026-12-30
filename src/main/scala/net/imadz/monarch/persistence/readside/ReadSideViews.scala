@@ -1,6 +1,7 @@
 package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{CustodyPoolId, ReBatchId, TransferId}
 
 /** Concrete fail-closed halt cause (`None` is unrepresentable on `ProjectionLifecycle.Halted`). */
 sealed trait HaltCause {
@@ -287,17 +288,21 @@ final case class ProvenanceAnchorDto(
     departedAtMillis: Option[Long]
 )
 
-/** Queued ProcessBatch entry in an area (`itemCount > 0` per Must-Fix 4 & I-4). */
+/** Queued ProcessBatch entry in an area (`itemCount > 0` per Must-Fix 4 & I-4; `registeredAtMillis` repays
+  * queued-time).
+  */
 final case class AreaQueuedBatchRow(
     processBatchId: ProcessBatchId,
     workOrderId: WorkOrderId,
     lotId: LotId,
     itemCount: Long,
     byteSize: Long,
-    originalLotId: Option[OriginalLotId] = None
+    originalLotId: Option[OriginalLotId] = None,
+    registeredAtMillis: Long = 0L,
+    amountMinor: Long = 0L
 )
 
-/** Single equipment unit row inside `EquipmentAreaView` (P0 §4.2.4 + Must-Fix 3). */
+/** Single equipment unit row inside `EquipmentAreaView` (P0 §4.2.4 + Must-Fix 3 + UX-1 active batch context). */
 final case class EquipmentUnitRow(
     equipmentId: EquipmentId,
     areaId: AreaId,
@@ -314,7 +319,10 @@ final case class EquipmentUnitRow(
     keepAliveAlert: Boolean,
     pendingOutboxCount: Int,
     lastProvenanceAnchor: Option[ProvenanceAnchorDto],
-    capabilities: Vector[String] = Vector.empty
+    capabilities: Vector[String] = Vector.empty,
+    activeWorkOrderId: Option[WorkOrderId] = None,
+    activeLotId: Option[LotId] = None,
+    activeItemCount: Option[Long] = None
 )
 
 /** Read table 4 (`EquipmentAreaView`, P0 §4.2.4 + Must-Fix 3 & WAIT RATE formula). */
@@ -458,15 +466,28 @@ final case class BranchView(
   def isLiveStatus: Boolean = !isTerminalStatus
 }
 
-/** Per-batch in-flight area capacity & verification-freeze witness (`I-3`, `I-4`, `R-13`, `R-17`). */
+/** Per-`ProcessBatchId` member breakdown inside an in-flight `EquipmentAreaBatchId` (`I-11` grouped side-branch
+  * exclusion).
+  */
+final case class ActiveAreaBatchMember(
+    processBatchId: ProcessBatchId,
+    itemCount: Long,
+    amountMinor: Long,
+    workOrderId: Option[WorkOrderId] = None,
+    lotId: Option[LotId] = None
+)
+
+/** Per-batch in-flight area capacity & verification-freeze witness (`I-3`, `I-4`, `I-11`, `R-13`, `R-17`). */
 final case class ActiveAreaBatchWitness(
     itemCount: Long,
     byteSize: Long,
     heldForVerification: Boolean,
-    processBatchIds: Vector[ProcessBatchId] = Vector.empty
+    processBatchIds: Vector[ProcessBatchId] = Vector.empty,
+    amountMinor: Long = 0L,
+    batchMembers: Vector[ActiveAreaBatchMember] = Vector.empty
 )
 
-/** Independent cross-event witness state for I-3..I-9 invariant checking. */
+/** Independent cross-event witness state for I-3..I-9 & I-11 invariant checking. */
 final case class InvariantWitnessState(
     feedbackAckReleasedCapacity: Boolean = false,
     pbSumOrLotIdBroken: Boolean = false,
@@ -485,7 +506,8 @@ final case class InvariantWitnessState(
     hostAuthGenByUnit: Map[EquipmentId, Map[String, Long]] = Map.empty,
     hostStartGenByUnit: Map[EquipmentId, Map[String, Long]] = Map.empty,
     areaSyncedGenByScope: Map[AreaId, Map[String, Long]] = Map.empty,
-    hostCompletedAtByUnit: Map[EquipmentId, Long] = Map.empty
+    hostCompletedAtByUnit: Map[EquipmentId, Long] = Map.empty,
+    departedAreaBatches: Map[AreaId, Set[EquipmentAreaBatchId]] = Map.empty
 )
 
 /** Complete pure state of the single-slot `monarch-readside` projection engine. */
@@ -504,7 +526,10 @@ final case class ReadSideProjectionState(
     branches: Map[BranchId, BranchView] = Map.empty,
     sideBranchCount: Long = 0L,
     groupingLoadCount: Long = 0L,
-    invariantWitness: InvariantWitnessState = InvariantWitnessState()
+    invariantWitness: InvariantWitnessState = InvariantWitnessState(),
+    custodyPools: Map[CustodyPoolId, CustodyPoolView] = Map.empty,
+    deliveryTransfers: Map[TransferId, DeliveryTransferView] = Map.empty,
+    custodyReBatches: Map[ReBatchId, CustodyReBatchView] = Map.empty
 ) {
   def lastAggregateSeqFor(persistenceId: String): Long =
     aggregateVersions.getOrElse(persistenceId, 0L)

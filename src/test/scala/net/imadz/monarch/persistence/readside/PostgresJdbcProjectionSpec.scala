@@ -123,7 +123,8 @@ final class PostgresJdbcProjectionSpec extends AnyFunSuite with BeforeAndAfterAl
       "001_create_schemas.sql",
       "002_akka_persistence_jdbc_5_1_0_pg.sql",
       "003_akka_projection_jdbc_1_2_5_pg.sql",
-      "004_monarch_readside_tables_pg.sql"
+      "004_monarch_readside_tables_pg.sql",
+      "005_custody_readside_tables_pg.sql"
     )
     Using.resource(DriverManager.getConnection(jdbcUrl, pgContainer.getUsername, pgContainer.getPassword)) { conn =>
       conn.setAutoCommit(false)

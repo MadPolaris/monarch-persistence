@@ -11,4 +11,7 @@ object MonarchProjectionTags {
   val EquipmentManagerPrefix: String = "monarch-equipment-manager|"
   val EquipmentHostPrefix: String = "monarch-equipment-host|"
   val ControlPlanePrefix: String = "monarch-control-plane|"
+  val CustodyPoolPrefix: String = "monarch-custody-pool|"
+  val DeliveryTransferPrefix: String = "monarch-delivery-transfer|"
+  val CustodyReBatchPrefix: String = "monarch-custody-rebatch|"
 }

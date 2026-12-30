@@ -98,9 +98,9 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
         fail(s"Expected envelope ${env.eventType} (seq=${env.globalSeq}) to fold cleanly, got Rejected($code)")
     }
 
-  test("P0EventRegistry and ReadSideFold register all 65 versioned events with exact 1:1 parity") {
-    assert(P0EventRegistry.AllSpecs.size == 65)
-    assert(P0EventRegistry.ByEventType.size == 65)
+  test("P0EventRegistry and ReadSideFold register all 99 versioned events with exact 1:1 parity") {
+    assert(P0EventRegistry.AllSpecs.size == 99)
+    assert(P0EventRegistry.ByEventType.size == 99)
     assert(ReadSideFold.RegisteredFoldEventTypes == P0EventRegistry.ByEventType.keySet)
     assert(P0EventRegistry.isSchemaSupported(1))
     assert(!P0EventRegistry.isSchemaSupported(2))
@@ -527,7 +527,8 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
     }
 
     val allEnvelopes = envelopes.result()
-    assert(allEnvelopes.map(_.eventType).toSet == P0EventRegistry.ByEventType.keySet)
+    val coreEventTypes = P0EventRegistry.ByEventType.keySet -- CustodyReadSideConstants.AllSpecs.map(_.eventType).toSet
+    assert(allEnvelopes.map(_.eventType).toSet == coreEventTypes)
     val areaCap = Capacity
       .create(maxItems = 100L, maxBytes = 16384L, maxBatchItems = 50L, maxConcurrentBatches = 10)
       .fold(e => fail(s"$e"), identity)
@@ -5824,6 +5825,8 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
       override def dialect: JdbcSqlDialect = underlying.dialect
       override def servingStatus(): Either[RejectCode, ReadSideServingStatus] = underlying.servingStatus()
       override def loadState(): Either[RejectCode, ReadSideProjectionState] = underlying.loadState()
+      override def loadStateWithoutTimeline(): Either[RejectCode, ReadSideProjectionState] =
+        underlying.loadStateWithoutTimeline()
       override def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit] = underlying.saveState(state)
       override def getWorkOrder(workOrderId: WorkOrderId): Either[RejectCode, Option[WorkOrderView]] =
         underlying.getWorkOrder(workOrderId)
@@ -5860,6 +5863,32 @@ final class ReadSideProjectionSpec extends AnyFunSuite {
           offset: Int
       ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])] =
         underlying.listBranchesByLot(originalLotId, limit, offset)
+      override def getCustodyPool(
+          poolId: net.imadz.monarch.persistence.custody.CustodyPoolId
+      ): Either[RejectCode, Option[CustodyPoolView]] = underlying.getCustodyPool(poolId)
+      override def listCustodyPools(
+          boundAreaId: Option[AreaId],
+          limit: Int,
+          offset: Int
+      ): Either[RejectCode, Vector[CustodyPoolView]] = underlying.listCustodyPools(boundAreaId, limit, offset)
+      override def getDeliveryTransfer(
+          transferId: net.imadz.monarch.persistence.custody.TransferId
+      ): Either[RejectCode, Option[DeliveryTransferView]] = underlying.getDeliveryTransfer(transferId)
+      override def listDeliveryTransfers(
+          workOrderId: Option[WorkOrderId],
+          stageFilter: Option[String],
+          limit: Int,
+          offset: Int
+      ): Either[RejectCode, Vector[DeliveryTransferView]] =
+        underlying.listDeliveryTransfers(workOrderId, stageFilter, limit, offset)
+      override def getCustodyReBatch(
+          reBatchId: net.imadz.monarch.persistence.custody.ReBatchId
+      ): Either[RejectCode, Option[CustodyReBatchView]] = underlying.getCustodyReBatch(reBatchId)
+      override def listCustodyReBatches(
+          workOrderId: Option[WorkOrderId],
+          limit: Int,
+          offset: Int
+      ): Either[RejectCode, Vector[CustodyReBatchView]] = underlying.listCustodyReBatches(workOrderId, limit, offset)
       override def beginRebuild(operatorId: String, reason: String): Either[RejectCode, ReadSideProjectionState] =
         underlying.beginRebuild(operatorId, reason)
       override def verifyRebuildState(): Either[RejectCode, Boolean] = Right(true) // Naive storage-only SPI!

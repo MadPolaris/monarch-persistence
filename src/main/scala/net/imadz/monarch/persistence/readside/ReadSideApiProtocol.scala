@@ -103,6 +103,9 @@ object ReadSideApiConstants {
   val TableViolation: String = "InvariantViolationView"
   val TableSplitMergeEdge: String = "SplitMergeEdge"
   val TableBranch: String = "BranchView"
+  val TableCustodyPool: String = "CustodyPoolView"
+  val TableDeliveryTransfer: String = "DeliveryTransferView"
+  val TableCustodyReBatch: String = "CustodyReBatchView"
 
   val TargetServerState: String = "serverState"
   val TargetProjectionState: String = "projectionState"
@@ -419,7 +422,11 @@ final case class MonitorSnapshotResponse(
     areas: Vector[EquipmentAreaView],
     violations: Vector[InvariantViolationView],
     limit: Int,
-    offset: Int
+    offset: Int,
+    custodyPools: Vector[CustodyPoolView] = Vector.empty,
+    deliveryTransfers: Vector[DeliveryTransferView] = Vector.empty,
+    custodyReBatches: Vector[CustodyReBatchView] = Vector.empty,
+    spatialSummary: SpatialConservationSummary = SpatialConservationSummary.Empty
 )
 
 final case class WorkOrderDetailResponse(
@@ -511,6 +518,15 @@ object SseViewRow {
   }
   final case class BranchRow(value: BranchView) extends SseViewRow {
     def tableName: String = ReadSideApiConstants.TableBranch
+  }
+  final case class CustodyPoolRow(value: CustodyPoolView) extends SseViewRow {
+    def tableName: String = ReadSideApiConstants.TableCustodyPool
+  }
+  final case class DeliveryTransferRow(value: DeliveryTransferView) extends SseViewRow {
+    def tableName: String = ReadSideApiConstants.TableDeliveryTransfer
+  }
+  final case class CustodyReBatchRow(value: CustodyReBatchView) extends SseViewRow {
+    def tableName: String = ReadSideApiConstants.TableCustodyReBatch
   }
   final case class DeletedRow(tableName: String) extends SseViewRow
 }

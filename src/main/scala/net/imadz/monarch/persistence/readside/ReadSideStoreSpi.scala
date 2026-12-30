@@ -1,6 +1,7 @@
 package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{CustodyPoolId, ReBatchId, TransferId}
 
 /** Honest single-slot read-serving & rebuild status snapshot (`R-20` / `R-23`, Barry 2026-12-27 single-slot decision).
   */
@@ -19,6 +20,8 @@ trait ReadSideStoreSpi extends AutoCloseable {
   def servingStatus(): Either[RejectCode, ReadSideServingStatus]
 
   def loadState(): Either[RejectCode, ReadSideProjectionState]
+
+  def loadStateWithoutTimeline(): Either[RejectCode, ReadSideProjectionState]
 
   def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit]
 
@@ -53,6 +56,31 @@ trait ReadSideStoreSpi extends AutoCloseable {
       limit: Int,
       offset: Int
   ): Either[RejectCode, (Vector[SplitMergeEdge], Vector[BranchView])]
+
+  def getCustodyPool(poolId: CustodyPoolId): Either[RejectCode, Option[CustodyPoolView]]
+
+  def listCustodyPools(
+      boundAreaId: Option[AreaId],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[CustodyPoolView]]
+
+  def getDeliveryTransfer(transferId: TransferId): Either[RejectCode, Option[DeliveryTransferView]]
+
+  def listDeliveryTransfers(
+      workOrderId: Option[WorkOrderId],
+      stageFilter: Option[String],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[DeliveryTransferView]]
+
+  def getCustodyReBatch(reBatchId: ReBatchId): Either[RejectCode, Option[CustodyReBatchView]]
+
+  def listCustodyReBatches(
+      workOrderId: Option[WorkOrderId],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[CustodyReBatchView]]
 
   def beginRebuild(operatorId: String, reason: String): Either[RejectCode, ReadSideProjectionState]
 

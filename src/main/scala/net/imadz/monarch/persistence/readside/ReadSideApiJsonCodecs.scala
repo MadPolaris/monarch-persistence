@@ -31,6 +31,9 @@ object ReadSideApiJsonCodecs {
   implicit val sseSnapshotRequiredPayloadFormat: OFormat[SseSnapshotRequiredPayload] =
     Json.format[SseSnapshotRequiredPayload]
   implicit val sseHeartbeatPayloadFormat: OFormat[SseHeartbeatPayload] = Json.format[SseHeartbeatPayload]
+  implicit val custodyPoolsResponseFormat: OFormat[CustodyPoolsQueryResponse] = custodyPoolsQueryResponseFormat
+  implicit val deliveryTransfersResponseFormat: OFormat[DeliveryTransfersQueryResponse] =
+    deliveryTransfersQueryResponseFormat
 
   implicit val sseViewRowWrites: Writes[SseViewRow] = Writes {
     case SseViewRow.WorkOrderRow(v) => Json.toJson(v)
@@ -41,6 +44,9 @@ object ReadSideApiJsonCodecs {
     case SseViewRow.ViolationRow(v) => Json.toJson(v)
     case SseViewRow.SplitMergeEdgeRow(v) => Json.toJson(v)
     case SseViewRow.BranchRow(v) => Json.toJson(v)
+    case SseViewRow.CustodyPoolRow(v) => Json.toJson(v)
+    case SseViewRow.DeliveryTransferRow(v) => Json.toJson(v)
+    case SseViewRow.CustodyReBatchRow(v) => Json.toJson(v)
     case SseViewRow.DeletedRow(_) => JsNull
   }
 

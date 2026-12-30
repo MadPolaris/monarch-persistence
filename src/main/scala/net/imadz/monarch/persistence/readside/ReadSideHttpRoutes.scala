@@ -135,7 +135,11 @@ final class ReadSideHttpRoutes(
     val _ = bodyParsers
     val bounded = boundedBodyParser(config.maxBodyBytes)
     val rejectNoBody = BodyParser("monarch-reject-no-body")(_ => Accumulator.done(Right(())))
-    Router.from(globalRoutes(actionBuilder, bounded, rejectNoBody).orElse(entityRoutes(actionBuilder, bounded)))
+    Router.from(
+      globalRoutes(actionBuilder, bounded, rejectNoBody)
+        .orElse(custodyRoutes(actionBuilder, bounded))
+        .orElse(entityRoutes(actionBuilder, bounded))
+    )
   }
 
   private def globalRoutes(
@@ -150,6 +154,14 @@ final class ReadSideHttpRoutes(
     case GET(p"/monitor/control-plane") => ab.async(bounded)(req => Future(handleControlPlane(req)))
     case GET(p"/monitor/timeline") => ab.async(bounded)(req => Future(handleTimeline(req)))
     case GET(p"/monitor/violations") => ab.async(bounded)(req => Future(handleViolations(req)))
+  }
+
+  private def custodyRoutes(
+      ab: DefaultActionBuilder,
+      bounded: BodyParser[Either[RejectCode, Long]]
+  )(implicit ec: ExecutionContext): Router.Routes = {
+    case GET(p"/monitor/custody") => ab.async(bounded)(req => Future(handleCustodyPools(req)))
+    case GET(p"/monitor/transfers") => ab.async(bounded)(req => Future(handleDeliveryTransfers(req)))
   }
 
   private def entityRoutes(
@@ -180,8 +192,10 @@ final class ReadSideHttpRoutes(
   private def handleSnapshot(req: Request[Either[RejectCode, Long]]): Result =
     withPagination(req) { (limit, offset) =>
       guardGlobalQuery(req, ApiRouteKind.Snapshot, pageLimit = limit.toLong) {
-        val woFilter = nonBlankQuery(req, "workOrderId").map(WorkOrderId.apply)
-        toJsonResult(queryHandler.loadSnapshot(woFilter, limit, offset))
+        parseOptionalStrictQuery(req, "workOrderId").fold(
+          rejectResult,
+          woOpt => toJsonResult(queryHandler.loadSnapshot(woOpt.map(WorkOrderId.apply), limit, offset))
+        )
       }
     }
 
@@ -334,6 +348,30 @@ final class ReadSideHttpRoutes(
     withPagination(req) { (limit, offset) =>
       guardGlobalQuery(req, ApiRouteKind.Violations, pageLimit = limit.toLong) {
         toJsonResult(queryHandler.loadViolations(limit, offset))
+      }
+    }
+
+  private def handleCustodyPools(req: Request[Either[RejectCode, Long]]): Result =
+    withPagination(req) { (limit, offset) =>
+      guardGlobalQuery(req, ApiRouteKind.Snapshot, pageLimit = limit.toLong) {
+        parseOptionalStrictQuery(req, "boundAreaId").fold(
+          rejectResult,
+          areaOpt => toJsonResult(queryHandler.loadCustodyPools(areaOpt.map(AreaId.apply), limit, offset))
+        )
+      }
+    }
+
+  private def handleDeliveryTransfers(req: Request[Either[RejectCode, Long]]): Result =
+    withPagination(req) { (limit, offset) =>
+      guardGlobalQuery(req, ApiRouteKind.Snapshot, pageLimit = limit.toLong) {
+        val badReq = CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpBadRequest400)
+        val parsed = for {
+          woOpt <- parseOptionalStrictQuery(req, "workOrderId")
+          stageOpt <- parseOptionalStrictQuery(req, "stage")
+          _ <-
+            if (stageOpt.exists(!CustodyReadSideConstants.ValidTransferStages.contains(_))) Left(badReq) else Right(())
+        } yield (woOpt.map(WorkOrderId.apply), stageOpt)
+        parsed.fold(rejectResult, p => toJsonResult(queryHandler.loadDeliveryTransfers(p._1, p._2, limit, offset)))
       }
     }
 
@@ -517,6 +555,15 @@ final class ReadSideHttpRoutes(
         Try(raw.toLong).toEither.left
           .map(_ => CoreRejectCodes.harmless(errCode))
           .flatMap(v => if (v >= 0L) Right(Some(v)) else Left(CoreRejectCodes.harmless(errCode)))
+    }
+
+  private def parseOptionalStrictQuery(req: RequestHeader, key: String): Either[RejectCode, Option[String]] =
+    req.getQueryString(key) match {
+      case None => Right(None)
+      case Some(raw) =>
+        val trimmed = raw.trim
+        if (trimmed.isEmpty) Left(CoreRejectCodes.harmless(ReadSideApiRejectCodes.HttpBadRequest400))
+        else Right(Some(trimmed))
     }
 
   private def nonBlankQuery(req: RequestHeader, key: String): Option[String] =

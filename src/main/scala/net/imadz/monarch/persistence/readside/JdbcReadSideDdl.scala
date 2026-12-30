@@ -34,6 +34,15 @@ private[readside] object ReadSideTable {
   case object BranchViewTable extends ReadSideTable {
     val deleteAllSql: String = "DELETE FROM monarch_rs_branch_view"
   }
+  case object CustodyPoolViewTable extends ReadSideTable {
+    val deleteAllSql: String = "DELETE FROM monarch_rs_custody_pool_view"
+  }
+  case object DeliveryTransferViewTable extends ReadSideTable {
+    val deleteAllSql: String = "DELETE FROM monarch_rs_delivery_transfer_view"
+  }
+  case object CustodyReBatchViewTable extends ReadSideTable {
+    val deleteAllSql: String = "DELETE FROM monarch_rs_custody_rebatch_view"
+  }
 
   /** View tables cleared on rewrite; `monarch_rs_projection_meta` is intentionally excluded and mutated strictly via
     * in-place `UPDATE` so PostgreSQL `READ COMMITTED` `SELECT ... FOR UPDATE` follows the `ctid` chain without EPQ
@@ -46,7 +55,10 @@ private[readside] object ReadSideTable {
     EquipmentAreaViewTable,
     InvariantViolationViewTable,
     SplitMergeEdgeTable,
-    BranchViewTable
+    BranchViewTable,
+    CustodyPoolViewTable,
+    DeliveryTransferViewTable,
+    CustodyReBatchViewTable
   )
 
   val All: Vector[ReadSideTable] = NonTimeline :+ TimelineViewTable
@@ -59,12 +71,16 @@ private[readside] object ReadSideTable {
 private[readside] object JdbcReadSideDdl {
   private val StoreErr: RejectCode = CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)
   private val ReadSideResource: String = "/sql/monarch_readside_schema.sql"
+  private val CustodyReadSideMigrationResource: String = "/db/migration/V005__custody_readside_tables.sql"
   private val AkkaPersistenceH2Resource: String = "/sql/akka_persistence_h2.sql"
   private val AkkaPersistencePostgresResource: String = "/sql/akka_persistence_postgres.sql"
   private val AkkaProjectionOffsetResource: String = "/sql/akka_projection_offset.sql"
 
   def readSideStatements(): Either[RejectCode, Vector[String]] =
-    loadStatements(ReadSideResource)
+    for {
+      base <- loadStatements(ReadSideResource)
+      custody <- loadStatements(CustodyReadSideMigrationResource)
+    } yield base ++ custody
 
   def akkaPersistenceStatements(dialect: JdbcSqlDialect): Either[RejectCode, Vector[String]] = dialect match {
     case JdbcSqlDialect.H2 => loadStatements(AkkaPersistenceH2Resource)

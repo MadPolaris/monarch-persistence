@@ -2,6 +2,14 @@ package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.{ControlPlaneEvent, GovernanceEvent, RotationEvent}
+import net.imadz.monarch.persistence.custody.{
+  CustodyPoolEvent,
+  CustodyPoolId,
+  CustodyReBatchEvent,
+  DeliveryTransferEvent,
+  ReBatchId,
+  TransferId
+}
 import net.imadz.monarch.persistence.equipment.{
   EquipmentHostEvent,
   EquipmentManagerEvent,
@@ -177,6 +185,81 @@ object JournalEnvelopeAdapter {
       operatorId = opOpt,
       reason = reasonOpt,
       payload = JournalEventPayload.ControlPlane(event)
+    )
+  }
+
+  /** Wraps any of the 14 persisted `CustodyPoolEvent` variants (P0 §2 rows 66..79). */
+  def fromCustodyPoolEvent(
+      globalSeq: Long,
+      persistenceId: String,
+      sequenceNr: Long,
+      poolId: CustodyPoolId,
+      correlationId: String,
+      event: CustodyPoolEvent
+  ): ProjectionEnvelope = {
+    val (opOpt, reasonOpt) = CustodyReadSideFolder.poolAuditMeta(event)
+    ProjectionEnvelope(
+      globalSeq = globalSeq,
+      persistenceId = persistenceId,
+      sequenceNr = sequenceNr,
+      correlationId = correlationId,
+      aggregateKind = AggregateKind.CustodyPool,
+      aggregateId = poolId.value,
+      schemaVersion = SchemaV1,
+      occurredAtMillis = CustodyReadSideFolder.poolTimestamp(event),
+      operatorId = opOpt,
+      reason = reasonOpt,
+      payload = JournalEventPayload.CustodyPool(poolId, event)
+    )
+  }
+
+  /** Wraps any of the 12 persisted `DeliveryTransferEvent` variants (P0 §2 rows 80..91). */
+  def fromDeliveryTransferEvent(
+      globalSeq: Long,
+      persistenceId: String,
+      sequenceNr: Long,
+      transferId: TransferId,
+      correlationId: String,
+      event: DeliveryTransferEvent
+  ): ProjectionEnvelope = {
+    val (opOpt, reasonOpt) = TransferReBatchReadSideFolder.transferAuditMeta(event)
+    ProjectionEnvelope(
+      globalSeq = globalSeq,
+      persistenceId = persistenceId,
+      sequenceNr = sequenceNr,
+      correlationId = correlationId,
+      aggregateKind = AggregateKind.DeliveryTransfer,
+      aggregateId = transferId.value,
+      schemaVersion = SchemaV1,
+      occurredAtMillis = TransferReBatchReadSideFolder.transferTimestamp(event),
+      operatorId = opOpt,
+      reason = reasonOpt,
+      payload = JournalEventPayload.DeliveryTransfer(transferId, event)
+    )
+  }
+
+  /** Wraps any of the 8 persisted `CustodyReBatchEvent` variants (P0 §2 rows 92..99). */
+  def fromCustodyReBatchEvent(
+      globalSeq: Long,
+      persistenceId: String,
+      sequenceNr: Long,
+      reBatchId: ReBatchId,
+      correlationId: String,
+      event: CustodyReBatchEvent
+  ): ProjectionEnvelope = {
+    val (opOpt, reasonOpt) = TransferReBatchReadSideFolder.reBatchAuditMeta(event)
+    ProjectionEnvelope(
+      globalSeq = globalSeq,
+      persistenceId = persistenceId,
+      sequenceNr = sequenceNr,
+      correlationId = correlationId,
+      aggregateKind = AggregateKind.CustodyReBatch,
+      aggregateId = reBatchId.value,
+      schemaVersion = SchemaV1,
+      occurredAtMillis = TransferReBatchReadSideFolder.reBatchTimestamp(event),
+      operatorId = opOpt,
+      reason = reasonOpt,
+      payload = JournalEventPayload.CustodyReBatch(reBatchId, event)
     )
   }
 
@@ -357,6 +440,12 @@ object JournalEnvelopeAdapter {
       extractHostTimelineRefs(areaId, eqId, e)
     case JournalEventPayload.ControlPlane(e) =>
       extractCpTimelineRefs(e)
+    case JournalEventPayload.CustodyPool(poolId, e) =>
+      CustodyReadSideFolder.extractPoolTimelineRefs(state, poolId, e)
+    case JournalEventPayload.DeliveryTransfer(transferId, e) =>
+      TransferReBatchReadSideFolder.extractTransferTimelineRefs(state, transferId, e)
+    case JournalEventPayload.CustodyReBatch(reBatchId, e) =>
+      TransferReBatchReadSideFolder.extractReBatchTimelineRefs(state, reBatchId, e)
     case _: JournalEventPayload.Unknown =>
       (None, None, None, None, None, None)
   }

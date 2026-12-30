@@ -2,6 +2,7 @@ package net.imadz.monarch.persistence.readside
 
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{CustodyPoolId, ReBatchId, TransferId}
 import net.imadz.monarch.persistence.readside.JdbcReadSideSchema._
 import net.imadz.monarch.persistence.readside.ReadSideJsonCodecs._
 
@@ -34,6 +35,9 @@ final class JdbcReadSideStore private (
 
   override def loadState(): Either[RejectCode, ReadSideProjectionState] =
     withReadConnection(conn => JdbcReadSideStateLoader.loadFullState(conn, includeTimeline = true))
+
+  override def loadStateWithoutTimeline(): Either[RejectCode, ReadSideProjectionState] =
+    withReadConnection(conn => JdbcReadSideStateLoader.loadFullState(conn, includeTimeline = false))
 
   override def saveState(state: ReadSideProjectionState): Either[RejectCode, Unit] =
     withWriteTransaction { conn =>
@@ -208,6 +212,54 @@ final class JdbcReadSideStore private (
       }
     }
 
+  override def getCustodyPool(poolId: CustodyPoolId): Either[RejectCode, Option[CustodyPoolView]] =
+    withReadConnection(conn => JdbcCustodyReadSideSchema.getCustodyPool(conn, poolId))
+
+  override def listCustodyPools(
+      boundAreaId: Option[AreaId],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[CustodyPoolView]] =
+    for {
+      _ <- validatePageParams(limit, offset)
+      _ <- validateOptionalNonBlank(boundAreaId.map(_.value))
+      res <- withReadConnection(conn => JdbcCustodyReadSideSchema.listCustodyPools(conn, boundAreaId, limit, offset))
+    } yield res
+
+  override def getDeliveryTransfer(transferId: TransferId): Either[RejectCode, Option[DeliveryTransferView]] =
+    withReadConnection(conn => JdbcCustodyReadSideSchema.getDeliveryTransfer(conn, transferId))
+
+  override def listDeliveryTransfers(
+      workOrderId: Option[WorkOrderId],
+      stageFilter: Option[String],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[DeliveryTransferView]] =
+    for {
+      _ <- validatePageParams(limit, offset)
+      _ <- validateOptionalNonBlank(workOrderId.map(_.value))
+      _ <- validateOptionalStage(stageFilter)
+      res <- withReadConnection(conn =>
+        JdbcCustodyReadSideSchema.listDeliveryTransfers(conn, workOrderId, stageFilter, limit, offset)
+      )
+    } yield res
+
+  override def getCustodyReBatch(reBatchId: ReBatchId): Either[RejectCode, Option[CustodyReBatchView]] =
+    withReadConnection(conn => JdbcCustodyReadSideSchema.getCustodyReBatch(conn, reBatchId))
+
+  override def listCustodyReBatches(
+      workOrderId: Option[WorkOrderId],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, Vector[CustodyReBatchView]] =
+    for {
+      _ <- validatePageParams(limit, offset)
+      _ <- validateOptionalNonBlank(workOrderId.map(_.value))
+      res <- withReadConnection(conn =>
+        JdbcCustodyReadSideSchema.listCustodyReBatches(conn, workOrderId, limit, offset)
+      )
+    } yield res
+
   /** Atomically transitions the single-slot read model into `Rebuilding` (preserving any sticky `haltReason` per R-12),
     * clears all read-model & timeline tables, and resets watermarks to `0` so official
     * `ProjectionManagement.clearOffset` can replay cleanly from event `1`.
@@ -326,6 +378,14 @@ final class JdbcReadSideStore private (
 
   private def validateTimelineParams(fromSeq: Long, limit: Int): Either[RejectCode, Unit] =
     if (fromSeq >= 0L && limit > 0) Right(())
+    else Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidReadSideSettings))
+
+  private def validateOptionalNonBlank(opt: Option[String]): Either[RejectCode, Unit] =
+    if (opt.forall(_.trim.nonEmpty)) Right(())
+    else Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidReadSideSettings))
+
+  private def validateOptionalStage(stageFilter: Option[String]): Either[RejectCode, Unit] =
+    if (stageFilter.forall(s => s.trim.nonEmpty && CustodyReadSideConstants.ValidTransferStages.contains(s))) Right(())
     else Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidReadSideSettings))
 }
 

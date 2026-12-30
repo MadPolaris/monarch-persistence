@@ -200,6 +200,9 @@ private[readside] object HostCompletionReadSideFolder {
           occupancyPhase =
             if (ev.needsPostConditioning) ReadSideConstants.OccPostConditioning else ReadSideConstants.OccAvailable,
           activeAreaBatchId = if (ev.needsPostConditioning) row.activeAreaBatchId else None,
+          activeWorkOrderId = if (ev.needsPostConditioning) row.activeWorkOrderId else None,
+          activeLotId = if (ev.needsPostConditioning) row.activeLotId else None,
+          activeItemCount = if (ev.needsPostConditioning) row.activeItemCount else None,
           externalTicketRef = None,
           heartbeatLost = false,
           heartbeatLostReason = None,
@@ -219,6 +222,8 @@ private[readside] object HostCompletionReadSideFolder {
       next.copy(
         invariantWitness = next.invariantWitness.copy(
           activeAreaBatches = nextActiveBatches,
+          departedAreaBatches = AreaReadSideFolder
+            .addDepartedBatch(next.invariantWitness.departedAreaBatches, ev.areaId, ev.equipmentAreaBatchId),
           invalidatedTaskEpochs = HostReadSideFolder
             .invalidateTaskEpoch(next.invariantWitness.invalidatedTaskEpochs, ev.equipmentId, ev.taskRunEpoch),
           hostStartGenByUnit =
@@ -281,7 +286,10 @@ private[readside] object HostCompletionReadSideFolder {
         row.copy(
           executionState = ReadSideConstants.ExecIdle,
           occupancyPhase = ReadSideConstants.OccAvailable,
-          activeAreaBatchId = None
+          activeAreaBatchId = None,
+          activeWorkOrderId = None,
+          activeLotId = None,
+          activeItemCount = None
         )
       }
       next.copy(
@@ -347,22 +355,7 @@ private[readside] object HostCompletionReadSideFolder {
         case VerificationResolution.ConfirmedStoppedAwaitingUnload => false
       }
       val next = HostReadSideFolder.upsertUnit(state, ev.areaId, ev.equipmentId, env) { row =>
-        val nextOcc =
-          if (confirmedNotStarted) ReadSideConstants.OccAvailable
-          else ReadSideConstants.OccStoppedAwaitingUnload
-        row.copy(
-          executionState = ReadSideConstants.ExecIdle,
-          occupancyPhase = nextOcc,
-          activeAreaBatchId = if (confirmedNotStarted) None else row.activeAreaBatchId,
-          transitionEpoch = ev.transitionEpoch,
-          externalTicketRef = if (confirmedNotStarted) None else row.externalTicketRef,
-          verificationRequired = false,
-          verificationReason = None,
-          heartbeatLost = if (confirmedNotStarted) false else row.heartbeatLost,
-          heartbeatLostReason = if (confirmedNotStarted) None else row.heartbeatLostReason,
-          keepAliveAlert = false,
-          pendingOutboxCount = if (ev.outboxEntry.isDefined) row.pendingOutboxCount + 1 else row.pendingOutboxCount
-        )
+        applyVerificationResolvedRow(row, ev, confirmedNotStarted)
       }
       if (confirmedNotStarted) {
         next.copy(
@@ -378,4 +371,33 @@ private[readside] object HostCompletionReadSideFolder {
         next
       }
     }
+
+  private def applyVerificationResolvedRow(
+      row: EquipmentUnitRow,
+      ev: EquipmentHostEvent.VerificationResolved,
+      confirmedNotStarted: Boolean
+  ): EquipmentUnitRow = {
+    val cleared = row.copy(
+      executionState = ReadSideConstants.ExecIdle,
+      transitionEpoch = ev.transitionEpoch,
+      verificationRequired = false,
+      verificationReason = None,
+      keepAliveAlert = false,
+      pendingOutboxCount = if (ev.outboxEntry.isDefined) row.pendingOutboxCount + 1 else row.pendingOutboxCount
+    )
+    if (confirmedNotStarted) {
+      cleared.copy(
+        occupancyPhase = ReadSideConstants.OccAvailable,
+        activeAreaBatchId = None,
+        activeWorkOrderId = None,
+        activeLotId = None,
+        activeItemCount = None,
+        externalTicketRef = None,
+        heartbeatLost = false,
+        heartbeatLostReason = None
+      )
+    } else {
+      cleared.copy(occupancyPhase = ReadSideConstants.OccStoppedAwaitingUnload)
+    }
+  }
 }

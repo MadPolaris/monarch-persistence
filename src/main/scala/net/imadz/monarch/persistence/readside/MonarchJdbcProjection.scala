@@ -15,6 +15,14 @@ import akka.projection.scaladsl.{ExactlyOnceProjection, ProjectionManagement, So
 import akka.stream.scaladsl.Source
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.ControlPlaneEvent
+import net.imadz.monarch.persistence.custody.{
+  CustodyPoolEvent,
+  CustodyPoolId,
+  CustodyReBatchEvent,
+  DeliveryTransferEvent,
+  ReBatchId,
+  TransferId
+}
 import net.imadz.monarch.persistence.equipment.{EquipmentHostEvent, EquipmentManagerEvent}
 import net.imadz.monarch.persistence.lot.LotEvent
 import net.imadz.monarch.persistence.workorder.WorkOrderEvent
@@ -464,6 +472,30 @@ object MonarchJdbcProjection {
       val cpId = stripPrefix(pid, MonarchProjectionTags.ControlPlanePrefix)
       JournalEnvelopeAdapter.fromControlPlaneEvent(ordering, pid, seqNr, cpId, cpEv)
     case other =>
+      adaptCustodyOrUnknown(state, ordering, pid, seqNr, timestamp, other)
+  }
+
+  private def adaptCustodyOrUnknown(
+      state: ReadSideProjectionState,
+      ordering: Long,
+      pid: String,
+      seqNr: Long,
+      timestamp: Long,
+      event: AnyRef
+  ): ProjectionEnvelope = event match {
+    case poolEv: CustodyPoolEvent =>
+      val poolId = CustodyPoolId(stripPrefix(pid, MonarchProjectionTags.CustodyPoolPrefix))
+      val corrId = CustodyReadSideFolder.resolvePoolCorrelationId(poolId, poolEv)
+      JournalEnvelopeAdapter.fromCustodyPoolEvent(ordering, pid, seqNr, poolId, corrId, poolEv)
+    case xferEv: DeliveryTransferEvent =>
+      val transferId = TransferId(stripPrefix(pid, MonarchProjectionTags.DeliveryTransferPrefix))
+      val corrId = TransferReBatchReadSideFolder.resolveTransferCorrelationId(state, transferId, xferEv)
+      JournalEnvelopeAdapter.fromDeliveryTransferEvent(ordering, pid, seqNr, transferId, corrId, xferEv)
+    case rbEv: CustodyReBatchEvent =>
+      val reBatchId = ReBatchId(stripPrefix(pid, MonarchProjectionTags.CustodyReBatchPrefix))
+      val corrId = TransferReBatchReadSideFolder.resolveReBatchCorrelationId(state, reBatchId, rbEv)
+      JournalEnvelopeAdapter.fromCustodyReBatchEvent(ordering, pid, seqNr, reBatchId, corrId, rbEv)
+    case unknown =>
       ProjectionEnvelope(
         globalSeq = ordering,
         persistenceId = pid,
@@ -475,7 +507,7 @@ object MonarchJdbcProjection {
         occurredAtMillis = if (timestamp > 0L) timestamp else 1L,
         operatorId = None,
         reason = None,
-        payload = JournalEventPayload.Unknown(other.getClass.getName, ReadSideConstants.SupportedSchemaVersion)
+        payload = JournalEventPayload.Unknown(unknown.getClass.getName, ReadSideConstants.SupportedSchemaVersion)
       )
   }
 

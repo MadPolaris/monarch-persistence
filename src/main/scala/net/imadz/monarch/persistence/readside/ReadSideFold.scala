@@ -317,6 +317,12 @@ object ReadSideFold {
       HostReadSideFolder.validate(state, envelope, areaId, eqId, e)
     case JournalEventPayload.ControlPlane(e) =>
       ControlPlaneReadSideFolder.validate(state, envelope, e)
+    case JournalEventPayload.CustodyPool(poolId, e) =>
+      CustodyReadSideFolder.validatePool(state, envelope, poolId, e)
+    case JournalEventPayload.DeliveryTransfer(transferId, e) =>
+      CustodyReadSideFolder.validateTransfer(state, envelope, transferId, e)
+    case JournalEventPayload.CustodyReBatch(reBatchId, e) =>
+      CustodyReadSideFolder.validateReBatch(state, envelope, reBatchId, e)
     case _: JournalEventPayload.Unknown =>
       Left(CoreRejectCodes.harmless(ReadSideRejectCodes.InvalidPayloadJson))
   }
@@ -330,29 +336,58 @@ object ReadSideFold {
       lastGlobalSeq = envelope.globalSeq,
       aggregateVersions = state.aggregateVersions.updated(envelope.persistenceId, envelope.sequenceNr)
     )
-    val afterEvent = payload match {
-      case JournalEventPayload.WorkOrder(woId, e) =>
-        if (WorkOrderReadSideFolder.isTerminalMutationViolation(withSeq, woId, e)) flagTerminalMutation(withSeq)
-        else WorkOrderReadSideFolder.fold(withSeq, envelope, woId, e)
-      case JournalEventPayload.Lot(woId, origId, e) =>
-        if (LotReadSideValidator.isTerminalMutationViolation(withSeq, origId, e)) flagTerminalMutation(withSeq)
-        else LotReadSideFolder.fold(withSeq, envelope, woId, origId, e)
-      case JournalEventPayload.Area(areaId, e) =>
-        AreaReadSideFolder.fold(withSeq, envelope, areaId, e)
-      case JournalEventPayload.Host(areaId, eqId, e) =>
-        HostReadSideFolder.fold(withSeq, envelope, areaId, eqId, e)
-      case JournalEventPayload.ControlPlane(e) =>
-        ControlPlaneReadSideFolder.fold(withSeq, envelope, e)
-      case _: JournalEventPayload.Unknown =>
-        withSeq.copy(
-          lifecycle = ProjectionLifecycle.Halted(HaltCause.UnknownEventType),
-          journalCursor = JournalCursorStatus.Lagging
-        )
-    }
+    val afterEvent = foldKnownPayload(withSeq, envelope, payload)
     afterEvent.copy(timeline =
       afterEvent.timeline :+ JournalEnvelopeAdapter.buildTimelineEntry(afterEvent, envelope, payload)
     )
   }
+
+  private def foldKnownPayload(
+      withSeq: ReadSideProjectionState,
+      envelope: ProjectionEnvelope,
+      payload: JournalEventPayload
+  ): ReadSideProjectionState = payload match {
+    case JournalEventPayload.WorkOrder(woId, e) =>
+      foldWorkOrderPayload(withSeq, envelope, woId, e)
+    case JournalEventPayload.Lot(woId, origId, e) =>
+      foldLotPayload(withSeq, envelope, woId, origId, e)
+    case JournalEventPayload.Area(areaId, e) =>
+      AreaReadSideFolder.fold(withSeq, envelope, areaId, e)
+    case JournalEventPayload.Host(areaId, eqId, e) =>
+      HostReadSideFolder.fold(withSeq, envelope, areaId, eqId, e)
+    case JournalEventPayload.ControlPlane(e) =>
+      ControlPlaneReadSideFolder.fold(withSeq, envelope, e)
+    case JournalEventPayload.CustodyPool(poolId, e) =>
+      CustodyReadSideFolder.foldPool(withSeq, envelope, poolId, e)
+    case JournalEventPayload.DeliveryTransfer(transferId, e) =>
+      CustodyReadSideFolder.foldTransfer(withSeq, envelope, transferId, e)
+    case JournalEventPayload.CustodyReBatch(reBatchId, e) =>
+      CustodyReadSideFolder.foldReBatch(withSeq, envelope, reBatchId, e)
+    case _: JournalEventPayload.Unknown =>
+      withSeq.copy(
+        lifecycle = ProjectionLifecycle.Halted(HaltCause.UnknownEventType),
+        journalCursor = JournalCursorStatus.Lagging
+      )
+  }
+
+  private def foldWorkOrderPayload(
+      withSeq: ReadSideProjectionState,
+      envelope: ProjectionEnvelope,
+      woId: WorkOrderId,
+      e: net.imadz.monarch.persistence.workorder.WorkOrderEvent
+  ): ReadSideProjectionState =
+    if (WorkOrderReadSideFolder.isTerminalMutationViolation(withSeq, woId, e)) flagTerminalMutation(withSeq)
+    else WorkOrderReadSideFolder.fold(withSeq, envelope, woId, e)
+
+  private def foldLotPayload(
+      withSeq: ReadSideProjectionState,
+      envelope: ProjectionEnvelope,
+      woId: WorkOrderId,
+      origId: OriginalLotId,
+      e: net.imadz.monarch.persistence.lot.LotEvent
+  ): ReadSideProjectionState =
+    if (LotReadSideValidator.isTerminalMutationViolation(withSeq, origId, e)) flagTerminalMutation(withSeq)
+    else LotReadSideFolder.fold(withSeq, envelope, woId, origId, e)
 
   private def flagTerminalMutation(state: ReadSideProjectionState): ReadSideProjectionState =
     state.copy(invariantWitness = state.invariantWitness.copy(activationOrTombstoneBroken = true))

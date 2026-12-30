@@ -72,6 +72,9 @@ private[readside] object JdbcReadSideStateLoader {
         "SELECT payload_json FROM monarch_rs_branch_view ORDER BY branch_id ASC",
         Vector.empty
       )
+      custodyPools <- JdbcCustodyReadSideSchema.loadAllCustodyPools(conn)
+      deliveryTransfers <- JdbcCustodyReadSideSchema.loadAllDeliveryTransfers(conn)
+      custodyReBatches <- JdbcCustodyReadSideSchema.loadAllCustodyReBatches(conn)
     } yield metaOpt
       .getOrElse(ReadSideProjectionState())
       .copy(
@@ -82,7 +85,10 @@ private[readside] object JdbcReadSideStateLoader {
         timeline = timeline,
         violations = violations,
         splitMergeEdges = edges,
-        branches = branches.map(b => b.branchId -> b).toMap
+        branches = branches.map(b => b.branchId -> b).toMap,
+        custodyPools = custodyPools.map(p => p.poolId -> p).toMap,
+        deliveryTransfers = deliveryTransfers.map(t => t.transferId -> t).toMap,
+        custodyReBatches = custodyReBatches.map(r => r.reBatchId -> r).toMap
       )
 
   def verifyRebuildStateInConnection(conn: Connection): Either[RejectCode, Boolean] =

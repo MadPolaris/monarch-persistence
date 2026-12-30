@@ -29,9 +29,19 @@ private[readside] object HostReadSideFolder {
       Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidEnvelopeIdentity))
     } else if (!targetExists(state, areaId, equipmentId, event)) {
       Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionTargetEntryNotFound))
+    } else if (hasNonPositivePrepareItems(event)) {
+      Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionZeroItemBatchForbidden))
     } else {
       Right(())
     }
+  }
+
+  private def hasNonPositivePrepareItems(event: EquipmentHostEvent): Boolean = event match {
+    case e: EquipmentHostEvent.PrepareRequested => e.itemCount.exists(_ <= 0L)
+    case _: EquipmentHostEvent.PrepareSucceeded | _: EquipmentHostEvent.PrepareRejected |
+        _: EquipmentHostEvent.StartRequested | _: EquipmentHostEvent.Started | _: EquipmentHostEvent.StartFailed |
+        _: HostFencingEvent | _: HostPauseResumeEvent | _: HostStopAndFaultEvent | _: HostCompletionAndOccupancyEvent =>
+      false
   }
 
   private def eventAreaAndEquipment(
@@ -276,6 +286,10 @@ private[readside] object HostReadSideFolder {
     val existingUnit = state.areas.get(ev.areaId).flatMap(_.units.find(_.equipmentId == ev.equipmentId))
     val precondBroken = isPreparePrecondBroken(state, existingUnit, ev)
     val negStartGen = hasNegativeStartGen(ev.startGen)
+    val resolvedItemCount =
+      ev.itemCount.orElse(AreaReadSideFolder.getActiveBatch(state, ev.areaId, ev.equipmentAreaBatchId).map(_.itemCount))
+    val activeWoOpt = if (ev.workOrderId.value.trim.nonEmpty) Some(ev.workOrderId) else None
+    val activeLotOpt = if (ev.lotId.value.trim.nonEmpty) Some(ev.lotId) else None
     val next = upsertUnit(state, ev.areaId, ev.equipmentId, env) { row =>
       row.copy(
         executionState = ReadSideConstants.ExecPreparing,
@@ -288,7 +302,10 @@ private[readside] object HostReadSideFolder {
         heartbeatLostReason = None,
         verificationRequired = false,
         verificationReason = None,
-        lastProvenanceAnchor = Some(anchor)
+        lastProvenanceAnchor = Some(anchor),
+        activeWorkOrderId = activeWoOpt,
+        activeLotId = activeLotOpt,
+        activeItemCount = resolvedItemCount
       )
     }
     val nextStartGenMap = recordHostStartGens(next.invariantWitness.hostStartGenByUnit, ev)
@@ -328,7 +345,8 @@ private[readside] object HostReadSideFolder {
   }
 
   private def isPrepareFieldsInvalid(ev: EquipmentHostEvent.PrepareRequested): Boolean =
-    ev.enteredAtMillis <= 0L || ev.taskRunEpoch <= 0L || ev.transitionEpoch < 0L || ev.equipmentAreaBatchId.value.trim.isEmpty
+    ev.enteredAtMillis <= 0L || ev.taskRunEpoch <= 0L || ev.transitionEpoch < 0L ||
+      ev.equipmentAreaBatchId.value.trim.isEmpty
 
   private def isUnitNotIdleAvailable(existingUnit: Option[EquipmentUnitRow]): Boolean = existingUnit match {
     case Some(u) =>
@@ -476,7 +494,10 @@ private[readside] object HostReadSideFolder {
               occupancyPhase = ReadSideConstants.OccAvailable,
               activeAreaBatchId = None,
               transitionEpoch = ev.transitionEpoch,
-              externalTicketRef = None
+              externalTicketRef = None,
+              activeWorkOrderId = None,
+              activeLotId = None,
+              activeItemCount = None
             )
           }
         }

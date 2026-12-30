@@ -50,8 +50,9 @@ private[readside] final class ReadSideQueryHandler(
   ): Either[RejectCode, MonitorSnapshotResponse] =
     store.servingStatus().flatMap { serving =>
       serving.lifecycle match {
-        case ProjectionLifecycle.Rebuilding(_, _, _) =>
-          // Honest single-slot rebuild visibility: never serve partial/stale rows pretending to be live data.
+        case ProjectionLifecycle.Rebuilding(preservedCause, _, _) =>
+          // Honest single-slot rebuild visibility: never serve partial/stale rows pretending to be live data,
+          // and preserve sticky halt visibility on spatialSummary.i11Status (`R-20`/`R-24`).
           Right(
             MonitorSnapshotResponse(
               snapshotSeq = serving.lastGlobalSeq,
@@ -63,7 +64,8 @@ private[readside] final class ReadSideQueryHandler(
               areas = Vector.empty,
               violations = Vector.empty,
               limit = limit,
-              offset = offset
+              offset = offset,
+              spatialSummary = rebuildingSpatialSummary(preservedCause)
             )
           )
         case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
@@ -76,6 +78,10 @@ private[readside] final class ReadSideQueryHandler(
             cp <- store.getControlPlane()
             areas <- store.listEquipmentAreas()
             violations <- store.listViolations(limit, offset)
+            custodyPools <- store.listCustodyPools(None, limit, offset)
+            transfers <- store.listDeliveryTransfers(workOrderFilter, None, limit, offset)
+            reBatches <- store.listCustodyReBatches(workOrderFilter, limit, offset)
+            fullState <- store.loadStateWithoutTimeline()
           } yield MonitorSnapshotResponse(
             snapshotSeq = serving.lastGlobalSeq,
             projectionPhase = serving.lifecycle.phaseName,
@@ -85,6 +91,87 @@ private[readside] final class ReadSideQueryHandler(
             controlPlane = cp,
             areas = areas,
             violations = violations,
+            limit = limit,
+            offset = offset,
+            custodyPools = custodyPools,
+            deliveryTransfers = transfers,
+            custodyReBatches = reBatches,
+            spatialSummary = SpatialConservationValidator.computeSummary(fullState)
+          )
+      }
+    }
+
+  def loadCustodyPools(
+      boundAreaFilter: Option[AreaId],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, CustodyPoolsQueryResponse] =
+    store.servingStatus().flatMap { serving =>
+      serving.lifecycle match {
+        case ProjectionLifecycle.Rebuilding(preservedCause, _, _) =>
+          Right(
+            CustodyPoolsQueryResponse(
+              snapshotSeq = serving.lastGlobalSeq,
+              projectionPhase = serving.lifecycle.phaseName,
+              dataSourceMode = dataSourceModeFor(serving.lifecycle),
+              boundAreaFilter = boundAreaFilter,
+              custodyPools = Vector.empty,
+              spatialSummary = rebuildingSpatialSummary(preservedCause),
+              limit = limit,
+              offset = offset
+            )
+          )
+        case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
+          for {
+            pools <- store.listCustodyPools(boundAreaFilter, limit, offset)
+            fullState <- store.loadStateWithoutTimeline()
+          } yield CustodyPoolsQueryResponse(
+            snapshotSeq = serving.lastGlobalSeq,
+            projectionPhase = serving.lifecycle.phaseName,
+            dataSourceMode = dataSourceModeFor(serving.lifecycle),
+            boundAreaFilter = boundAreaFilter,
+            custodyPools = pools,
+            spatialSummary = SpatialConservationValidator.computeSummary(fullState),
+            limit = limit,
+            offset = offset
+          )
+      }
+    }
+
+  def loadDeliveryTransfers(
+      workOrderFilter: Option[WorkOrderId],
+      stageFilter: Option[String],
+      limit: Int,
+      offset: Int
+  ): Either[RejectCode, DeliveryTransfersQueryResponse] =
+    store.servingStatus().flatMap { serving =>
+      serving.lifecycle match {
+        case ProjectionLifecycle.Rebuilding(_, _, _) =>
+          Right(
+            DeliveryTransfersQueryResponse(
+              snapshotSeq = serving.lastGlobalSeq,
+              projectionPhase = serving.lifecycle.phaseName,
+              dataSourceMode = dataSourceModeFor(serving.lifecycle),
+              workOrderFilter = workOrderFilter,
+              stageFilter = stageFilter,
+              transfers = Vector.empty,
+              reBatches = Vector.empty,
+              limit = limit,
+              offset = offset
+            )
+          )
+        case ProjectionLifecycle.Running | ProjectionLifecycle.Halted(_) =>
+          for {
+            transfers <- store.listDeliveryTransfers(workOrderFilter, stageFilter, limit, offset)
+            reBatches <- store.listCustodyReBatches(workOrderFilter, limit, offset)
+          } yield DeliveryTransfersQueryResponse(
+            snapshotSeq = serving.lastGlobalSeq,
+            projectionPhase = serving.lifecycle.phaseName,
+            dataSourceMode = dataSourceModeFor(serving.lifecycle),
+            workOrderFilter = workOrderFilter,
+            stageFilter = stageFilter,
+            transfers = transfers,
+            reBatches = reBatches,
             limit = limit,
             offset = offset
           )
@@ -164,6 +251,13 @@ private[readside] final class ReadSideQueryHandler(
       highFreq: Boolean
   ): Either[RejectCode, EquipmentProgressResponse] =
     fdcSampler.sample(eqId, unit, window, highFreq, clockMillis())
+
+  private def rebuildingSpatialSummary(preservedCause: Option[HaltCause]): SpatialConservationSummary = {
+    val status =
+      if (preservedCause.isDefined) ReadSideApiConstants.InvariantStatusFailHalted
+      else ReadSideApiConstants.InvariantStatusPass
+    SpatialConservationSummary.Empty.copy(i11Status = status)
+  }
 
   private def dataSourceModeFor(lifecycle: ProjectionLifecycle): String =
     lifecycle match {

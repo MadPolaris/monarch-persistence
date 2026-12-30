@@ -2,6 +2,22 @@ package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
 import net.imadz.monarch.persistence.controlplane.{ControlPlaneEvent, GovernanceEvent, RotationEvent}
+import net.imadz.monarch.persistence.custody.{
+  CustodyPoolEvent,
+  CustodyPoolId,
+  CustodyPoolLifecycleEvent,
+  CustodyPoolMaterialEvent,
+  CustodyPoolReservationEvent,
+  CustodyReBatchEvent,
+  CustodyReBatchProgressionEvent,
+  CustodyReBatchRecoveryEvent,
+  DeliveryTransferEvent,
+  DeliveryTransferFaultEvent,
+  DeliveryTransferLifecycleEvent,
+  DeliveryTransferMovementEvent,
+  ReBatchId,
+  TransferId
+}
 import net.imadz.monarch.persistence.equipment.{
   EquipmentHostEvent,
   EquipmentManagerEvent,
@@ -57,6 +73,24 @@ object JournalEventPayload {
     override def aggregateKind: AggregateKind = AggregateKind.ControlPlane
     override def eventType: String = JournalEventMetadata.controlPlaneEventType(event)
     override def defaultLane: TimelineLane = TimelineLane.Control
+  }
+
+  final case class CustodyPool(poolId: CustodyPoolId, event: CustodyPoolEvent) extends JournalEventPayload {
+    override def aggregateKind: AggregateKind = AggregateKind.CustodyPool
+    override def eventType: String = JournalEventMetadata.custodyPoolEventType(event)
+    override def defaultLane: TimelineLane = JournalEventMetadata.custodyPoolLane(event)
+  }
+
+  final case class DeliveryTransfer(transferId: TransferId, event: DeliveryTransferEvent) extends JournalEventPayload {
+    override def aggregateKind: AggregateKind = AggregateKind.DeliveryTransfer
+    override def eventType: String = JournalEventMetadata.deliveryTransferEventType(event)
+    override def defaultLane: TimelineLane = JournalEventMetadata.deliveryTransferLane(event)
+  }
+
+  final case class CustodyReBatch(reBatchId: ReBatchId, event: CustodyReBatchEvent) extends JournalEventPayload {
+    override def aggregateKind: AggregateKind = AggregateKind.CustodyReBatch
+    override def eventType: String = JournalEventMetadata.custodyReBatchEventType(event)
+    override def defaultLane: TimelineLane = JournalEventMetadata.custodyReBatchLane(event)
   }
 
   /** Fail-closed transport marker for unregistered journal event types or unsupported schema versions. */
@@ -258,4 +292,103 @@ private[readside] object JournalEventMetadata {
       case e: EquipmentHostEvent.PostConditioningCompletedRecorded => Some(e.equipmentAreaBatchId)
       case e: EquipmentHostEvent.VerificationResolved => Some(e.equipmentAreaBatchId)
     }
+
+  def custodyPoolEventType(event: CustodyPoolEvent): String = event match {
+    case e: CustodyPoolLifecycleEvent => poolLifecycleEventType(e)
+    case e: CustodyPoolReservationEvent => poolReservationEventType(e)
+    case e: CustodyPoolMaterialEvent => poolMaterialEventType(e)
+  }
+
+  private def poolLifecycleEventType(event: CustodyPoolLifecycleEvent): String = event match {
+    case _: CustodyPoolEvent.CustodyPoolInitialized => CustodyReadSideConstants.PoolInitialized
+    case _: CustodyPoolEvent.CustodyPoolDrainStarted => CustodyReadSideConstants.PoolDrainStarted
+    case _: CustodyPoolEvent.CustodyPoolResumed => CustodyReadSideConstants.PoolResumed
+    case _: CustodyPoolEvent.CustodyPoolClosed => CustodyReadSideConstants.PoolClosed
+  }
+
+  private def poolReservationEventType(event: CustodyPoolReservationEvent): String = event match {
+    case _: CustodyPoolEvent.CustodySlotReserved => CustodyReadSideConstants.PoolSlotReserved
+    case _: CustodyPoolEvent.CustodyReservationRenewed => CustodyReadSideConstants.PoolReservationRenewed
+    case _: CustodyPoolEvent.CustodyReservationCancelled => CustodyReadSideConstants.PoolReservationCancelled
+    case _: CustodyPoolEvent.CustodyReservationExpired => CustodyReadSideConstants.PoolReservationExpired
+  }
+
+  private def poolMaterialEventType(event: CustodyPoolMaterialEvent): String = event match {
+    case _: CustodyPoolEvent.CustodyEntryDeposited => CustodyReadSideConstants.PoolEntryDeposited
+    case _: CustodyPoolEvent.CustodyEntryWithdrawn => CustodyReadSideConstants.PoolEntryWithdrawn
+    case _: CustodyPoolEvent.CustodyEntryLockedForReBatch => CustodyReadSideConstants.PoolEntryLockedForReBatch
+    case _: CustodyPoolEvent.CustodyReBatchLockReleased => CustodyReadSideConstants.PoolReBatchLockReleased
+    case _: CustodyPoolEvent.CustodyLockedEntryConsumed => CustodyReadSideConstants.PoolLockedEntryConsumed
+    case _: CustodyPoolEvent.CustodyDwellAlertEscalated => CustodyReadSideConstants.PoolDwellAlertEscalated
+  }
+
+  def custodyPoolLane(event: CustodyPoolEvent): TimelineLane = event match {
+    case _: CustodyPoolLifecycleEvent | _: CustodyPoolEvent.CustodyDwellAlertEscalated => TimelineLane.Control
+    case _: CustodyPoolEvent.CustodyEntryLockedForReBatch | _: CustodyPoolEvent.CustodyReBatchLockReleased |
+        _: CustodyPoolEvent.CustodyLockedEntryConsumed =>
+      TimelineLane.Judgment
+    case _: CustodyPoolReservationEvent | _: CustodyPoolEvent.CustodyEntryDeposited |
+        _: CustodyPoolEvent.CustodyEntryWithdrawn =>
+      TimelineLane.Physical
+  }
+
+  def deliveryTransferEventType(event: DeliveryTransferEvent): String = event match {
+    case e: DeliveryTransferLifecycleEvent => transferLifecycleEventType(e)
+    case e: DeliveryTransferMovementEvent => transferMovementEventType(e)
+    case e: DeliveryTransferFaultEvent => transferFaultEventType(e)
+  }
+
+  private def transferLifecycleEventType(event: DeliveryTransferLifecycleEvent): String = event match {
+    case _: DeliveryTransferEvent.TransferPlanned => CustodyReadSideConstants.XferPlanned
+    case _: DeliveryTransferEvent.PlannedTransferAborted => CustodyReadSideConstants.XferPlannedAborted
+    case _: DeliveryTransferEvent.TransferVerificationResolved => CustodyReadSideConstants.XferVerificationResolved
+  }
+
+  private def transferMovementEventType(event: DeliveryTransferMovementEvent): String = event match {
+    case _: DeliveryTransferEvent.TransferAcquireStarted => CustodyReadSideConstants.XferAcquireStarted
+    case _: DeliveryTransferEvent.TransferMaterialAcquired => CustodyReadSideConstants.XferMaterialAcquired
+    case _: DeliveryTransferEvent.TransferReservationLostInTransit =>
+      CustodyReadSideConstants.XferReservationLostInTransit
+    case _: DeliveryTransferEvent.TransferDivertedReservationBound =>
+      CustodyReadSideConstants.XferDivertedReservationBound
+    case _: DeliveryTransferEvent.TransferDepositStarted => CustodyReadSideConstants.XferDepositStarted
+    case _: DeliveryTransferEvent.TransferDepositConfirmed => CustodyReadSideConstants.XferDepositConfirmed
+  }
+
+  private def transferFaultEventType(event: DeliveryTransferFaultEvent): String = event match {
+    case _: DeliveryTransferEvent.TransferAcquireFaultRecorded => CustodyReadSideConstants.XferAcquireFaultRecorded
+    case _: DeliveryTransferEvent.TransferInTransitFaultRecorded =>
+      CustodyReadSideConstants.XferInTransitFaultRecorded
+    case _: DeliveryTransferEvent.TransferDepositFaultRecorded => CustodyReadSideConstants.XferDepositFaultRecorded
+  }
+
+  def deliveryTransferLane(event: DeliveryTransferEvent): TimelineLane = event match {
+    case _: DeliveryTransferEvent.TransferVerificationResolved => TimelineLane.Control
+    case _: DeliveryTransferLifecycleEvent | _: DeliveryTransferMovementEvent | _: DeliveryTransferFaultEvent =>
+      TimelineLane.Physical
+  }
+
+  def custodyReBatchEventType(event: CustodyReBatchEvent): String = event match {
+    case e: CustodyReBatchProgressionEvent => reBatchProgressionEventType(e)
+    case e: CustodyReBatchRecoveryEvent => reBatchRecoveryEventType(e)
+  }
+
+  private def reBatchProgressionEventType(event: CustodyReBatchProgressionEvent): String = event match {
+    case _: CustodyReBatchEvent.ReBatchInitiated => CustodyReadSideConstants.ReBatchInitiated
+    case _: CustodyReBatchEvent.ReBatchSourcesLocked => CustodyReadSideConstants.ReBatchSourcesLocked
+    case _: CustodyReBatchEvent.ReBatchLineageCommitted => CustodyReadSideConstants.ReBatchLineageCommitted
+    case _: CustodyReBatchEvent.ReBatchTargetsMaterialized => CustodyReadSideConstants.ReBatchTargetsMaterialized
+  }
+
+  private def reBatchRecoveryEventType(event: CustodyReBatchRecoveryEvent): String = event match {
+    case _: CustodyReBatchEvent.ReBatchSourceLockFailed => CustodyReadSideConstants.ReBatchSourceLockFailed
+    case _: CustodyReBatchEvent.ReBatchLocksCompensated => CustodyReadSideConstants.ReBatchLocksCompensated
+    case _: CustodyReBatchEvent.ReBatchFaultRecorded => CustodyReadSideConstants.ReBatchFaultRecorded
+    case _: CustodyReBatchEvent.ReBatchVerificationResolved => CustodyReadSideConstants.ReBatchVerificationResolved
+  }
+
+  def custodyReBatchLane(event: CustodyReBatchEvent): TimelineLane = event match {
+    case _: CustodyReBatchEvent.ReBatchVerificationResolved => TimelineLane.Control
+    case _: CustodyReBatchProgressionEvent | _: CustodyReBatchRecoveryEvent => TimelineLane.Judgment
+  }
 }

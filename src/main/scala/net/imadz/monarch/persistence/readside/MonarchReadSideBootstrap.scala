@@ -533,6 +533,8 @@ object MonarchReadSideBootstrap {
             SseViewRow.ControlPlaneRow(cp)
           )
         }
+      case AggregateKind.CustodyPool | AggregateKind.DeliveryTransfer | AggregateKind.CustodyReBatch =>
+        JdbcCustodyReadSideSchema.resolveCustodyPatch(queryStore, env)
     }
 
   private[readside] def extractAreaId(env: ProjectionEnvelope): AreaId =

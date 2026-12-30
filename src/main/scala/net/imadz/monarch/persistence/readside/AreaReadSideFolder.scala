@@ -52,6 +52,27 @@ private[readside] object AreaReadSideFolder {
       case _ => current
     }
 
+  private[readside] def addDepartedBatch(
+      current: Map[AreaId, Set[EquipmentAreaBatchId]],
+      areaId: AreaId,
+      eabId: EquipmentAreaBatchId
+  ): Map[AreaId, Set[EquipmentAreaBatchId]] = {
+    val existing = current.getOrElse(areaId, Set.empty)
+    current.updated(areaId, existing + eabId)
+  }
+
+  private[readside] def removeDepartedBatch(
+      current: Map[AreaId, Set[EquipmentAreaBatchId]],
+      areaId: AreaId,
+      eabId: EquipmentAreaBatchId
+  ): Map[AreaId, Set[EquipmentAreaBatchId]] =
+    current.get(areaId) match {
+      case None => current
+      case Some(eabs) =>
+        val next = eabs - eabId
+        if (next.isEmpty) current.removed(areaId) else current.updated(areaId, next)
+    }
+
   def formatScope(scope: RotationScope): String = scope match {
     case RotationScope.SystemScope => ReadSideMessages.ScopeSystem
     case RotationScope.WorkOrderScope(id) => s"${ReadSideMessages.ScopeWoPrefix}${id.value}"
@@ -167,7 +188,9 @@ private[readside] object AreaReadSideFolder {
       e.lotId,
       e.itemCount,
       e.byteSize,
-      originalLotId = Some(e.originalLotId)
+      originalLotId = Some(e.originalLotId),
+      registeredAtMillis = e.registeredAtMillis,
+      amountMinor = e.amountMinor
     )
     val nextQueued = if (e.itemCount > 0L) area.queuedBatches :+ row else area.queuedBatches
     val updated = area.copy(
@@ -236,19 +259,35 @@ private[readside] object AreaReadSideFolder {
       occurredAtMillis = env.occurredAtMillis,
       globalSeq = env.globalSeq
     )
+    val matchedQueued = area.queuedBatches.filter(q => pbSet.contains(q.processBatchId))
+    val matchedMembers =
+      matchedQueued.map(q =>
+        ActiveAreaBatchMember(q.processBatchId, q.itemCount, q.amountMinor, Some(q.workOrderId), Some(q.lotId))
+      )
+    val matchedAmountOpt = SpatialConservationHelper.safeSumLongs(matchedQueued.map(_.amountMinor))
+    val amountOverflow = matchedAmountOpt.isEmpty
     val nextActive = putActiveBatch(
       state.invariantWitness.activeAreaBatches,
       areaId,
       ev.equipmentAreaBatchId,
-      ActiveAreaBatchWitness(ev.totalItems, ev.totalBytes, heldForVerification = false, ev.processBatchIds)
+      ActiveAreaBatchWitness(
+        ev.totalItems,
+        ev.totalBytes,
+        heldForVerification = false,
+        ev.processBatchIds,
+        matchedAmountOpt.getOrElse(0L),
+        matchedMembers
+      )
     )
     state.copy(
       areas = state.areas.updated(areaId, updatedArea),
       splitMergeEdges = state.splitMergeEdges :+ edge,
       groupingLoadCount = state.groupingLoadCount + 1L,
       invariantWitness = state.invariantWitness.copy(
-        pbSumOrLotIdBroken = state.invariantWitness.pbSumOrLotIdBroken || identityBroken,
-        activeAreaBatches = nextActive
+        pbSumOrLotIdBroken = state.invariantWitness.pbSumOrLotIdBroken || identityBroken || amountOverflow,
+        activeAreaBatches = nextActive,
+        departedAreaBatches =
+          removeDepartedBatch(state.invariantWitness.departedAreaBatches, areaId, ev.equipmentAreaBatchId)
       )
     )
   }
@@ -338,15 +377,37 @@ private[readside] object AreaReadSideFolder {
           updatedAtMillis = env.occurredAtMillis,
           lastGlobalSeq = env.globalSeq
         )
+        val pulledAmountMinor = queuedRowOpt.map(_.amountMinor).getOrElse(0L)
+        val pulledMembers =
+          Vector(
+            ActiveAreaBatchMember(
+              ev.processBatchId,
+              ev.itemCount,
+              pulledAmountMinor,
+              Some(ev.workOrderId),
+              Some(ev.lotId)
+            )
+          )
         val nextActive = putActiveBatch(
           updatedWitness.activeAreaBatches,
           areaId,
           ev.equipmentAreaBatchId,
-          ActiveAreaBatchWitness(ev.itemCount, ev.byteSize, heldForVerification = false, Vector(ev.processBatchId))
+          ActiveAreaBatchWitness(
+            ev.itemCount,
+            ev.byteSize,
+            heldForVerification = false,
+            Vector(ev.processBatchId),
+            pulledAmountMinor,
+            pulledMembers
+          )
         )
         state.copy(
           areas = state.areas.updated(areaId, updated),
-          invariantWitness = updatedWitness.copy(activeAreaBatches = nextActive)
+          invariantWitness = updatedWitness.copy(
+            activeAreaBatches = nextActive,
+            departedAreaBatches =
+              removeDepartedBatch(updatedWitness.departedAreaBatches, areaId, ev.equipmentAreaBatchId)
+          )
         )
     }
 
@@ -372,7 +433,9 @@ private[readside] object AreaReadSideFolder {
               areas = state.areas.updated(areaId, updated),
               invariantWitness = state.invariantWitness.copy(
                 activeAreaBatches =
-                  removeActiveBatch(state.invariantWitness.activeAreaBatches, areaId, ev.equipmentAreaBatchId)
+                  removeActiveBatch(state.invariantWitness.activeAreaBatches, areaId, ev.equipmentAreaBatchId),
+                departedAreaBatches =
+                  removeDepartedBatch(state.invariantWitness.departedAreaBatches, areaId, ev.equipmentAreaBatchId)
               )
             )
           case PrepareFailureAction.HoldForVerification(_, _, _) =>
@@ -423,7 +486,9 @@ private[readside] object AreaReadSideFolder {
           invariantWitness = state.invariantWitness.copy(
             feedbackAckReleasedCapacity = state.invariantWitness.feedbackAckReleasedCapacity || prematureRelease,
             activeAreaBatches =
-              removeActiveBatch(state.invariantWitness.activeAreaBatches, areaId, ev.equipmentAreaBatchId)
+              removeActiveBatch(state.invariantWitness.activeAreaBatches, areaId, ev.equipmentAreaBatchId),
+            departedAreaBatches =
+              removeDepartedBatch(state.invariantWitness.departedAreaBatches, areaId, ev.equipmentAreaBatchId)
           )
         )
     }

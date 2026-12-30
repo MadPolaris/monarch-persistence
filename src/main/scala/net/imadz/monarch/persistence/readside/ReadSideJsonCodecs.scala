@@ -1,6 +1,18 @@
 package net.imadz.monarch.persistence.readside
 
 import net.imadz.monarch.domain._
+import net.imadz.monarch.persistence.custody.{
+  ConveyanceUnitId,
+  CustodyEntryId,
+  CustodyLocationRef,
+  CustodyPartitionId,
+  CustodyPoolId,
+  CustodyReservationId,
+  CustodySlotId,
+  ReBatchId,
+  TransferId
+}
+import net.imadz.monarch.persistence.readside.ReadSideJsonCodecValidators._
 import play.api.libs.functional.syntax._
 import play.api.libs.json._
 
@@ -56,6 +68,15 @@ private[readside] object ReadSideJsonCodecs {
   implicit val branchIdFormat: Format[BranchId] = Json.valueFormat[BranchId]
   implicit val forkIdFormat: Format[ForkId] = Json.valueFormat[ForkId]
   implicit val breakpointRuleIdFormat: Format[BreakpointRuleId] = Json.valueFormat[BreakpointRuleId]
+  implicit val custodyPoolIdFormat: Format[CustodyPoolId] = Json.valueFormat[CustodyPoolId]
+  implicit val custodyPartitionIdFormat: Format[CustodyPartitionId] = Json.valueFormat[CustodyPartitionId]
+  implicit val custodySlotIdFormat: Format[CustodySlotId] = Json.valueFormat[CustodySlotId]
+  implicit val custodyReservationIdFormat: Format[CustodyReservationId] = Json.valueFormat[CustodyReservationId]
+  implicit val custodyEntryIdFormat: Format[CustodyEntryId] = Json.valueFormat[CustodyEntryId]
+  implicit val reBatchIdFormat: Format[ReBatchId] = Json.valueFormat[ReBatchId]
+  implicit val transferIdFormat: Format[TransferId] = Json.valueFormat[TransferId]
+  implicit val custodyLocationRefFormat: Format[CustodyLocationRef] = Json.valueFormat[CustodyLocationRef]
+  implicit val conveyanceUnitIdFormat: Format[ConveyanceUnitId] = Json.valueFormat[ConveyanceUnitId]
 
   implicit val workOrderIdKeyReads: KeyReads[WorkOrderId] = keyReads(WorkOrderId.apply)
   implicit val workOrderIdKeyWrites: KeyWrites[WorkOrderId] = keyWrites(_.value)
@@ -94,6 +115,7 @@ private[readside] object ReadSideJsonCodecs {
 
   // --- 3. Witness & Sub-DTO Macro Formats (inner before outer) ---
 
+  implicit val activeAreaBatchMemberFormat: OFormat[ActiveAreaBatchMember] = Json.format[ActiveAreaBatchMember]
   implicit val activeAreaBatchWitnessFormat: OFormat[ActiveAreaBatchWitness] = Json.format[ActiveAreaBatchWitness]
   implicit val invariantWitnessStateFormat: OFormat[InvariantWitnessState] = Json.format[InvariantWitnessState]
   implicit val holdSummaryDtoFormat: OFormat[HoldSummaryDto] = Json.format[HoldSummaryDto]
@@ -101,7 +123,10 @@ private[readside] object ReadSideJsonCodecs {
   implicit val nodeSummaryDtoFormat: OFormat[NodeSummaryDto] = Json.format[NodeSummaryDto]
   implicit val tokenAuditDtoFormat: OFormat[TokenAuditDto] = Json.format[TokenAuditDto]
   implicit val breakpointRuleDtoFormat: OFormat[BreakpointRuleDto] = Json.format[BreakpointRuleDto]
-  implicit val areaQueuedBatchRowFormat: OFormat[AreaQueuedBatchRow] = Json.format[AreaQueuedBatchRow]
+  implicit val areaQueuedBatchRowFormat: Format[AreaQueuedBatchRow] =
+    validatedFormat(Json.format[AreaQueuedBatchRow], ReadSideMessages.MsgInvalidAreaQueuedBatchRow)(
+      isValidAreaQueuedBatchRow
+    )
   implicit val provenanceAnchorDtoFormat: OFormat[ProvenanceAnchorDto] = Json.format[ProvenanceAnchorDto]
 
   implicit val pendingBreakpointRowFormat: Format[PendingBreakpointRow] =
@@ -116,11 +141,16 @@ private[readside] object ReadSideJsonCodecs {
 
   implicit val equipmentUnitRowFormat: Format[EquipmentUnitRow] = {
     val base = Json.format[EquipmentUnitRow]
-    val stateChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidExecutionState))(u =>
-      ReadSideConstants.ValidExecutionStates.contains(u.executionState) &&
-        ReadSideConstants.ValidOccupancyPhases.contains(u.occupancyPhase)
+    val execChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidExecutionState))(u =>
+      ReadSideConstants.ValidExecutionStates.contains(u.executionState)
     )
-    val capChecked = stateChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidEquipmentCapabilities))(u =>
+    val occChecked = execChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidOccupancyPhase))(u =>
+      ReadSideConstants.ValidOccupancyPhases.contains(u.occupancyPhase)
+    )
+    val activeChecked = occChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidEquipmentActiveFields))(
+      isValidEquipmentUnitActiveFields
+    )
+    val capChecked = activeChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidEquipmentCapabilities))(u =>
       u.capabilities.forall(ReadSideConstants.ValidLifecycleCapabilities.contains) &&
         u.capabilities.distinct.size == u.capabilities.size
     )
@@ -146,6 +176,88 @@ private[readside] object ReadSideJsonCodecs {
     validatedFormat(Json.format[BranchView], ReadSideMessages.MsgInvalidBranchStatus)(b =>
       ReadSideConstants.ValidBranchStatuses.contains(b.status)
     )
+
+  implicit val custodyPartitionRowFormat: Format[CustodyPartitionRow] =
+    validatedFormat(Json.format[CustodyPartitionRow], ReadSideMessages.MsgInvalidCustodyPartitionRow)(
+      isValidCustodyPartitionRow
+    )
+
+  implicit val custodyEntryRowFormat: Format[CustodyEntryRow] = {
+    val base = Json.format[CustodyEntryRow]
+    val stateChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodySlotState))(e =>
+      CustodyReadSideConstants.ValidSlotStates.contains(e.slotState)
+    )
+    val dwellChecked = stateChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidDwellAlertLevel))(e =>
+      CustodyReadSideConstants.ValidDwellAlertLevels.contains(e.dwellAlertLevel)
+    )
+    val pairChecked = dwellChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyEntryOptionPair))(
+      isValidCustodyEntryOptionPair
+    )
+    val fieldsChecked =
+      pairChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyEntryFields))(isValidCustodyEntryFields)
+    Format(fieldsChecked, base)
+  }
+
+  implicit val custodyPoolViewFormat: Format[CustodyPoolView] = {
+    val base = Json.format[CustodyPoolView]
+    val kindChecked =
+      base.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyZoneKind))(isValidPoolZoneAndArea)
+    val phaseChecked = kindChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyPoolPhase))(p =>
+      CustodyReadSideConstants.ValidPoolPhases.contains(p.poolPhase)
+    )
+    val partChecked =
+      phaseChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyPoolPartitions))(isValidPoolPartitions)
+    val fieldsChecked =
+      partChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidCustodyPoolFields))(isValidPoolFields)
+    Format(fieldsChecked, base)
+  }
+
+  implicit val deliveryTransferViewFormat: Format[DeliveryTransferView] = {
+    val base = Json.format[DeliveryTransferView]
+    val stageChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidTransferStage))(t =>
+      CustodyReadSideConstants.ValidTransferStages.contains(t.custodyStage)
+    )
+    val bindingChecked =
+      stageChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidTransferDestBinding))(
+        isValidTransferDestBindingPair
+      )
+    val verifChecked = bindingChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidTransferVerification))(t =>
+      CustodyReadSideConstants.ValidTransferVerifications.contains(t.verificationStatus) &&
+        isValidTransferStageBindingAndVerif(t)
+    )
+    val resChecked =
+      verifChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidTransferResolution))(isValidTransferResolution)
+    val fieldsChecked =
+      resChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidTransferFields))(isValidTransferFields)
+    Format(fieldsChecked, base)
+  }
+
+  implicit val custodyReBatchViewFormat: Format[CustodyReBatchView] = {
+    val base = Json.format[CustodyReBatchView]
+    val phaseChecked = base.filter(JsonValidationError(ReadSideMessages.MsgInvalidReBatchPhase))(r =>
+      CustodyReadSideConstants.ValidReBatchPhases.contains(r.reBatchPhase)
+    )
+    val verifChecked = phaseChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidReBatchVerification))(r =>
+      CustodyReadSideConstants.ValidReBatchVerifications.contains(r.verificationStatus) &&
+        isValidReBatchPhaseAndVerif(r)
+    )
+    val resChecked =
+      verifChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidReBatchResolution))(isValidReBatchResolution)
+    val fieldsChecked =
+      resChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidReBatchFields))(isValidReBatchFields)
+    Format(fieldsChecked, base)
+  }
+
+  implicit val spatialConservationSummaryFormat: Format[SpatialConservationSummary] =
+    validatedFormat(Json.format[SpatialConservationSummary], ReadSideMessages.MsgInvalidSpatialI11Status)(
+      isValidSpatialConservationSummary
+    )
+
+  implicit val custodyPoolsQueryResponseFormat: OFormat[CustodyPoolsQueryResponse] =
+    Json.format[CustodyPoolsQueryResponse]
+
+  implicit val deliveryTransfersQueryResponseFormat: OFormat[DeliveryTransfersQueryResponse] =
+    Json.format[DeliveryTransfersQueryResponse]
 
   // Scala 2.13 macro tuple limit is 22 fields: group WorkOrderView (36 fields) & LotView (24 fields)
   // into typed sub-records so every field still derives via Json.format with zero manual JSON key code.
@@ -294,13 +406,13 @@ private[readside] object ReadSideJsonCodecs {
           )
         )
     )
-    Format(
-      mapped.filter(JsonValidationError(ReadSideMessages.MsgInvalidWorkOrderPhase))(v =>
-        ReadSideConstants.ValidWorkOrderPhases.contains(v.phase) &&
-          ReadSideConstants.ValidFeederBlockedBy.contains(v.feederBlockedBy)
-      ),
-      mapped
+    val phaseChecked = mapped.filter(JsonValidationError(ReadSideMessages.MsgInvalidWorkOrderPhase))(v =>
+      ReadSideConstants.ValidWorkOrderPhases.contains(v.phase)
     )
+    val blockedChecked = phaseChecked.filter(JsonValidationError(ReadSideMessages.MsgInvalidFeederBlockedBy))(v =>
+      ReadSideConstants.ValidFeederBlockedBy.contains(v.feederBlockedBy)
+    )
+    Format(blockedChecked, mapped)
   }
 
   private final case class LotCountersRecord(

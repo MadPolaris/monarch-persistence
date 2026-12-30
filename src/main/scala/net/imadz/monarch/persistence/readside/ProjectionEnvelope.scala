@@ -47,6 +47,7 @@ object ReadSideConstants {
   val InvariantI8: String = "I-8"
   val InvariantI9: String = "I-9"
   val InvariantI10: String = "I-10"
+  val InvariantI11: String = "I-11"
 
   val ControlPlaneSingletonId: String = "control-plane"
   val PercentScale: Double = 100.0
@@ -204,7 +205,7 @@ object TimelineLane {
   }
 }
 
-/** Canonical 5 aggregate kinds in P0 §2. */
+/** Canonical 8 aggregate kinds in P0 §2. */
 sealed trait AggregateKind {
   def name: String
 }
@@ -215,12 +216,18 @@ object AggregateKind {
   val EquipmentManagerName: String = "EquipmentManager"
   val EquipmentHostName: String = "EquipmentHost"
   val ControlPlaneName: String = "ControlPlane"
+  val CustodyPoolName: String = "CustodyPool"
+  val DeliveryTransferName: String = "DeliveryTransfer"
+  val CustodyReBatchName: String = "CustodyReBatch"
 
   case object WorkOrder extends AggregateKind { val name: String = WorkOrderName }
   case object Lot extends AggregateKind { val name: String = LotName }
   case object EquipmentManager extends AggregateKind { val name: String = EquipmentManagerName }
   case object EquipmentHost extends AggregateKind { val name: String = EquipmentHostName }
   case object ControlPlane extends AggregateKind { val name: String = ControlPlaneName }
+  case object CustodyPool extends AggregateKind { val name: String = CustodyPoolName }
+  case object DeliveryTransfer extends AggregateKind { val name: String = DeliveryTransferName }
+  case object CustodyReBatch extends AggregateKind { val name: String = CustodyReBatchName }
 
   def parse(raw: String): Option[AggregateKind] = raw match {
     case WorkOrderName => Some(WorkOrder)
@@ -228,6 +235,9 @@ object AggregateKind {
     case EquipmentManagerName => Some(EquipmentManager)
     case EquipmentHostName => Some(EquipmentHost)
     case ControlPlaneName => Some(ControlPlane)
+    case CustodyPoolName => Some(CustodyPool)
+    case DeliveryTransferName => Some(DeliveryTransfer)
+    case CustodyReBatchName => Some(CustodyReBatch)
     case _ => None
   }
 }
@@ -390,7 +400,7 @@ object P0EventRegistry {
     P0EventSpec(CpBreakpointPolicyUpserted, AggregateKind.ControlPlane, v1, TimelineLane.Control),
     P0EventSpec(CpBreakpointPolicyRemoved, AggregateKind.ControlPlane, v1, TimelineLane.Control),
     P0EventSpec(CpBreakpointWaitEscalated, AggregateKind.ControlPlane, v1, TimelineLane.Control)
-  )
+  ) ++ CustodyReadSideConstants.AllSpecs
 
   val ByEventType: Map[String, P0EventSpec] =
     AllSpecs.map(s => s.eventType -> s).toMap
