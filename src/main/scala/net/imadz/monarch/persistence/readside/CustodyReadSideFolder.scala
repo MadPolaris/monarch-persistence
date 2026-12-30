@@ -78,7 +78,7 @@ private[readside] object CustodyReadSideFolder {
       poolId: CustodyPoolId,
       event: CustodyPoolEvent
   ): (Option[String], Option[String], Option[String], Option[String], Option[String], Option[String]) = {
-    val areaOpt = state.custodyPools.get(poolId).flatMap(_.boundAreaId).map(_.value).filter(_.trim.nonEmpty)
+    val areaOpt = state.custodyPools.get(poolId).flatMap(_.boundAreaId).flatMap(a => nonEmptyOpt(a.value))
     event match {
       case e: CustodyPoolEvent.CustodySlotReserved =>
         (
@@ -101,7 +101,7 @@ private[readside] object CustodyReadSideFolder {
       case e: CustodyPoolEvent.CustodyEntryLockedForReBatch =>
         (nonEmptyOpt(e.workOrderId.value), None, None, None, areaOpt, None)
       case e: CustodyPoolEvent.CustodyPoolInitialized =>
-        (None, None, None, None, e.boundAreaId.map(_.value).filter(_.trim.nonEmpty), None)
+        (None, None, None, None, e.boundAreaId.flatMap(a => nonEmptyOpt(a.value)), None)
       case _: CustodyPoolLifecycleEvent | _: CustodyPoolReservationEvent | _: CustodyPoolMaterialEvent =>
         (None, None, None, None, areaOpt, None)
     }

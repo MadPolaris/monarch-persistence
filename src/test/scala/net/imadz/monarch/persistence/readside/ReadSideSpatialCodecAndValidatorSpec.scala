@@ -1003,6 +1003,14 @@ final class ReadSideSpatialCodecAndValidatorSpec extends AnyFunSuite {
       poolPhase = CustodyPoolPhaseNames.Draining,
       partitions = Vector(zeroPart.copy(occupiedItems = 1L))
     )
+    val dirtyMultiPartDrainingPool = cleanClosedPool.copy(
+      poolPhase = CustodyPoolPhaseNames.Draining,
+      partitions = Vector(
+        zeroPart,
+        CustodyPartitionRow(CustodyPartitionId("part-dirty-2"), 4L, 40L, 0L, 0L, 1L, 0L, 0L, 0L)
+      )
+    )
+    assert(!SpatialPoolStructuralChecks.isPoolClosedClean(dirtyMultiPartDrainingPool))
     val dirtyCloseEv = CustodyPoolEvent.CustodyPoolClosed(PoolIdVal, "op-close", "close-dirty-part", BaseTs + 2L)
     val dirtyCloseEnv =
       JournalEnvelopeAdapter.fromCustodyPoolEvent(
@@ -1013,14 +1021,16 @@ final class ReadSideSpatialCodecAndValidatorSpec extends AnyFunSuite {
         WoId.value,
         dirtyCloseEv
       )
-    assert(
-      CustodyReadSideValidator.validatePool(
-        ReadSideProjectionState(custodyPools = Map(PoolIdVal -> dirtyDrainingPartPool)),
-        dirtyCloseEnv,
-        PoolIdVal,
-        dirtyCloseEv
-      ) == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionStoredFlagConflict))
-    )
+    Vector(dirtyDrainingPartPool, dirtyMultiPartDrainingPool).foreach { dirtyPool =>
+      assert(
+        CustodyReadSideValidator.validatePool(
+          ReadSideProjectionState(custodyPools = Map(PoolIdVal -> dirtyPool)),
+          dirtyCloseEnv,
+          PoolIdVal,
+          dirtyCloseEv
+        ) == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionStoredFlagConflict))
+      )
+    }
 
     // 6. DeliveryTransferView (blank IDs, same trimmed endpoints, bounds, VerificationRequired without faultReason)
     val goodXfer = DeliveryTransferView(

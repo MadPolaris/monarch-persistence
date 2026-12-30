@@ -15,9 +15,15 @@ import net.imadz.monarch.persistence.lot._
 import net.imadz.monarch.persistence.workorder._
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.io.PrintWriter
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.sql.{Connection, SQLException}
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
+import javax.sql.DataSource
 import scala.concurrent.{Await, Future}
 import scala.concurrent.duration._
 import scala.util.Using
@@ -660,6 +666,126 @@ final class MonarchJdbcProjectionSpec extends AnyFunSuite {
       testKit.shutdownTestKit()
       store1.close()
       ds1.close()
+    }
+  }
+
+  test("MonarchJdbcSession init cleanup, uncommitted close guard, recoverOnStartup default & buildHaltedAuditState") {
+    val tmpDir = Files.createTempDirectory("monarch-jdbc-session-hardening-")
+    val jdbcUrl =
+      s"jdbc:h2:file:${tmpDir.resolve("monarch_sess").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+    val ds = openDataSource(jdbcUrl)
+    initAllTables(ds)
+    val settings = ReadSideProjectionSettings
+      .create(30, 50, 2000, 50, jdbcPoolMaxSize = 2, jdbcDialect = JdbcSqlDialect.H2)
+      .fold(e => fail(s"$e"), identity)
+    val store = JdbcReadSideStore.open(ds, settings).fold(e => fail(s"$e"), identity)
+    try {
+      // 1. Connection leaked if setAutoCommit(false) fails during MonarchJdbcSession init MUST be closed immediately
+      val leakedConnClosed = new AtomicBoolean(false)
+      val failingDs = new DataSource {
+        private def wrap(delegate: Connection): Connection = {
+          val handler = new InvocationHandler {
+            override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef =
+              method.getName match {
+                case "setAutoCommit" =>
+                  throw new SQLException("setAutoCommit-init-failed")
+                case "close" =>
+                  leakedConnClosed.set(true)
+                  delegate.close()
+                  null
+                case _ =>
+                  try method.invoke(delegate, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+                  catch {
+                    case ite: InvocationTargetException if ite.getCause != null => throw ite.getCause
+                  }
+              }
+          }
+          classOf[Connection].cast(
+            Proxy.newProxyInstance(classOf[Connection].getClassLoader, Array(classOf[Connection]), handler)
+          )
+        }
+        override def getConnection(): Connection = wrap(ds.getConnection())
+        override def getConnection(username: String, password: String): Connection =
+          wrap(ds.getConnection(username, password))
+        override def getLogWriter: PrintWriter = ds.getLogWriter
+        override def setLogWriter(out: PrintWriter): Unit = ds.setLogWriter(out)
+        override def setLoginTimeout(seconds: Int): Unit = ds.setLoginTimeout(seconds)
+        override def getLoginTimeout: Int = ds.getLoginTimeout
+        override def getParentLogger: Logger = ds.getParentLogger
+        override def unwrap[T](iface: Class[T]): T = ds.unwrap(iface)
+        override def isWrapperFor(iface: Class[_]): Boolean = ds.isWrapperFor(iface)
+      }
+      val initEx = intercept[SQLException](new MonarchJdbcSession(failingDs))
+      assert(initEx.getMessage == "setAutoCommit-init-failed")
+      assert(leakedConnClosed.get())
+
+      // 2. Closing a MonarchJdbcSession without commit() or rollback() MUST NOT run postCommitAction
+      val postCommitRan = new AtomicBoolean(false)
+      val uncommitted = new MonarchJdbcSession(ds)
+      uncommitted.registerPostCommitAction(() => postCommitRan.set(true))
+      uncommitted.close()
+      assert(!postCommitRan.get())
+
+      // 3. MonarchJdbcProjection.recoverOnStartup(store) defaults journalHasLag = true and persists Lagging
+      val caughtUp = ReadSideProjectionState(
+        lifecycle = ProjectionLifecycle.Running,
+        journalCursor = JournalCursorStatus.CaughtUp,
+        lastGlobalSeq = 3L
+      )
+      assert(store.saveState(caughtUp) == Right(()))
+      val recovered = MonarchJdbcProjection.recoverOnStartup(store).fold(e => fail(s"$e"), identity)
+      assert(recovered.journalCursor == JournalCursorStatus.Lagging)
+      assert(store.loadState().map(_.journalCursor) == Right(JournalCursorStatus.Lagging))
+
+      // 4. buildHaltedAuditState records projectionHalted = true on Rejected envelope outcome
+      val conwip = WorkOrderConwipLimit.create(100L, Some(4096L)).fold(e => fail(s"$e"), identity)
+      val badWoId = WorkOrderId("wo-bad-seq")
+      val badEvent = WorkOrderEvent.WorkOrderActivated(
+        activationKey = ActivationKey("ak-bad-seq"),
+        workOrderId = badWoId,
+        paramFingerprint = "fp-bad-seq",
+        parentActivationKey = None,
+        conwipLimit = conwip,
+        totalRegisteredItems = Some(10L),
+        totalRegisteredAmountMinor = Some(100L),
+        activatedAtMillis = BaseTs
+      )
+      val badEnvelope = EventEnvelope[AnyRef](
+        offset = akka.persistence.query.Sequence(4L),
+        persistenceId = s"${MonarchProjectionTags.WorkOrderPrefix}${badWoId.value}",
+        sequenceNr = 0L,
+        event = badEvent,
+        timestamp = BaseTs
+      )
+      val handler = new MonarchJdbcProjectionHandler(store)
+      val sess = new MonarchJdbcSession(ds)
+      val abortEx = intercept[MonarchProjectionAbortException](handler.process(sess, badEnvelope))
+      assert(abortEx.code == CoreRejectCodes.harmless(ReadSideRejectCodes.ProjectionInvalidAggregateSeq))
+      sess.rollback()
+      sess.close()
+
+      val halted = store.loadState().fold(e => fail(s"$e"), identity)
+      assert(halted.lifecycle == ProjectionLifecycle.Halted(HaltCause.InvariantViolation))
+      assert(
+        halted.violations == Vector(
+          InvariantViolationView(
+            violationId = s"${ReadSideMessages.ViolationIdPrefix}4-1",
+            invariantCode = ReadSideRejectCodes.ProjectionInvalidAggregateSeq,
+            severity = ReadSideConstants.FatalHaltSeverity,
+            globalSeq = 4L,
+            aggregateType = AggregateKind.WorkOrderName,
+            aggregateId = badWoId.value,
+            expectedFormula = ReadSideMessages.FormulaEventRegistered,
+            actualValuesJson =
+              s"""{"rejectCode":${ReadSideJsonCodecs.jsonEscape(ReadSideRejectCodes.ProjectionInvalidAggregateSeq)}}""",
+            detectedAtMillis = BaseTs,
+            projectionHalted = true
+          )
+        )
+      )
+    } finally {
+      store.close()
+      ds.close()
     }
   }
 }

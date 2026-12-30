@@ -102,8 +102,3 @@ final class ReadSideProjectionValidateSpatialConservationContractDriverSpec
     }
   }
 }
-
-/** Focused fail-closed hardening suite covering all negative probes for W2b4-05 (`CustodyReadSideValidator`,
-  * `TransferReBatchReadSideValidator`, 64-bit `Long` overflow, pool structural integrity, codec lower boundaries &
-  * negative enum decodes, and UX-1 host edge branches, `R-11`/`R-14`/`R-27`/`R-32`/`R-34`/`R-35`).
-  */

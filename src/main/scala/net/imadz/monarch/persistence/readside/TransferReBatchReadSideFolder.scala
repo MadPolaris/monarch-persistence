@@ -58,13 +58,15 @@ private[readside] object TransferReBatchReadSideFolder {
       state: ReadSideProjectionState,
       transferId: TransferId,
       event: DeliveryTransferEvent
-  ): String = event match {
-    case e: DeliveryTransferEvent.TransferPlanned if e.workOrderId.value.trim.nonEmpty => e.workOrderId.value
-    case _: DeliveryTransferLifecycleEvent | _: DeliveryTransferMovementEvent | _: DeliveryTransferFaultEvent =>
-      state.deliveryTransfers.get(transferId) match {
-        case Some(t) => if (t.workOrderId.value.trim.nonEmpty) t.workOrderId.value else transferId.value
-        case None => transferId.value
-      }
+  ): String = {
+    val fromEvent = event match {
+      case e: DeliveryTransferEvent.TransferPlanned => nonEmptyOpt(e.workOrderId.value)
+      case _: DeliveryTransferLifecycleEvent | _: DeliveryTransferMovementEvent | _: DeliveryTransferFaultEvent =>
+        None
+    }
+    fromEvent
+      .orElse(state.deliveryTransfers.get(transferId).flatMap(t => nonEmptyOpt(t.workOrderId.value)))
+      .getOrElse(transferId.value)
   }
 
   def extractTransferTimelineRefs(
@@ -111,13 +113,14 @@ private[readside] object TransferReBatchReadSideFolder {
       state: ReadSideProjectionState,
       reBatchId: ReBatchId,
       event: CustodyReBatchEvent
-  ): String = event match {
-    case e: CustodyReBatchEvent.ReBatchInitiated if e.workOrderId.value.trim.nonEmpty => e.workOrderId.value
-    case _: CustodyReBatchProgressionEvent | _: CustodyReBatchRecoveryEvent =>
-      state.custodyReBatches.get(reBatchId) match {
-        case Some(r) => if (r.workOrderId.value.trim.nonEmpty) r.workOrderId.value else reBatchId.value
-        case None => reBatchId.value
-      }
+  ): String = {
+    val fromEvent = event match {
+      case e: CustodyReBatchEvent.ReBatchInitiated => nonEmptyOpt(e.workOrderId.value)
+      case _: CustodyReBatchProgressionEvent | _: CustodyReBatchRecoveryEvent => None
+    }
+    fromEvent
+      .orElse(state.custodyReBatches.get(reBatchId).flatMap(r => nonEmptyOpt(r.workOrderId.value)))
+      .getOrElse(reBatchId.value)
   }
 
   def extractReBatchTimelineRefs(

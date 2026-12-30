@@ -290,7 +290,7 @@ object MonarchReadSideBootstrap {
     }
   }
 
-  private def buildCleanupOnce(
+  private[readside] def buildCleanupOnce(
       queryStore: JdbcReadSideStore,
       projectionStore: JdbcReadSideStore,
       closeOwnedPools: () => Unit,
@@ -374,7 +374,7 @@ object MonarchReadSideBootstrap {
       runningSupervisor(child, queryStore, sseHub, server, cleanupOnce)
     }
 
-  private def runningSupervisor(
+  private[readside] def runningSupervisor(
       child: ActorRef[ProjectionBehavior.Command],
       queryStore: JdbcReadSideStore,
       sseHub: ReadSideSseHub,

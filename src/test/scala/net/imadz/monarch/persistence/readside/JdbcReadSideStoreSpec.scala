@@ -1,10 +1,16 @@
 package net.imadz.monarch.persistence.readside
 
+import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import net.imadz.monarch.domain._
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.io.PrintWriter
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.file.{Files, Path}
-import java.util.concurrent.{Callable, Executors, TimeUnit}
+import java.sql.Connection
+import java.util.concurrent.{Callable, ConcurrentLinkedQueue, Executors, TimeUnit}
+import java.util.logging.Logger
+import javax.sql.DataSource
 import scala.jdk.CollectionConverters._
 
 final class JdbcReadSideStoreSpec extends AnyFunSuite {
@@ -875,5 +881,139 @@ final class JdbcReadSideStoreSpec extends AnyFunSuite {
       store.close()
     }
     assert(store.servingStatus() == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure)))
+  }
+
+  test("JdbcReadSideStore.open fail-closed default, recoverOnStartup DB persistence & JDBC connection contract") {
+    val tmpDir: Path = Files.createTempDirectory("monarch-jdbc-conn-contract-")
+    val url = h2FileUrl(tmpDir)
+    val settings = defaultSettings()
+    val hc = new HikariConfig()
+    hc.setJdbcUrl(url)
+    hc.setUsername("sa")
+    hc.setPassword("")
+    hc.setDriverClassName(JdbcSqlDialect.H2.jdbcDriverClass)
+    hc.setMaximumPoolSize(2)
+    val rawDs = new HikariDataSource(hc)
+    val events = new ConcurrentLinkedQueue[String]()
+
+    def drainEvents(): Vector[String] = {
+      val buf = Vector.newBuilder[String]
+      var next = events.poll()
+      while (next != null) {
+        buf += next
+        next = events.poll()
+      }
+      buf.result()
+    }
+
+    val recordingDs: DataSource = new DataSource {
+      private def wrapConn(delegate: Connection): Connection = {
+        val handler = new InvocationHandler {
+          override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+            method.getName match {
+              case "setAutoCommit" if args != null && args.length == 1 =>
+                args(0) match {
+                  case b: java.lang.Boolean => val _ = events.add(s"setAutoCommit:${b.booleanValue()}")
+                  case _ => ()
+                }
+              case "setReadOnly" if args != null && args.length == 1 =>
+                args(0) match {
+                  case b: java.lang.Boolean => val _ = events.add(s"setReadOnly:${b.booleanValue()}")
+                  case _ => ()
+                }
+              case "commit" if args == null || args.isEmpty =>
+                val _ = events.add("commit")
+              case "rollback" if args == null || args.isEmpty =>
+                val _ = events.add("rollback")
+              case _ => ()
+            }
+            try method.invoke(delegate, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+            catch {
+              case ite: InvocationTargetException if ite.getCause != null => throw ite.getCause
+            }
+          }
+        }
+        classOf[Connection].cast(
+          Proxy.newProxyInstance(classOf[Connection].getClassLoader, Array(classOf[Connection]), handler)
+        )
+      }
+
+      override def getConnection(): Connection = wrapConn(rawDs.getConnection())
+      override def getConnection(username: String, password: String): Connection =
+        wrapConn(rawDs.getConnection(username, password))
+      override def getLogWriter: PrintWriter = rawDs.getLogWriter
+      override def setLogWriter(out: PrintWriter): Unit = rawDs.setLogWriter(out)
+      override def setLoginTimeout(seconds: Int): Unit = rawDs.setLoginTimeout(seconds)
+      override def getLoginTimeout: Int = rawDs.getLoginTimeout
+      override def getParentLogger: Logger = rawDs.getParentLogger
+      override def unwrap[T](iface: Class[T]): T = rawDs.unwrap(iface)
+      override def isWrapperFor(iface: Class[_]): Boolean = rawDs.isWrapperFor(iface)
+    }
+
+    try {
+      // 1. Default autoCreateTables=false on JdbcReadSideStore.open(dataSource, settings) fails closed on empty DB
+      assert(
+        JdbcReadSideStore.open(recordingDs, settings) ==
+          Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+      assert(
+        drainEvents() == Vector(
+          "setAutoCommit:false",
+          "setReadOnly:true",
+          "rollback",
+          "setReadOnly:false",
+          "setAutoCommit:true"
+        )
+      )
+
+      // 2. open(..., autoCreateTables = true) disables autoCommit, skips setReadOnly, commits, and restores autoCommit
+      val createdStore =
+        JdbcReadSideStore.open(recordingDs, settings, autoCreateTables = true).fold(e => fail(s"$e"), identity)
+      assert(drainEvents() == Vector("setAutoCommit:false", "commit", "setAutoCommit:true"))
+      createdStore.close()
+
+      // 3. open(recordingDs, settings) on initialized DB sets readOnly(true), verifies, rolls back, resets readOnly(false)
+      val store = JdbcReadSideStore.open(recordingDs, settings).fold(e => fail(s"$e"), identity)
+      try {
+        assert(
+          drainEvents() == Vector(
+            "setAutoCommit:false",
+            "setReadOnly:true",
+            "rollback",
+            "setReadOnly:false",
+            "setAutoCommit:true"
+          )
+        )
+
+        // 4. withReadConnection sets autoCommit=false, readOnly=true, rolls back, and resets readOnly=false
+        assert(store.servingStatus() == Right(ReadSideServingStatus(ProjectionLifecycle.Running, 0L)))
+        assert(
+          drainEvents() == Vector(
+            "setAutoCommit:false",
+            "setReadOnly:true",
+            "rollback",
+            "setReadOnly:false",
+            "setAutoCommit:true"
+          )
+        )
+
+        // 5. withWriteTransaction sets autoCommit=false and commits; recoverOnStartup persists cursor changes to DB
+        val caughtUp = ReadSideProjectionState(
+          lifecycle = ProjectionLifecycle.Running,
+          journalCursor = JournalCursorStatus.CaughtUp,
+          lastGlobalSeq = 5L
+        )
+        assert(store.saveState(caughtUp) == Right(()))
+        assert(drainEvents() == Vector("setAutoCommit:false", "commit", "setAutoCommit:true"))
+
+        val recLag = store.recoverOnStartup(journalHasLag = true).fold(e => fail(s"$e"), identity)
+        assert(recLag.journalCursor == JournalCursorStatus.Lagging)
+        assert(store.loadState().map(_.journalCursor) == Right(JournalCursorStatus.Lagging))
+
+        val recCaughtUp = store.recoverOnStartup(journalHasLag = false).fold(e => fail(s"$e"), identity)
+        assert(recCaughtUp.journalCursor == JournalCursorStatus.CaughtUp)
+        assert(store.loadState().map(_.journalCursor) == Right(JournalCursorStatus.CaughtUp))
+      } finally store.close()
+    } finally rawDs.close()
   }
 }

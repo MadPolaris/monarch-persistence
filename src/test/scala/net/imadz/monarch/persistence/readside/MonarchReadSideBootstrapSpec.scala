@@ -1,6 +1,8 @@
 package net.imadz.monarch.persistence.readside
 
 import akka.actor.testkit.typed.scaladsl.ActorTestKit
+import akka.actor.typed.scaladsl.Behaviors
+import akka.projection.ProjectionBehavior
 import com.typesafe.config.ConfigFactory
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 import net.imadz.monarch.domain._
@@ -8,11 +10,17 @@ import net.imadz.monarch.persistence.readside.ReadSideApiJsonCodecs._
 import net.imadz.monarch.persistence.workorder._
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.io.PrintWriter
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.Files
+import java.sql.{Connection, SQLException}
 import java.time.{Duration, Instant}
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.logging.Logger
+import javax.sql.DataSource
 import scala.concurrent.duration._
 import scala.util.Using
 
@@ -495,5 +503,255 @@ final class MonarchReadSideBootstrapSpec extends AnyFunSuite {
       // Probe 3: Cycle 1 and Cycle 2 full snapshots are 100% identical (no skipped events, no halt)
       assert(rebuiltSnapshots(0) == rebuiltSnapshots(1))
     } finally testKit.shutdownTestKit()
+  }
+
+  test(
+    "MonarchReadSideBootstrap hardening: idempotent stop/cleanupOnce CAS, startFromDataSources fail-closed, startup Lagging cursor, haltingSupervisor keeps stores open, and syncLifecycleHealth Left fallback"
+  ) {
+    val tmpDir = Files.createTempDirectory("monarch-rs-boot-harden-")
+    val emptyUrl =
+      s"jdbc:h2:file:${tmpDir.resolve("empty_db").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+    val readyUrl =
+      s"jdbc:h2:file:${tmpDir.resolve("ready_db").toAbsolutePath.toString};MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+    initAllTables(readyUrl)
+
+    def openDs(url: String): HikariDataSource = {
+      val hc = new HikariConfig()
+      hc.setJdbcUrl(url)
+      hc.setUsername("sa")
+      hc.setPassword("")
+      hc.setDriverClassName(JdbcSqlDialect.H2.jdbcDriverClass)
+      hc.setMaximumPoolSize(2)
+      new HikariDataSource(hc)
+    }
+
+    val emptyDs = openDs(emptyUrl)
+    val readyDs = openDs(readyUrl)
+    val testKit = ActorTestKit(s"monarch-rs-harden-${UUID.randomUUID().toString}", buildH2Config(readyUrl))
+    try {
+      // 1. startFromDataSources defaults autoCreateTables=false and fails closed on empty DB
+      assert(
+        MonarchReadSideBootstrap.startFromDataSources(
+          testKit.system,
+          emptyDs,
+          emptyDs,
+          makeSettings(),
+          makeApiConfig(),
+          authenticator
+        ) == Left(CoreRejectCodes.harmless(ReadSideRejectCodes.StoreFailure))
+      )
+
+      // 2. assembleAndStart passes journalHasLag=true so Running+CaughtUp recovers as Lagging
+      val seedStore = JdbcReadSideStore.open(readyDs, makeSettings()).fold(e => fail(s"$e"), identity)
+      try {
+        val woId = WorkOrderId("wo-sync-1")
+        val woView = net.imadz.monarch.persistence.readside.WorkOrderView(
+          workOrderId = woId,
+          activationKey = "ak-sync-1",
+          paramFingerprint = "fp-sync-1",
+          parentActivationKey = None,
+          phase = ReadSideConstants.PhaseActive,
+          terminalReceiptRef = None,
+          totalRegisteredItems = 20L,
+          scannedItems = 0L,
+          unscannedItems = 20L,
+          dispatchedItems = 0L,
+          businessRejectedItems = 0L,
+          completedItems = 0L,
+          failedItems = 0L,
+          uncertainHeldItems = 0L,
+          inFlightItems = 0L,
+          pendingBreakpointItems = 0L,
+          totalRegisteredAmountMinor = 2000L,
+          scannedAmountMinor = 0L,
+          unscannedAmountMinor = 2000L,
+          dispatchedAmountMinor = 0L,
+          businessRejectedAmountMinor = 0L,
+          completedAmountMinor = 0L,
+          failedAmountMinor = 0L,
+          uncertainHeldAmountMinor = 0L,
+          inFlightAmountMinor = 0L,
+          pendingBreakpointAmountMinor = 0L,
+          conwipMaxInFlightItems = 50L,
+          conwipMaxInFlightBytes = Some(4096L),
+          conwipActiveWipBytes = 0L,
+          feederCursorSortKey = "",
+          feederCursorEpoch = 0L,
+          feederBlockedBy = ReadSideConstants.FeederBlockedNone,
+          updatedAtMillis = BaseTs,
+          lastGlobalSeq = 4L
+        )
+        val caughtUpState = ReadSideProjectionState(
+          lifecycle = ProjectionLifecycle.Running,
+          journalCursor = JournalCursorStatus.CaughtUp,
+          lastGlobalSeq = 4L,
+          workOrders = Map(woId -> woView)
+        )
+        assert(seedStore.saveState(caughtUpState) == Right(()))
+      } finally seedStore.close()
+
+      val startedHandle = MonarchReadSideBootstrap
+        .startFromDataSources(testKit.system, readyDs, readyDs, makeSettings(), makeApiConfig(), authenticator)
+        .fold(e => fail(s"$e"), identity)
+      try {
+        assert(startedHandle.recoveredState.journalCursor == JournalCursorStatus.Lagging)
+      } finally startedHandle.stop()
+
+      // 3. MonarchReadSideHandle.stop() CAS executes cleanup & Shutdown strictly ONCE across repeated stop/close calls
+      val dummyStore1 = JdbcReadSideStore.open(readyDs, makeSettings()).fold(e => fail(s"$e"), identity)
+      val dummyStore2 = JdbcReadSideStore.open(readyDs, makeSettings()).fold(e => fail(s"$e"), identity)
+      val hub1 = new ReadSideSseHub(makeApiConfig(), 0L, () => BaseTs)
+      val server1 = ReadSideServer.create(makeApiConfig(), dummyStore1, authenticator, hub1, clockMillis = () => BaseTs)
+      val closeCallsNone = new AtomicInteger(0)
+      val handleNone = new MonarchReadSideHandle(
+        recoveredState = ReadSideProjectionState(),
+        projectionStore = dummyStore1,
+        queryStore = dummyStore2,
+        sseHub = hub1,
+        httpServer = server1,
+        projectionActor = None,
+        closeResourcesNow = () => { val _ = closeCallsNone.incrementAndGet() },
+        drainLatch = new CountDownLatch(0),
+        closeTimeoutMillis = 1000L
+      )
+      handleNone.stop()
+      handleNone.stop()
+      handleNone.close()
+      assert(closeCallsNone.get() == 1)
+
+      val supProbe = testKit.createTestProbe[ReadSideSupervisorCommand]()
+      val closeCallsSome = new AtomicInteger(0)
+      val handleSome = new MonarchReadSideHandle(
+        recoveredState = ReadSideProjectionState(),
+        projectionStore = dummyStore1,
+        queryStore = dummyStore2,
+        sseHub = hub1,
+        httpServer = server1,
+        projectionActor = Some(supProbe.ref),
+        closeResourcesNow = () => { val _ = closeCallsSome.incrementAndGet() },
+        drainLatch = new CountDownLatch(0),
+        closeTimeoutMillis = 1000L
+      )
+      handleSome.stop()
+      handleSome.stop()
+      assert(supProbe.receiveMessage(5.seconds) == ReadSideSupervisorCommand.Shutdown)
+      supProbe.expectNoMessage(100.millis)
+      assert(closeCallsSome.get() == 1)
+
+      // 4. buildCleanupOnce CAS closes owned pools strictly ONCE across repeated invocations
+      val poolCloses = new AtomicInteger(0)
+      val cleanupLatch = new CountDownLatch(1)
+      val cleanup = MonarchReadSideBootstrap.buildCleanupOnce(
+        dummyStore1,
+        dummyStore2,
+        () => { val _ = poolCloses.incrementAndGet() },
+        cleanupLatch
+      )
+      cleanup()
+      cleanup()
+      assert(poolCloses.get() == 1)
+      assert(cleanupLatch.getCount == 0L)
+
+      // 5. runningSupervisor transitions on ProjectionHalted with shutdownRequested=false (keeps stores open until Shutdown)
+      val supStore = JdbcReadSideStore.open(readyDs, makeSettings()).fold(e => fail(s"$e"), identity)
+      try {
+        val supHub = new ReadSideSseHub(makeApiConfig(), 0L, () => BaseTs)
+        val supServer =
+          ReadSideServer.create(makeApiConfig(), supStore, authenticator, supHub, clockMillis = () => BaseTs)
+        val childStopped = testKit.createTestProbe[String]()
+        val childRef = testKit.spawn(
+          Behaviors.receiveMessage[ProjectionBehavior.Command] {
+            case ProjectionBehavior.Stop =>
+              childStopped.ref ! "stopped"
+              Behaviors.stopped
+            case _ => Behaviors.same
+          },
+          s"child-halt-${UUID.randomUUID().toString}"
+        )
+        val supCleanups = new AtomicInteger(0)
+        val supCleanupLatch = new CountDownLatch(1)
+        val supCleanupOnce = MonarchReadSideBootstrap.buildCleanupOnce(
+          supStore,
+          supStore,
+          () => { val _ = supCleanups.incrementAndGet() },
+          supCleanupLatch
+        )
+        val supRef = testKit.spawn(
+          Behaviors.setup[ReadSideSupervisorCommand] { ctx =>
+            ctx.watch(childRef)
+            MonarchReadSideBootstrap.runningSupervisor(
+              childRef,
+              supStore,
+              supHub,
+              supServer,
+              supCleanupOnce
+            )
+          },
+          s"sup-halt-${UUID.randomUUID().toString}"
+        )
+        val termProbe = testKit.createTestProbe[Unit]()
+        supRef ! ReadSideSupervisorCommand.ProjectionHalted
+        assert(childStopped.receiveMessage(5.seconds) == "stopped")
+        termProbe.expectTerminated(childRef, 5.seconds)
+        // Wait briefly & send ignored message; supervisor MUST remain alive (idleAfterHaltSupervisor) with 0 cleanups
+        supRef ! ReadSideSupervisorCommand.ProjectionHalted
+        termProbe.expectNoMessage(150.millis)
+        assert(supCleanups.get() == 0)
+        assert(supCleanupLatch.getCount == 1L)
+        supRef ! ReadSideSupervisorCommand.Shutdown
+        termProbe.expectTerminated(supRef, 5.seconds)
+        assert(supCleanups.get() == 1)
+        assert(supCleanupLatch.getCount == 0L)
+      } finally supStore.close()
+
+      // 6. syncLifecycleHealth returns false on transient servingStatus() Left so publishCommittedPatch still publishes row patch
+      val failNextConn = new AtomicBoolean(false)
+      val flakyDs = new DataSource {
+        override def getConnection(): Connection =
+          if (failNextConn.compareAndSet(true, false)) throw new SQLException("transient-serving-status-err")
+          else readyDs.getConnection()
+        override def getConnection(username: String, password: String): Connection =
+          if (failNextConn.compareAndSet(true, false)) throw new SQLException("transient-serving-status-err")
+          else readyDs.getConnection(username, password)
+        override def getLogWriter: PrintWriter = readyDs.getLogWriter
+        override def setLogWriter(out: PrintWriter): Unit = readyDs.setLogWriter(out)
+        override def setLoginTimeout(seconds: Int): Unit = readyDs.setLoginTimeout(seconds)
+        override def getLoginTimeout: Int = readyDs.getLoginTimeout
+        override def getParentLogger: Logger = readyDs.getParentLogger
+        override def unwrap[T](iface: Class[T]): T = readyDs.unwrap(iface)
+        override def isWrapperFor(iface: Class[_]): Boolean = readyDs.isWrapperFor(iface)
+      }
+      val flakyStore = JdbcReadSideStore.open(flakyDs, makeSettings()).fold(e => fail(s"$e"), identity)
+      try {
+        val patchHub = new ReadSideSseHub(makeApiConfig(), 0L, () => BaseTs)
+        val patchServer =
+          ReadSideServer.create(makeApiConfig(), flakyStore, authenticator, patchHub, clockMillis = () => BaseTs)
+        val conwip = WorkOrderConwipLimit.create(50L, Some(4096L)).fold(e => fail(s"$e"), identity)
+        val woEnv = JournalEnvelopeAdapter.fromWorkOrderEvent(
+          globalSeq = 1L,
+          persistenceId = s"${MonarchProjectionTags.WorkOrderPrefix}wo-sync-1",
+          sequenceNr = 1L,
+          workOrderId = WorkOrderId("wo-sync-1"),
+          event = WorkOrderEvent.WorkOrderActivated(
+            activationKey = ActivationKey("ak-sync-1"),
+            workOrderId = WorkOrderId("wo-sync-1"),
+            paramFingerprint = "fp-sync-1",
+            parentActivationKey = None,
+            conwipLimit = conwip,
+            totalRegisteredItems = Some(20L),
+            totalRegisteredAmountMinor = Some(2000L),
+            activatedAtMillis = BaseTs
+          )
+        )
+        failNextConn.set(true)
+        MonarchReadSideBootstrap.publishCommittedPatch(flakyStore, patchHub, patchServer, woEnv)
+        assert(patchHub.seqWindow.lastServedSeq == 1L)
+        assert(patchHub.seqWindow.retentionFloorSeq == 0L)
+      } finally flakyStore.close()
+    } finally {
+      testKit.shutdownTestKit()
+      readyDs.close()
+      emptyDs.close()
+    }
   }
 }
