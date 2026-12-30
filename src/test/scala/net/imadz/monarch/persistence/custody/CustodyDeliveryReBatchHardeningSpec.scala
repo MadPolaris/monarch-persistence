@@ -48,6 +48,16 @@ final class CustodyDeliveryReBatchHardeningSpec
   override implicit val patienceConfig: PatienceConfig =
     PatienceConfig(timeout = 10.seconds, interval = 40.millis)
 
+  private def assertReBatchTimeoutDetail(reason: String): Unit = {
+    val prefix = s"${CustodyDeliveryRejectCodes.ReBatchAskFailed}:"
+    reason.take(prefix.length) shouldBe prefix
+    val detail = reason.drop(prefix.length)
+    detail.trim.nonEmpty shouldBe true
+    detail should not be "TimeoutException"
+    detail should not be "AskTimeoutException"
+    detail.contains("timed out") shouldBe true
+  }
+
   private val baseEpochMs: Long = 1798710000000L
   private val codecSettings: PayloadCodecSettings =
     PayloadCodecSettings.create(4096).fold(e => fail(e.toString), identity)
@@ -501,12 +511,11 @@ final class CustodyDeliveryReBatchHardeningSpec
         ReBatchCommitLineageResult.LineageFault(CustodyReBatchRejectCodes.LotIdMutationForbidden)
 
       // Ask timeouts on GetLotSnapshot and RecordTopologyEdge
-      val askFailPrefix = s"${CustodyDeliveryRejectCodes.ReBatchAskFailed}:"
       timeoutGet.set(true)
       exec
         .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(s1), Vector(t1), 10L, 1000L))
         .futureValue match {
-        case ReBatchCommitLineageResult.LineageFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ReBatchCommitLineageResult.LineageFault(r) => assertReBatchTimeoutDetail(r)
         case other => fail(s"Expected LineageFault, got $other")
       }
       timeoutGet.set(false)
@@ -515,13 +524,13 @@ final class CustodyDeliveryReBatchHardeningSpec
       exec
         .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(s1, s2), Vector(t20), 20L, 2000L))
         .futureValue match {
-        case ReBatchCommitLineageResult.LineageFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ReBatchCommitLineageResult.LineageFault(r) => assertReBatchTimeoutDetail(r)
         case other => fail(s"Expected LineageFault, got $other")
       }
       exec
         .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(s20), Vector(t1, t2), 20L, 2000L))
         .futureValue match {
-        case ReBatchCommitLineageResult.LineageFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ReBatchCommitLineageResult.LineageFault(r) => assertReBatchTimeoutDetail(r)
         case other => fail(s"Expected LineageFault, got $other")
       }
     }
@@ -789,7 +798,6 @@ final class CustodyDeliveryReBatchHardeningSpec
       materialized.asScala.toVector.map(_.batch.processBatchId) shouldBe Vector(pbT1, pbT2)
 
       // Runtime failure & timeout branches across lock / consume / snapshot / deposit / unlock
-      val askFailPrefix = s"${CustodyDeliveryRejectCodes.ReBatchAskFailed}:"
       poolMode.set("REJECT_CONSUME")
       mkExec().materializeTargets(baseMatReq).futureValue shouldBe
         ReBatchMaterializeTargetsResult.MaterializeFault("CONSUME_FAIL")
@@ -799,14 +807,13 @@ final class CustodyDeliveryReBatchHardeningSpec
 
       poolMode.set("TIMEOUT_LOCK")
       mkExec().lockSources(ReBatchLockSourcesRequest(rbId, woId, lotId, Vector(src1), 20L, 2000L)).futureValue match {
-        case ReBatchLockSourcesResult.SourceLockFailed(false, r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ReBatchLockSourcesResult.SourceLockFailed(false, r) => assertReBatchTimeoutDetail(r)
         case other => fail(s"Expected SourceLockFailed timeout, got $other")
       }
       Vector("TIMEOUT_CONSUME", "TIMEOUT_SNAP", "TIMEOUT_DEPOSIT").foreach { mode =>
         poolMode.set(mode)
         mkExec().materializeTargets(baseMatReq).futureValue match {
-          case ReBatchMaterializeTargetsResult.MaterializeFault(r) =>
-            r.take(askFailPrefix.length) shouldBe askFailPrefix
+          case ReBatchMaterializeTargetsResult.MaterializeFault(r) => assertReBatchTimeoutDetail(r)
           case other => fail(s"Expected MaterializeFault timeout for $mode, got $other")
         }
       }
@@ -814,7 +821,7 @@ final class CustodyDeliveryReBatchHardeningSpec
       mkExec()
         .compensateLocks(ReBatchCompensateLocksRequest(rbId, woId, lotId, Vector(src1), "timeout-test"))
         .futureValue match {
-        case ReBatchCompensateLocksResult.CompensationFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ReBatchCompensateLocksResult.CompensationFault(r) => assertReBatchTimeoutDetail(r)
         case other => fail(s"Expected CompensationFault timeout, got $other")
       }
     }

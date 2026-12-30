@@ -166,11 +166,13 @@ final class CustodyDeliveryReBatchPrecheckSpec
       val lotViewRef =
         new AtomicReference[LotView](sampleLotView(LotPhase.Active.name, activeBranches = 2L, waitingJoins = 0L))
       val topoEdgeMode = new AtomicReference[String]("OK")
+      val recordedEdges = new CopyOnWriteArrayList[TopologyEdgeRequest]()
       val stubLot = testKit.spawn(Behaviors.receiveMessage[LotCommand] {
         case c: LotCommand.GetLotSnapshot =>
           c.replyTo ! lotViewRef.get()
           Behaviors.same
         case c: LotCommand.RecordTopologyEdgeCommand =>
+          val _ = recordedEdges.add(c.edge)
           topoEdgeMode.get() match {
             case "REJECT" => c.replyTo ! Left(CoreRejectCodes.harmless("TOPO_EDGE_FAIL"))
             case "TIMEOUT" => ()
@@ -322,6 +324,54 @@ final class CustodyDeliveryReBatchPrecheckSpec
       exec
         .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(src1, src2), Vector(tgt1), 20L, 2000L))
         .futureValue shouldBe ReBatchCommitLineageResult.LineageFault("TOPO_EDGE_FAIL")
+
+      // Merge crash-recovery: partial JoinWait (3 active, 1 already waited -> exactly 2 JoinWaits + 1 Join)
+      // and already-waited Join (2 active, 2 already waited -> 0 JoinWaits + 1 Join; plus Join REJECT path)
+      val src3a = src1.copy(itemCount = 5L, amountMinor = 500L)
+      val src3b = src2.copy(itemCount = 5L, amountMinor = 500L)
+      val src3c = ReBatchSourceSpec(
+        poolIdA,
+        CustodySlotId("slot-3"),
+        CustodyEntryId("e-s3"),
+        ProcessBatchId("pb-exec-3"),
+        woId,
+        lotId,
+        10L,
+        1000L
+      )
+      val forkId = ForkId(s"rebatch-fork-${rbId.value}")
+      val br1 = BranchId(s"rebatch-br-${pb1.value}")
+      val br2 = BranchId(s"rebatch-br-${pb2.value}")
+      val br3 = BranchId("rebatch-br-pb-exec-3")
+      val brTgt = BranchId(s"rebatch-br-${tgt1.targetProcessBatchId.value}")
+
+      topoEdgeMode.set("OK")
+      recordedEdges.clear()
+      lotViewRef.set(sampleLotView(LotPhase.Active.name, activeBranches = 3L, waitingJoins = 1L))
+      exec
+        .commitLineage(
+          ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(src3a, src3b, src3c), Vector(tgt1), 20L, 2000L)
+        )
+        .futureValue shouldBe ReBatchCommitLineageResult.LineageCommitted(s"rebatch-lineage:${rbId.value}")
+      val expectedWait3 = TopologyEdgeRequest.JoinWait(forkId, Vector(br1, br2, br3), conservationPreserved = true)
+      val expectedJoin3 =
+        TopologyEdgeRequest.Join(Vector(br1, br2, br3), brTgt, 20L, 2000L, conservationPreserved = true)
+      recordedEdges.asScala.toVector shouldBe Vector(expectedWait3, expectedWait3, expectedJoin3)
+
+      recordedEdges.clear()
+      lotViewRef.set(sampleLotView(LotPhase.Active.name, activeBranches = 2L, waitingJoins = 2L))
+      exec
+        .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(src1, src2), Vector(tgt1), 20L, 2000L))
+        .futureValue shouldBe ReBatchCommitLineageResult.LineageCommitted(s"rebatch-lineage:${rbId.value}")
+      recordedEdges.asScala.toVector shouldBe Vector(
+        TopologyEdgeRequest.Join(Vector(br1, br2), brTgt, 20L, 2000L, conservationPreserved = true)
+      )
+
+      topoEdgeMode.set("REJECT")
+      exec
+        .commitLineage(ReBatchCommitLineageRequest(rbId, woId, lotId, Vector(src1, src2), Vector(tgt1), 20L, 2000L))
+        .futureValue shouldBe ReBatchCommitLineageResult.LineageFault("TOPO_EDGE_FAIL")
+      topoEdgeMode.set("OK")
 
       // 3. materializeTargets: missing/blank token + 5-field validateTargetManifest perturbation + NoVacantSlotAvailable
       val matReq = ReBatchMaterializeTargetsRequest(
@@ -642,12 +692,17 @@ final class CustodyDeliveryReBatchPrecheckSpec
         ReBatchMaterializeTargetsResult.MaterializeFault(CustodyPoolRejectCodes.SlotNotVacant)
       reserveAttempts.asScala.toVector shouldBe Vector(slot1)
 
-      // 4. ReserveSlotCommand ask timeout maps cleanly to ReBatchAskFailed
+      // 4. ReserveSlotCommand ask timeout maps cleanly to ReBatchAskFailed with non-empty timeout detail
       reserveMode.set("TIMEOUT_RESERVE")
       val askFailPrefix = s"${CustodyDeliveryRejectCodes.ReBatchAskFailed}:"
       mkMatExec().materializeTargets(baseMatReq).futureValue match {
         case ReBatchMaterializeTargetsResult.MaterializeFault(r) =>
           r.take(askFailPrefix.length) shouldBe askFailPrefix
+          val detail = r.drop(askFailPrefix.length)
+          detail.trim.nonEmpty shouldBe true
+          detail should not be "TimeoutException"
+          detail should not be "AskTimeoutException"
+          detail.contains("timed out") shouldBe true
         case other => fail(s"Expected MaterializeFault timeout on ReserveSlotCommand, got $other")
       }
     }

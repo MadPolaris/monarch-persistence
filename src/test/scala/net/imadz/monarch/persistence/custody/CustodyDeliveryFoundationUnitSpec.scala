@@ -120,50 +120,23 @@ final class CustodyDeliveryFoundationUnitSpec
       override def classifyTerminal(
           feedback: String,
           input: WholeBatchInput[String]
-      ): Either[RejectCode, Vector[Outcome[String]]] =
-        if (feedback == "BAD_SUM") {
-          Right(
-            Vector(
-              GenericOutcome(
-                OutcomeCategory.Succeeded,
-                input.manifest.itemCount + 1L,
-                input.manifest.totalAmountMinor,
-                feedback
-              )
-            )
-          )
-        } else if (feedback == "EMPTY_OUT") {
-          Right(Vector.empty)
-        } else if (feedback == "OVERFLOW_SUM") {
-          Right(
-            Vector(
-              GenericOutcome(OutcomeCategory.Succeeded, Long.MaxValue, 0L, feedback),
-              GenericOutcome(OutcomeCategory.Succeeded, 1L, 0L, feedback)
-            )
-          )
-        } else if (feedback == "OVERFLOW_AMT") {
-          Right(
-            Vector(
-              GenericOutcome(OutcomeCategory.Succeeded, 1L, Long.MaxValue, feedback),
-              GenericOutcome(OutcomeCategory.Succeeded, 1L, 1L, feedback)
-            )
-          )
-        } else if (feedback == "NEG_AMT") {
-          Right(Vector(GenericOutcome(OutcomeCategory.Succeeded, input.manifest.itemCount, -1L, feedback)))
-        } else if (feedback == "ZERO_ITEMS") {
-          Right(Vector(GenericOutcome(OutcomeCategory.Succeeded, 0L, input.manifest.totalAmountMinor, feedback)))
-        } else {
-          Right(
-            Vector(
-              GenericOutcome(
-                OutcomeCategory.Succeeded,
-                input.manifest.itemCount,
-                input.manifest.totalAmountMinor,
-                feedback
-              )
-            )
-          )
+      ): Either[RejectCode, Vector[Outcome[String]]] = {
+        val m = input.manifest
+        def ok(i: Long, a: Long): Outcome[String] = GenericOutcome(OutcomeCategory.Succeeded, i, a, feedback)
+        feedback match {
+          case "BAD_SUM" => Right(Vector(ok(m.itemCount + 1L, m.totalAmountMinor)))
+          case "EMPTY_OUT" => Right(Vector.empty)
+          case "OVERFLOW_SUM" =>
+            Right(Vector(ok(Long.MaxValue, 0L), ok(Long.MaxValue, 0L), ok(m.itemCount + 2L, m.totalAmountMinor)))
+          case "OVERFLOW_AMT" =>
+            Right(Vector(ok(1L, Long.MaxValue), ok(1L, Long.MaxValue), ok(m.itemCount - 2L, m.totalAmountMinor + 2L)))
+          case "NEG_AMT" =>
+            Right(Vector(ok(5L, m.totalAmountMinor + 5L), ok(m.itemCount - 5L, -5L)))
+          case "ZERO_ITEMS" =>
+            Right(Vector(ok(m.itemCount, m.totalAmountMinor), ok(0L, 0L)))
+          case _ => Right(Vector(ok(m.itemCount, m.totalAmountMinor)))
         }
+      }
       override def onUncertain(reasonCode: String, input: WholeBatchInput[String]): Outcome[String] =
         GenericOutcome(OutcomeCategory.Uncertain, input.manifest.itemCount, input.manifest.totalAmountMinor, reasonCode)
     }

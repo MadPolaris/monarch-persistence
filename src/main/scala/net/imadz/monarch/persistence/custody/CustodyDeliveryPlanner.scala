@@ -343,10 +343,7 @@ private[custody] object CustodyDeliveryPlanner {
       Left(CoreRejectCodes.harmless(CustodyPoolRejectCodes.DuplicateLocation))
     } else {
       val candidates = eligible.map { e =>
-        val affinity = preferredGroupKey match {
-          case Some(g) => e.batch.groupKey == g
-          case None => false
-        }
+        val affinity = preferredGroupKey.contains(e.batch.groupKey)
         BatchDispatchCandidate(
           processBatchId = e.batch.processBatchId,
           itemCount = e.batch.input.manifest.itemCount,

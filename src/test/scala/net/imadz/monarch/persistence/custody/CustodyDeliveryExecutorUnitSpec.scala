@@ -108,16 +108,32 @@ final class CustodyDeliveryExecutorUnitSpec
           feedback: String,
           input: WholeBatchInput[String]
       ): Either[RejectCode, Vector[Outcome[String]]] =
-        Right(
-          Vector(
-            GenericOutcome(
-              OutcomeCategory.Succeeded,
-              input.manifest.itemCount,
-              input.manifest.totalAmountMinor,
-              feedback
+        if (feedback == "EXACT_MAX_ITEMS") {
+          Right(
+            Vector(
+              GenericOutcome(OutcomeCategory.Succeeded, Long.MaxValue - 1L, 500L, feedback),
+              GenericOutcome(OutcomeCategory.Succeeded, 1L, 500L, feedback)
             )
           )
-        )
+        } else if (feedback == "EXACT_MAX_AMT") {
+          Right(
+            Vector(
+              GenericOutcome(OutcomeCategory.Succeeded, 5L, Long.MaxValue - 1L, feedback),
+              GenericOutcome(OutcomeCategory.Succeeded, 5L, 1L, feedback)
+            )
+          )
+        } else {
+          Right(
+            Vector(
+              GenericOutcome(
+                OutcomeCategory.Succeeded,
+                input.manifest.itemCount,
+                input.manifest.totalAmountMinor,
+                feedback
+              )
+            )
+          )
+        }
       override def onUncertain(reasonCode: String, input: WholeBatchInput[String]): Outcome[String] =
         GenericOutcome(OutcomeCategory.Uncertain, input.manifest.itemCount, input.manifest.totalAmountMinor, reasonCode)
     }
@@ -260,7 +276,8 @@ final class CustodyDeliveryExecutorUnitSpec
       reg.validateReworkTransition(nodeB, nodeA, Set(nodeA), hA2) shouldBe
         Left(CoreRejectCodes.harmless(CoreRejectCodes.RouteReworkForbiddenOnIrreversibleNode))
 
-      // (true, true): reversible nodeB -> visited reversible nodeC -> ALLOW
+      // (true, true): reversible nodeB -> visited reversible nodeC -> ALLOW (incl. first rework prevVisits == 0)
+      reg.validateReworkTransition(nodeB, nodeC, Set(nodeC), HistorySummary()) shouldBe Right(Some(1))
       val hC2 =
         HistorySummary(Map(nodeC -> NodeSummary(2, OutcomeCategory.Succeeded, 10L, 0L, 0L, baseEpochMs, baseEpochMs)))
       reg.validateReworkTransition(nodeB, nodeC, Set(nodeC), hC2) shouldBe Right(Some(3))
@@ -278,6 +295,57 @@ final class CustodyDeliveryExecutorUnitSpec
         HistorySummary(Map(nodeC -> NodeSummary(-5, OutcomeCategory.Succeeded, 10L, 0L, 0L, baseEpochMs, baseEpochMs)))
       reg.validateReworkTransition(nodeB, nodeC, Set(nodeC), hNeg) shouldBe
         Left(CoreRejectCodes.harmless(StepRouteRejectCodes.InvalidHistorySummary))
+
+      // Valid lower boundaries (itemCount = 1L, totalAmountMinor = 0L) & exact Long.MaxValue conservation sums
+      val minInput = sampleInput(pb1, 1L, 0L)
+      val minEnv = HostFeedbackEnvelope(
+        FeedbackId("fb-min-1"),
+        eqA,
+        areaA,
+        EquipmentAreaBatchId("eab-min-1"),
+        pb1,
+        woId,
+        lotId,
+        nodeA,
+        1L,
+        HostCompletionKind.TerminalReport,
+        rawFeedback = Some(fb.encode("OK_MIN").fold(e => fail(e.toString), identity)),
+        uncertainReason = None,
+        completedAtMillis = baseEpochMs
+      )
+      reg.classifyEnvelope(minEnv, minInput) shouldBe Right(
+        ClassifiedFeedback.ConservedOutcomes(
+          Vector(GenericOutcome(OutcomeCategory.Succeeded, 1L, 0L, "OK_MIN")),
+          isDecisionPoint = true
+        )
+      )
+      val maxItemsFb = fb.encode("EXACT_MAX_ITEMS").fold(e => fail(e.toString), identity)
+      reg.classifyEnvelope(minEnv.copy(rawFeedback = Some(maxItemsFb)), sampleInput(pb1, Long.MaxValue, 1000L)) shouldBe
+        Right(
+          ClassifiedFeedback.ConservedOutcomes(
+            Vector(
+              GenericOutcome(OutcomeCategory.Succeeded, Long.MaxValue - 1L, 500L, "EXACT_MAX_ITEMS"),
+              GenericOutcome(OutcomeCategory.Succeeded, 1L, 500L, "EXACT_MAX_ITEMS")
+            ),
+            isDecisionPoint = true
+          )
+        )
+      val maxAmtFb = fb.encode("EXACT_MAX_AMT").fold(e => fail(e.toString), identity)
+      reg.classifyEnvelope(minEnv.copy(rawFeedback = Some(maxAmtFb)), sampleInput(pb1, 10L, Long.MaxValue)) shouldBe
+        Right(
+          ClassifiedFeedback.ConservedOutcomes(
+            Vector(
+              GenericOutcome(OutcomeCategory.Succeeded, 5L, Long.MaxValue - 1L, "EXACT_MAX_AMT"),
+              GenericOutcome(OutcomeCategory.Succeeded, 5L, 1L, "EXACT_MAX_AMT")
+            ),
+            isDecisionPoint = true
+          )
+        )
+      val minBatch = ProcessBatch[WholeBatchInput[String], String](pb1, woId, origId, lotId, areaB, minInput)
+      val matMin =
+        reg.materializeDispatch(SealedDispatch(nodeB, areaB, minBatch, inB)).fold(e => fail(e.toString), identity)
+      matMin.input.manifest.itemCount shouldBe 1L
+      matMin.input.manifest.totalAmountMinor shouldBe 0L
     }
   }
 
@@ -303,6 +371,10 @@ final class CustodyDeliveryExecutorUnitSpec
         pendingFanoutHosts = Set.empty
       )
       CustodyDeliveryPlanner.canDirectAdmit(openMgr, 30L, 400L) shouldBe true
+      // Valid empty area (usedItems = 0, usedBytes = 0) + exact maxBatchItems & exact remaining headroom
+      val emptyMgr = openMgr.copy(usedItems = 0L, usedBytes = 0L, queuedItems = 0L, inFlightItems = 0L, queuedCount = 0)
+      CustodyDeliveryPlanner.precheckManagerAdmission(emptyMgr, 50L, 500L) shouldBe Right(())
+      CustodyDeliveryPlanner.precheckManagerAdmission(openMgr.copy(usedItems = 50L), 50L, 400L) shouldBe Right(())
       CustodyDeliveryPlanner.canDirectAdmit(
         openMgr.copy(admissionMode = AreaAdmissionMode.ExcludedAwaitingSync),
         10L,
@@ -415,6 +487,85 @@ final class CustodyDeliveryExecutorUnitSpec
         10L,
         excludeSlotIds = Set(slot1)
       ) shouldBe Some((CustodySlotId("slot-2"), part1))
+
+      // rankStagedEntriesForArea: context-affinity tie-breaker (Some vs None) & nowMillis == 0L lower boundary
+      val pbAlpha = ProcessBatchId("pb-aff-alpha")
+      val pbBeta = ProcessBatchId("pb-aff-beta")
+      val ctxAlpha = ActiveBatchContext(
+        woId,
+        origId,
+        lotId,
+        pbAlpha,
+        nodeA,
+        areaA,
+        ExecutionTokenId("et-aff-1"),
+        sampleInput(pbAlpha, 5L, 0L),
+        64L,
+        GroupKey("g-alpha"),
+        5L,
+        None
+      )
+      val ctxBeta = ctxAlpha.copy(
+        processBatchId = pbBeta,
+        input = sampleInput(pbBeta, 5L, 0L),
+        groupKey = GroupKey("g-beta")
+      )
+      val affEntries = Vector(
+        StagedCustodyEntry(
+          poolIdA,
+          slot1,
+          part1,
+          CustodyEntryId("e-aff-a"),
+          CustodyKey("k-aff-a"),
+          ctxAlpha,
+          nodeB,
+          areaB,
+          0L,
+          StagedCustodyPurpose.BufferedForArea
+        ),
+        StagedCustodyEntry(
+          poolIdA,
+          CustodySlotId("slot-2"),
+          part1,
+          CustodyEntryId("e-aff-b"),
+          CustodyKey("k-aff-b"),
+          ctxBeta,
+          nodeB,
+          areaB,
+          0L,
+          StagedCustodyPurpose.BufferedForArea
+        )
+      )
+      CustodyDeliveryPlanner
+        .rankStagedEntriesForArea(affEntries, areaB, Some(GroupKey("g-beta")), 0L)
+        .fold(e => fail(e.toString), _.map(_.batch.processBatchId)) shouldBe Vector(pbBeta, pbAlpha)
+      CustodyDeliveryPlanner
+        .rankStagedEntriesForArea(affEntries, areaB, None, 0L)
+        .fold(e => fail(e.toString), _.map(_.batch.processBatchId)) shouldBe Vector(pbAlpha, pbBeta)
+
+      // validateReBatchSourceTotals / validateReBatchTargetTotals: 0L amount, -1L expectedAmount, exact Long.MaxValue
+      val srcZeroA = ReBatchSourceSpec(poolIdA, slot1, CustodyEntryId("e-z1"), pb1, woId, lotId, 10L, 0L)
+      val tgtZeroA = ReBatchTargetSpec(poolIdA, ProcessBatchId("pb-zt1"), woId, lotId, 10L, 0L)
+      CustodyDeliveryPlanner.validateReBatchSourceTotals(Vector(srcZeroA), 10L, 0L) shouldBe Right(())
+      CustodyDeliveryPlanner.validateReBatchTargetTotals(Vector(tgtZeroA), 10L, 0L) shouldBe Right(())
+      CustodyDeliveryPlanner.validateReBatchSourceTotals(Vector(srcZeroA), 10L, -1L) shouldBe
+        Left(CoreRejectCodes.harmless(CustodyReBatchRejectCodes.NegativeAmount))
+      val srcMaxA = srcZeroA.copy(itemCount = Long.MaxValue - 1L, amountMinor = Long.MaxValue - 1L)
+      val srcMaxB = ReBatchSourceSpec(
+        poolIdA,
+        CustodySlotId("slot-2"),
+        CustodyEntryId("e-z2"),
+        ProcessBatchId("pb-z2"),
+        woId,
+        lotId,
+        1L,
+        1L
+      )
+      CustodyDeliveryPlanner.validateReBatchSourceTotals(
+        Vector(srcMaxA, srcMaxB),
+        Long.MaxValue,
+        Long.MaxValue
+      ) shouldBe Right(())
     }
   }
 
@@ -981,22 +1132,41 @@ final class CustodyDeliveryExecutorUnitSpec
       capReg.priorityTier shouldBe 0L
       capReg.deadlineMillis shouldBe Some(0L)
 
+      // Valid lower boundaries: itemCount = 1L, amountMinor = 0L, byteSize = 1L
+      val minReg = AreaBatchRegistration(
+        ProcessBatch[WholeBatchInput[String], String](pb1, woId, origId, lotId, areaB, sampleInput(pb1, 1L, 0L)),
+        1L,
+        GroupKey("g1")
+      )
+      poolExec.updateDestination(areaDst.copy(registration = minReg))
+      poolExec.deposit(areaDepReq.copy(itemCount = 1L, amountMinor = 0L)).futureValue shouldBe
+        ConveyanceDepositResult.DepositConfirmed(s"area-intake:${areaB.value}:${pb1.value}")
+      poolExec.updateDestination(areaDst)
+
       mode.set("TIMEOUT")
       val askFailPrefix = s"${CustodyDeliveryRejectCodes.ConveyanceAskFailed}:"
+      def assertAskTimeoutDetail(reason: String): Unit = {
+        reason.take(askFailPrefix.length) shouldBe askFailPrefix
+        val detail = reason.drop(askFailPrefix.length)
+        detail.trim.nonEmpty shouldBe true
+        detail should not be "TimeoutException"
+        detail should not be "AskTimeoutException"
+        detail.contains("timed out") shouldBe true
+      }
       hostExec.acquire(acqReq).futureValue match {
-        case ConveyanceAcquireResult.AcquireFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ConveyanceAcquireResult.AcquireFault(r) => assertAskTimeoutDetail(r)
         case other => fail(s"Expected AcquireFault, got $other")
       }
       hostExec.deposit(depReq).futureValue match {
-        case ConveyanceDepositResult.DepositFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ConveyanceDepositResult.DepositFault(r) => assertAskTimeoutDetail(r)
         case other => fail(s"Expected DepositFault, got $other")
       }
       poolExec.acquire(poolAcqReq).futureValue match {
-        case ConveyanceAcquireResult.AcquireFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ConveyanceAcquireResult.AcquireFault(r) => assertAskTimeoutDetail(r)
         case other => fail(s"Expected AcquireFault, got $other")
       }
       poolExec.deposit(areaDepReq).futureValue match {
-        case ConveyanceDepositResult.DepositFault(r) => r.take(askFailPrefix.length) shouldBe askFailPrefix
+        case ConveyanceDepositResult.DepositFault(r) => assertAskTimeoutDetail(r)
         case other => fail(s"Expected DepositFault, got $other")
       }
     }
