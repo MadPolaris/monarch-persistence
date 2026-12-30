@@ -56,6 +56,9 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
   "HYGIENE_DUPLICATE_TIMER_MATH",
   "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
+  "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST",
+  "HYGIENE_RAW_CUSTODY_CODEC_FORMAT",
+  "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
 ]);
 
 const RULES = [
@@ -84,6 +87,9 @@ const RULES = [
   "HYGIENE_REDUNDANT_FINITE_DURATION_UPPER_BOUND",
   "HYGIENE_DUPLICATE_TIMER_MATH",
   "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
+  "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST",
+  "HYGIENE_RAW_CUSTODY_CODEC_FORMAT",
+  "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -223,6 +229,9 @@ const DUPLICATE_TIMER_MATH_RE =
   /\bdef\s+(?:safeDeadlineMillis|safeRemainingDelayMillis|safeDelayMillis)\s*\(/;
 const WEAK_ASSERTION_CLASS_TAG_RE =
   /\.getClass\.getSimpleName\b|\.getClass\.getName\b|\.productPrefix\b|\.isInstanceOf\s*\[/;
+const RAW_CUSTODY_CODEC_FORMAT_RE =
+  /\bimplicit\s+val\s+[A-Za-z0-9_]+\s*:\s*O?Format\s*\[\s*(?:CustodyPartitionRow|CustodyEntryRow|CustodyPoolView|DeliveryTransferView|CustodyReBatchView|SpatialConservationSummary)\s*\]\s*=\s*Json\.format\s*\[/;
+const POLL_SWALLOWED_STORE_ERR_RE = /\.fold\s*\(\s*_\s*=>\s*false\s*,/;
 
 function scanFile(filePath, repoRoot) {
   const rel = path.relative(repoRoot, filePath).replace(/\\/g, "/");
@@ -432,6 +441,16 @@ function scanFile(filePath, repoRoot) {
         line: lineNo,
         rule: "HYGIENE_DUPLICATE_TIMER_MATH",
         excerpt: `${raw.trim().slice(0, 100)} (reuse CustodyTimerMath single source per R-36)`,
+      });
+    }
+
+    // R-38 (ZERO TOLERANCE): persisted Wave 2b4 custody/spatial JSON codecs MUST NOT use bare unvalidated Json.format[...]
+    if (isReadSideFile && isJsonCodecFile && RAW_CUSTODY_CODEC_FORMAT_RE.test(trimmed)) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_RAW_CUSTODY_CODEC_FORMAT",
+        excerpt: `${raw.trim().slice(0, 100)} (wrap with fail-closed validation filter per R-34/R-38)`,
       });
     }
 
@@ -664,6 +683,28 @@ function main() {
       }
     }
   }
+  // R-38 (ZERO TOLERANCE): every `val` constant in ReadSideMessages.scala MUST have >= 1 reference outside ReadSideMessages.scala
+  for (const [rel, src] of fileTexts.entries()) {
+    if (!rel.endsWith("/ReadSideMessages.scala") && rel !== "ReadSideMessages.scala") continue;
+    const otherMainText = Array.from(fileTexts.entries())
+      .filter(([otherRel]) => otherRel !== rel)
+      .map(([, otherSrc]) => otherSrc)
+      .join("\n");
+    const lines = src.split(/\r?\n/);
+    lines.forEach((ln, idx) => {
+      for (const vm of ln.matchAll(/(?:^|[{;]\s*)val\s+([A-Za-z0-9_]+)\s*:/g)) {
+        const constName = vm[1];
+        if (!new RegExp(`\\b${constName}\\b`).test(otherMainText)) {
+          allFindings.push({
+            file: rel,
+            line: idx + 1,
+            rule: "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST",
+            excerpt: `ReadSideMessages.${constName} has 0 production references (remove or wire per R-32/R-38)`,
+          });
+        }
+      }
+    });
+  }
   for (const dl of deleteLocations) {
     if (forUpdateTables.has(dl.table) && dl.table !== "monarch_rs_projection_meta") {
       allFindings.push({
@@ -707,6 +748,14 @@ function main() {
               line: idx + 1,
               rule: "HYGIENE_WEAK_ASSERTION_CLASS_TAG",
               excerpt: `${tLines[idx].trim().slice(0, 100)} (assert exact ADT case class/fields instead of class-tag reflection per R-36)`,
+            });
+          }
+          if (rel.includes("ReadSideSpatial") && POLL_SWALLOWED_STORE_ERR_RE.test(codeWithoutStrings)) {
+            allFindings.push({
+              file: rel,
+              line: idx + 1,
+              rule: "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
+              excerpt: `${tLines[idx].trim().slice(0, 100)} (fail fast on Left store/codec errors inside pollUntil per R-38)`,
             });
           }
         }

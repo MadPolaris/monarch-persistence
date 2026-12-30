@@ -634,7 +634,31 @@ results.push(
       null
     )
   );
+  results.push(
+    runTestWeakProbe(
+      "probe-R38-poll-swallowed-store-error-rejected",
+      "test/readside/ReadSideSpatialPollSpec.scala",
+      `package demo\nclass ReadSideSpatialPollSpec { def ok(e: Either[String, Boolean]): Boolean = e.fold(_ => false, identity) }\n`,
+      "HYGIENE_POLL_SWALLOWED_STORE_ERROR"
+    )
+  );
 }
+results.push(
+  runHygieneProbe(
+    "probe-R38-raw-custody-codec-format-rejected",
+    "src/readside/ReadSideJsonCodecs.scala",
+    `package demo\nobject ReadSideJsonCodecs { implicit val custodyPartitionRowFormat: OFormat[CustodyPartitionRow] = Json.format[CustodyPartitionRow] }\n`,
+    "HYGIENE_RAW_CUSTODY_CODEC_FORMAT"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R38-unused-readside-message-const-rejected",
+    "src/readside/ReadSideMessages.scala",
+    `package demo\nobject ReadSideMessages { val MsgUnusedDeadConst: String = "dead" }\n`,
+    "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST"
+  )
+);
 
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {
