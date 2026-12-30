@@ -310,7 +310,9 @@
           "human_gate": false,
           "gates": [
             "npm --prefix monitor-ui run typecheck",
-            "npm --prefix monitor-ui run test -- {slice_spec}"
+            "npm --prefix monitor-ui run test",
+            "npm --prefix monitor-ui run lint",
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*MonitorUi*Spec\""
           ]
         },
         "harden": {
@@ -327,10 +329,14 @@
           "reviewer_model": "gemini-4-neon-high",
           "max_retries": 3,
           "gate_timeout_sec": 900,
-          "human_gate": true,
+          "human_gate": false,
+          "pre_gate_baseline": true,
           "gates": [
+            "npm --prefix monitor-ui run build",
             "npm --prefix monitor-ui run lint",
-            "npm --prefix monitor-ui run test:e2e -- --grep {slice_spec}"
+            "npm --prefix monitor-ui run test",
+            "npm --prefix monitor-ui run test:e2e",
+            "./scripts/monarch-persistence-gate.sh --tier1 \"*MonitorUi*Spec\""
           ]
         }
       }

@@ -348,7 +348,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     "human_gate": False,
                     "gates": [
                         "npm --prefix monitor-ui run typecheck",
-                        "npm --prefix monitor-ui run test -- {slice_spec}",
+                        "npm --prefix monitor-ui run test",
+                        "npm --prefix monitor-ui run lint",
+                        "./scripts/monarch-persistence-gate.sh --tier1 \"*MonitorUi*Spec\"",
                     ],
                 },
                 "harden": {
@@ -362,10 +364,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     "reviewer_model": "gemini-4-neon-high",
                     "max_retries": 3,
                     "gate_timeout_sec": 900,
-                    "human_gate": True,
+                    "human_gate": False,
+                    "pre_gate_baseline": True,
                     "gates": [
+                        "npm --prefix monitor-ui run build",
                         "npm --prefix monitor-ui run lint",
-                        "npm --prefix monitor-ui run test:e2e -- --grep {slice_spec}",
+                        "npm --prefix monitor-ui run test",
+                        "npm --prefix monitor-ui run test:e2e",
+                        "./scripts/monarch-persistence-gate.sh --tier1 \"*MonitorUi*Spec\"",
                     ],
                 },
             },
