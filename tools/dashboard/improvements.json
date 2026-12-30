@@ -358,5 +358,53 @@
     "fix": "在 .pipeline/prompts/code_reviewer.md 与 monarch_pipeline.py 为 attempt>=2 复审启用增量核验模式(聚焦 Att1 Findings 清单与 Att1->Att2 增量 diff，免重读已 PASS 的未改动大文件)，并对 0-finding harden 环节试点低成本路由阶梯",
     "expect": "cost(tok/rule)↓（复审 token 下降 40%-50%，审查总占比由 52.6% 降至 <=38%），同时保持 yield >= 50%",
     "after": "W2b4-04"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "specifier",
+    "problem": "回填 W2b4-04 specifier 改进未兑现且暴露切片超载：W2b4-05 跳过 specify 仅靠 1 份既有 I-11 EARS 却单批捆绑 55 文件(+12,769 LOC、34 事件、1,545 变异体)，致 code 阶段 5 次 REJECT 共 23 项缺陷(approve 率由 50.0% 跌至 16.7%)、3 次 worker rc=124 超时与 ~8.9h 总耗时",
+    "fix": "在 ../.agents/skills/ub-mode-workflow/SKILL.md 与 AGENTS.md 确立三维切片预算上限(<=10 TCK 且 <=12 生产文件 / <=600 预估变异体，事件扇入 >15 的 ReadSide Glue 拆为纯 Fold+I-11 与 PG16/HTTP 双子切片)，并在 scripts/verify-p0-contract.mjs 强制新增事件/查询面补齐增量规约与审计校验登记(R-39)",
+    "expect": "yield(code reviewer approve率)↑（由 16.7% 恢复至 >=50%），cycle(min/rule)↓（--tier2 由 42-47m 降至 <=15m），worker rc=124 超时率归零",
+    "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "gate",
+    "problem": "回填 W2b4-04 门禁硬化：--tier1 维持 100%(5/5, 均 4.92m)、Scoverage OOM 归零(4/4 --tier2) 且 R-35 单文件底线拦截 3 处低击杀文件(66.7%-72.2%)已兑现；新暴露 W2b4-05 code 5 轮 REJECT 中 Option.forall 放行(SpatialConservationHelper)、JDBC 可空列写空串 \"\"、热查询全表 loadState() 逃逸 Tier-0，且期中新增的 R-38 两个传感器范围过窄(仅硬编码 6 类型与 ReadSideSpatial 文件名)",
+    "fix": "在 scripts/scala-hygiene-gate.mjs 与 scripts/verify-scala-checks-probes.mjs 泛化 R-38 传感器至全量 *View/*Row 编解码与全仓 *Spec.scala，并新增零容忍规则 HYGIENE_FAIL_OPEN_OPTION_FORALL、HYGIENE_JDBC_OPTION_EMPTY_STRING 与 HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE，登记 R-39",
+    "expect": "yield(code reviewer approve率)↑，将 ReadSide 边界与 fail-open code-defect 前置至 <1s Tier-0 拦截，cost(tok/rule)↓",
+    "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "gate",
+    "problem": "W2b4-05 harden Att2 通过 --tier2(总击杀率 93.66%、单文件 94.38%-99.30%)后仍因 SpatialConservationHelper#39 与 SpatialPoolStructuralChecks#10/#11 等 4 项非等价 && -> || 存活变异被 harden reviewer REJECT(approve 率由 100% 降至 50.0%)，触发额外 42.6m --tier2 重跑与 467k tok 返工",
+    "fix": "在 scripts/scala-mutation-gate.mjs 将 *Validator/*Checks/Spatial* 中的存活 BOOLEAN_CONNECTOR(&& -> ||) 标为 [HIGH_RISK_NON_EQUIVALENT] 并在 --tier2 启用 --max-high-risk-survived 0，同时在 ../metarch-truthsrc/lib/ears/ 与 ../.agents/skills/ub-mode-workflow/SKILL.md 增加多子句自洽隔离负向探针规范(R-39)",
+    "expect": "yield(harden reviewer approve率)↑（恢复至 >=85%），消除单维溢出与双上限遮蔽变异引发的二次 --tier2 浪费，cycle(min/rule)↓",
+    "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "pipeline",
+    "problem": "回填 W2b4-04 pipeline 改进未兑现：W2b4-05 复发 3 次 worker rc=124 超时(code Att1 25m + harden Att1/2 各 30m, 浪耗 85.1m)，harden 成功 worker 均耗仍达 17.3m(未达 <=5m 目标)，且 pre_gate_baseline 在 crap_scoverage_gate 提前退出致 3 个单文件变异底线延迟 4h 才暴露、code Run2 Att2 在 844.1s 遇中段 rc=3 未自动续跑并触发重复 297.6s --tier1",
+    "fix": "在 scripts/monarch-persistence-gate.sh 增加 --diagnostic-baseline 在测试绿灯时一并输出覆盖缺口与变异底线清单，在 monarch_pipeline.py 为 harden worker 注入精确存活变异命令、增加门禁同 diff 缓存与中段 rc=3 续跑，并在 .pipeline/prompts/harden.md 硬禁 worker 内跑全量 --tier2",
+    "expect": "cycle(min/rule)↓（harden worker 压至 <=6m、消除 60m+ 超时与 4h 延迟发现），端到端无人值守率↑",
+    "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "reviewer",
+    "problem": "回填 W2b4-04 审查优化未兑现：W2b4-05 可见审查 token 占比由 52.6% 反升至 63.5%(3.07M/4.84M tok)，且 code Run5 Att2 仅复审 2 项缺陷仍耗 421.5k tok(仅较首审降 10.8%)、harden Att3 复审 4 项 test-gap 仍耗 313.5k tok(仅降 7.2%)，远未达复审降 40%-50% 目标",
+    "fix": "在 monarch_pipeline.py 与 .pipeline/prompts/code_reviewer.md、harden_reviewer.md 实装 attempt>=2 增量复审上下文裁剪(仅注入前轮 Findings 与前次提交到 HEAD 的增量 diff，禁止重读未改动的 PASS 大文件)",
+    "expect": "cost(tok/rule)↓（复审单次 token 下降 40%-50%，审查总占比压至 <=40%），同时保持 yield 稳定",
+    "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "ledger",
+    "problem": "回填 W2b4-04 ledger 修复部分未兑现：gate/worker/reviewer 的 run_id 对齐已 100% 兑现，但全部 6 次 reviewer REJECT 在 Feedback Ledger 仍被截断为 3,000 字符并保留覆盖表头致中段 Findings 丢失，slices.json 的 round_feedback_count 仍停在 0(实际 10 条)，且 Ring 5 审计遥测 20k 尾部截断丢失 code Run1 前半程 token 账单",
+    "fix": "在 monarch_pipeline.py 实装结构化 Finding 段落提取(剥离覆盖表与矩阵摘要、保留全部 Findings 至 10,000 字符)、修复 round_feedback_count 持久化累加，并在 Ring 5 提示注入前预聚合全轮 stage/phase token 与耗时汇总表",
+    "expect": "Ring 5 缺陷原文与全轮指标覆盖率达 100%，自动化复盘与看板统计零失真",
+    "after": "W2b4-05"
   }
 ]

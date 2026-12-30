@@ -1711,7 +1711,7 @@
       "harden"
     ],
     "title": "Slice 5 [Glue 2 · ReadSide & I-11] Direct Write-ADT Projection for CustodyPool/DeliveryTransfer/CustodyReBatch, Real-Time I-11 Spatial Conservation Halt, PG16 DDL, REST/SSE & UX-1/Queued-Time",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-04"
     ],
@@ -1754,17 +1754,85 @@
       "src/test/scala/net/imadz/monarch/persistence/readside/PostgresJdbcProjectionSpec.scala"
     ],
     "ears_focus": "Glue all 34 new write-side CustodyPool/DeliveryTransfer/CustodyReBatch Event ADTs directly into ReadSideFold & Akka Projection JDBC single-slot PostgreSQL 16 (zero mirror event layer per R-22, single-pass DDL & store); materialize CustodyPoolView & DeliveryTransferView, enforce real-time fail-closed I-11 spatial conservation (exact active location count == 1, dual items+amountMinor parity with WorkOrder CONWIP, Fork side-branch exclusion, pool/partition dual-cap checks), repay UX-1 (EquipmentUnitRow activeWorkOrderId/activeLotId/activeItemCount) and AreaQueuedBatchRow.registeredAtMillis, expose on /monitor/snapshot, /monitor/custody, /monitor/transfers & SSE patches, and wire ReadSideProjectionValidateSpatialConservationEarsContractSpec (all 10/10 ReadSide TCKs wired).",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "a055fcc",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-05_ring5_attribution.md",
+    "round_feedback_count": 10,
+    "last_commit": "e75c717",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-30T08:16:10.461418+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 R-39 Tier-0 sensors (Option.forall, JDBC empty string, hot-query loadState, generalized poll check) + lossless mutation gate short-circuit (db510ce) landed; 55/55 probes PASS"
+      }
+    ],
+    "worker_sessions": {
+      "code": "78b7df1d-285d-4704-9357-5c4e6228f19b",
+      "harden": "f02721b4-4422-4d28-b4a1-58dc49610bfd"
+    },
+    "worker_session_usage": {
+      "dbe3577f-f2fc-401b-b376-52ee7bb9ce28": {
+        "input_tokens": 234882,
+        "output_tokens": 48369,
+        "thinking_tokens": 22649,
+        "cache_read_tokens": 4635154,
+        "total_tokens": 283251
+      },
+      "78b7df1d-285d-4704-9357-5c4e6228f19b": {
+        "input_tokens": 128610,
+        "output_tokens": 13383,
+        "thinking_tokens": 5509,
+        "cache_read_tokens": 1748996,
+        "total_tokens": 141993
+      },
+      "1ba5651a-90f3-4e36-9fa8-9a4ff018cab4": {
+        "input_tokens": 389915,
+        "output_tokens": 83168,
+        "thinking_tokens": 20238,
+        "cache_read_tokens": 11932649,
+        "total_tokens": 473083
+      },
+      "a369ba80-de6a-4ac0-affd-c1ffed7e00e9": {
+        "input_tokens": 227166,
+        "output_tokens": 25401,
+        "thinking_tokens": 12768,
+        "cache_read_tokens": 6691420,
+        "total_tokens": 252567
+      },
+      "b17532b0-d686-47e1-9ed8-3f67c5d838a1": {
+        "input_tokens": 121969,
+        "output_tokens": 14867,
+        "thinking_tokens": 9496,
+        "cache_read_tokens": 1647269,
+        "total_tokens": 136836
+      },
+      "1a40bcb1-0516-47b6-8a17-0962b0765783": {
+        "input_tokens": 290654,
+        "output_tokens": 35950,
+        "thinking_tokens": 20486,
+        "cache_read_tokens": 3968196,
+        "total_tokens": 326604
+      },
+      "f02721b4-4422-4d28-b4a1-58dc49610bfd": {
+        "input_tokens": 135999,
+        "output_tokens": 17294,
+        "thinking_tokens": 8736,
+        "cache_read_tokens": 2131145,
+        "total_tokens": 153293
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
   },
   {
     "id": "W2b4-06",

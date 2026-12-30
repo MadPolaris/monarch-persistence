@@ -659,6 +659,30 @@ results.push(
     "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST"
   )
 );
+results.push(
+  runHygieneProbe(
+    "probe-R39-fail-open-option-forall-rejected",
+    "src/readside/DemoSpatialHelper.scala",
+    `package demo\nobject DemoSpatialHelper { def ok(wo: Option[String], exp: String): Boolean = wo.forall(_ == exp); def bad(m: { def workOrderId: Option[String] }, exp: String): Boolean = m.workOrderId.forall(_ == exp) }\n`,
+    "HYGIENE_FAIL_OPEN_OPTION_FORALL"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R39-jdbc-option-empty-string-rejected",
+    "src/readside/JdbcCustodyReadSideSchema.scala",
+    `package demo\nobject JdbcCustodyReadSideSchema { def bind(ps: { def setString(i: Int, v: String): Unit }, area: Option[String]): Unit = ps.setString(1, area.getOrElse("")) }\n`,
+    "HYGIENE_JDBC_OPTION_EMPTY_STRING"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R39-hot-query-full-load-state-rejected",
+    "src/readside/ReadSideQueryHandler.scala",
+    `package demo\nobject ReadSideQueryHandler { def snap(store: { def loadState(): Int }): Int = store.loadState() }\n`,
+    "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE"
+  )
+);
 
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

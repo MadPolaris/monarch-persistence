@@ -59,6 +59,9 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST",
   "HYGIENE_RAW_CUSTODY_CODEC_FORMAT",
   "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
+  "HYGIENE_FAIL_OPEN_OPTION_FORALL",
+  "HYGIENE_JDBC_OPTION_EMPTY_STRING",
+  "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
 ]);
 
 const RULES = [
@@ -90,6 +93,9 @@ const RULES = [
   "HYGIENE_UNUSED_READSIDE_MESSAGE_CONST",
   "HYGIENE_RAW_CUSTODY_CODEC_FORMAT",
   "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
+  "HYGIENE_FAIL_OPEN_OPTION_FORALL",
+  "HYGIENE_JDBC_OPTION_EMPTY_STRING",
+  "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -558,6 +564,47 @@ function scanFile(filePath, repoRoot) {
       });
     }
 
+    // R-39 (ZERO TOLERANCE): fail-open Option.forall on identity/expiry fields in validators/helpers/checks
+    if (
+      /(?:Validator|Helper|Checks)\.scala$/.test(rel) &&
+      /\.(?:workOrderId|lotId|processBatchId|areaId|equipmentId|reservationExpiresAtMillis|expiresAtMillis)\s*\.forall\s*\(/.test(
+        codeWithoutStrings
+      )
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_FAIL_OPEN_OPTION_FORALL",
+        excerpt: `${raw.trim().slice(0, 100)} (use .contains(...) or explicit Option match instead of fail-open .forall per R-39)`,
+      });
+    }
+
+    // R-39 (ZERO TOLERANCE): JDBC schema writing Option.getOrElse("") instead of SQL NULL (SqlParam.OptStr / setNull)
+    if (
+      /Jdbc[A-Za-z0-9_]*Schema\.scala$/.test(rel) &&
+      /\bsetString\s*\([^)]*\.getOrElse\s*\(\s*""\s*\)/.test(raw)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_JDBC_OPTION_EMPTY_STRING",
+        excerpt: `${raw.trim().slice(0, 100)} (bind nullable Option columns with SQL NULL / SqlParam.OptStr per R-39)`,
+      });
+    }
+
+    // R-39 (ZERO TOLERANCE): hot ReadSideQueryHandler calling full-timeline store.loadState()
+    if (
+      /ReadSideQueryHandler\.scala$/.test(rel) &&
+      /\bstore\.loadState\s*\(\s*\)/.test(codeWithoutStrings)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
+        excerpt: `${raw.trim().slice(0, 100)} (use targeted store query / loadStateWithoutTimeline on hot read paths per R-39)`,
+      });
+    }
+
     const isConstantVal = CONSTANT_DEF_RE.test(trimmed);
 
     // Rule 21: inline string literal in Left(...) / CoreRejectCodes.harmless("...") / RejectCode(..., "...")
@@ -750,12 +797,18 @@ function main() {
               excerpt: `${tLines[idx].trim().slice(0, 100)} (assert exact ADT case class/fields instead of class-tag reflection per R-36)`,
             });
           }
-          if (rel.includes("ReadSideSpatial") && POLL_SWALLOWED_STORE_ERR_RE.test(codeWithoutStrings)) {
+          const isGrandfatheredPollSpec =
+            rel.endsWith("/Wave2b2ReadSideProbesSpec.scala") ||
+            rel.endsWith("/LotEntityAxiomPropertySpec.scala") ||
+            rel.endsWith("/MonarchJdbcProjectionSpec.scala") ||
+            rel.endsWith("/PostgresJdbcProjectionSpec.scala") ||
+            rel.endsWith("/ReadSideAreaMaintenanceProjectionSpec.scala");
+          if (!isGrandfatheredPollSpec && POLL_SWALLOWED_STORE_ERR_RE.test(codeWithoutStrings)) {
             allFindings.push({
               file: rel,
               line: idx + 1,
               rule: "HYGIENE_POLL_SWALLOWED_STORE_ERROR",
-              excerpt: `${tLines[idx].trim().slice(0, 100)} (fail fast on Left store/codec errors inside pollUntil per R-38)`,
+              excerpt: `${tLines[idx].trim().slice(0, 100)} (fail fast on Left store/codec errors inside pollUntil per R-38/R-39)`,
             });
           }
         }
