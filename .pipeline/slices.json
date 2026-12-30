@@ -1843,7 +1843,7 @@
       "harden"
     ],
     "title": "Slice 6 [Glue 3 · Monitor UI] SPATIAL I-11 Bar, CustodyZonesPanel, Active Transfers, UX-1 Equipment Card & UX-2 Route Graph IN-FLIGHT (All 88/88 TCKs Wired)",
-    "status": "pending",
+    "status": "done",
     "depends_on": [
       "W2b4-05"
     ],
@@ -1872,17 +1872,48 @@
       "src/test/scala/net/imadz/monarch/persistence/readside/MonitorUiContractTckDriversSpec.scala"
     ],
     "ears_focus": "Glue Monitor UI to /monitor/snapshot + /monitor/custody + /monitor/transfers + SSE: display SPATIAL I-11 PASS/FAIL and STAGED/IN-TRANSIT totals in TopConservationBar, add CustodyZonesPanel (global & partition capacity bars, dwell list + live wait duration, active transfers, click-to-highlight Lot), repay UX-1 (EquipmentUnitRow workOrderId/lotId/itemCount + explicit timezone + queued wait duration) and UX-2 (Route Graph live IN-FLIGHT badge), wire MonitorUiRenderSpatialCustodyEarsContractSpec (reaching 88/88 locked TCKs wired), and pass R-30..R-33 + Vitest + Playwright gates.",
-    "slice_start_sha": null,
-    "completed_stages": [],
-    "approved_gates": [],
+    "slice_start_sha": "4afd838",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
     "pending_human_gate": null,
-    "retro_report": null,
-    "round_feedback_count": 0,
-    "last_commit": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-06_ring5_attribution.md",
+    "round_feedback_count": 5,
+    "last_commit": "aef9615",
     "blocked_reason": null,
-    "human_signoff_log": [],
-    "worker_sessions": {},
-    "worker_session_usage": {}
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-30T10:45:45.443960+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 R-40 TS_HYGIENE_WIRE_SCHEMA_SILENT_DEFAULT sensor (48/48 TS probes PASS) + monitor-frontend gate fix (6b6b6c8) landed; 88/88 locked TCKs wired"
+      }
+    ],
+    "worker_sessions": {
+      "code": "fa0b33c3-cf8c-4753-ac58-6b003bd320e5"
+    },
+    "worker_session_usage": {
+      "a08d2add-05eb-4743-a2d4-6fc2a2321155": {
+        "input_tokens": 281371,
+        "output_tokens": 62740,
+        "thinking_tokens": 20252,
+        "cache_read_tokens": 6878392,
+        "total_tokens": 344111
+      },
+      "fa0b33c3-cf8c-4753-ac58-6b003bd320e5": {
+        "input_tokens": 235073,
+        "output_tokens": 55555,
+        "thinking_tokens": 18640,
+        "cache_read_tokens": 5588937,
+        "total_tokens": 290628
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0
+    }
   },
   {
     "id": "W2b4-07",

@@ -473,6 +473,20 @@ function scanProductionFile(filePath, rootDir) {
     }
   }
 
+  // 18. R-40: ban silent .default(...) on wire protocol Zod schemas (prevents fabricating PASS/0 on missing backend fields)
+  if (rel.startsWith("src/protocol/") && /Schemas\.ts$/.test(rel)) {
+    const defaultRe = /\.default\s*\(/g;
+    let defMatch;
+    while ((defMatch = defaultRe.exec(strippedFull)) !== null) {
+      findings.push({
+        file: rel,
+        line: lineNumberAtOffset(strippedFull, defMatch.index),
+        rule: "TS_HYGIENE_WIRE_SCHEMA_SILENT_DEFAULT",
+        excerpt: `silent .default(...) in wire protocol schema (fail closed on missing required fields per R-40)`,
+      });
+    }
+  }
+
   return findings;
 }
 
@@ -539,7 +553,7 @@ function main() {
   }
 
   console.log(
-    `PASS [ts-hygiene-gate]: 0 violations across ${prodFiles.length} production file(s) & ${testFiles.length} test file(s) (17 zero-tolerance rules)`
+    `PASS [ts-hygiene-gate]: 0 violations across ${prodFiles.length} production file(s) & ${testFiles.length} test file(s) (18 zero-tolerance rules)`
   );
 }
 

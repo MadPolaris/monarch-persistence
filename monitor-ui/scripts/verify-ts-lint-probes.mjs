@@ -518,6 +518,14 @@ results.push(
     null
   )
 );
+results.push(
+  runHygieneProbe(
+    "hygiene-R40-wire-schema-silent-default-rejected",
+    "src/protocol/badWireSchemas.ts",
+    `import { z } from "zod";\nexport const BadSnap = z.object({ i11Status: z.string().default("PASS") }).strict();\n`,
+    "TS_HYGIENE_WIRE_SCHEMA_SILENT_DEFAULT"
+  )
+);
 
 let failed = 0;
 for (const r of results) {

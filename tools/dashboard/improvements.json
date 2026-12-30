@@ -406,5 +406,45 @@
     "fix": "在 monarch_pipeline.py 实装结构化 Finding 段落提取(剥离覆盖表与矩阵摘要、保留全部 Findings 至 10,000 字符)、修复 round_feedback_count 持久化累加，并在 Ring 5 提示注入前预聚合全轮 stage/phase token 与耗时汇总表",
     "expect": "Ring 5 缺陷原文与全轮指标覆盖率达 100%，自动化复盘与看板统计零失真",
     "after": "W2b4-05"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "pipeline",
+    "problem": "回填 W2b4-05 pipeline 修复：worker rc=124 归零(0/3 可见)且 harden 借 pre_gate_baseline 跳过 worker(17.3m→0m)已兑现，但同 diff 门禁缓存未落地——W2b4-06 在零改动提交 aef9615 上连续 3 次重跑 --tier1(14.18m, 纯浪费 9.54m)且 harden Run1 无审查收尾重启耗 7.65m；新暴露 monitor-frontend 将 slice_spec='monitor-ui' 传给 vitest run 致 code Run1 连续 3 次 No test files found 归为 unknown 浪耗 24.12m",
+    "fix": "在 monarch_pipeline.py 与 scripts/monarch-persistence-gate.sh 将 No test files found 归类为 config_fault 并 0 重试熔断，实装基于 (HEAD, git_status_hash, gate_cmd) 的同提交门禁缓存，修复 harden 异常中断状态恢复",
+    "expect": "cycle(min/rule)↓（消除 9.5m+ 零变更重复 --tier1 与 24m 配置空转），端到端无人值守通过率↑",
+    "after": "W2b4-06"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "gate",
+    "problem": "回填 W2b4-05 gate 改进：harden approve 率由 50.0% 恢复至 100.0%(1/1)且 --tier1 维持 100%(5/5, 均 4.72m)已兑现；新暴露 monitor-ui 缺失与 Scala R-38/R-39 对等的 TS 传感器及 Vitest 覆盖门槛，致 W2b4-06 code 两轮 REJECT 放行 10 项 code-defect 与 1 项 test-gap(.default 伪造 i11Status PASS、空白与重复 6 份品牌 ID、11 个未引用 MonitorStatusLabels、死导出 summarizeCustodyPoolTotals、510 LOC Zod 仅 4 条负向探针)",
+    "fix": "在 scripts/monarch-persistence-gate.sh 接入 ts-hygiene-gate.mjs 新增 5 条零容忍规则(禁线协议必选 .default、单源非空 brandSchemas.ts、禁未引用 MonitorStatusLabels 与死导出、校多端点水合元数据透传)，为 src/{protocol,state,streams}/ 启用 Vitest Stmt>=90%/Branch>=85% 硬门禁并登记 R-40",
+    "expect": "yield(code reviewer approve率)↑（由 33.3% 升至 >=60%），将前端边界与覆盖缺口前置至 <25s 本地门禁，cost(tok/rule)↓",
+    "after": "W2b4-06"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "specifier",
+    "problem": "回填 W2b4-05 specifier 改进未完全兑现：W2b4-06 code approve 率虽由 16.7% 升至 33.3%(1/3)但仍低于 >=50% 目标，主因复用单命令 monitor_ui_render_spatial_custody.ears 未覆盖多端点并发水合与跨语言空间聚合，致 AuxViewsLoaded 丢弃 projectionPhase/snapshotSeq、重建清除粘性 FAIL_HALTED 及 TS recomputeSpatialSummaryForSse 偏离 Scala SpatialConservationHelper 逃逸至两轮代码审查",
+    "fix": "在 ../metarch-truthsrc/lib/ears/ 增加多端点投影状态单调降级与粘性 FAIL_HALTED 保持公理模板，在 scripts/verify-p0-contract.mjs 与 MonitorUiContractTckDriversSpec.scala 增加 Scala 序列化真值 JSON 直喂 TS Zod 与空间汇总逐字段互验测试，并在 ../.agents/skills/ub-mode-workflow/SKILL.md 固化前端水合与 Number.isSafeInteger 核对清单(R-40)",
+    "expect": "yield(code reviewer approve率)↑（突破 >=50%），消除跨语言 wire/空间语义漂移与多端点重建故障逃逸",
+    "after": "W2b4-06"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "reviewer",
+    "problem": "回填 W2b4-04/W2b4-05 审查优化连续 3 波未兑现：W2b4-06 可见审查 token 占比仍达 63.25%(1.36M/2.15M tok, 距 <=40% 目标差 23pp)，code Att2(361.5k, +3.2%)与 Att3(380.2k, +8.6%, 0 findings)反超首审(350.2k)，且零代码改动的 harden Att1 仍耗 267.9k tok 重审已被 code Att3 刚签收的全量 diff",
+    "fix": "在 monarch_pipeline.py 与 .pipeline/prompts/code_reviewer.md、harden_reviewer.md 强制落地 attempt>=2 增量复审(仅注入前轮 Findings 与增量 diff)，并对 HEAD==code_approved_sha 且 pre_gate_baseline 全绿的 harden 审查启用轻量增量核验路由(仅审新增 build/E2E/覆盖证据)",
+    "expect": "cost(tok/rule)↓（复审降 40%-50%、零改动 harden 降 >=65%，审查总占比由 63.3% 压至 <=40%），同时维持 yield 稳定",
+    "after": "W2b4-06"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "ledger",
+    "problem": "回填 W2b4-04/W2b4-05 ledger 修复连续 3 波未兑现：W2b4-06 虽将 Feedback Ledger 截断上限扩至 8,000 字符，但未剥离前置 10-Dimension Attack Matrix 致 Att1(19.6k→8k)丢失 #3-#5 与 Att2(18.9k→8k)丢失 #2-#3 正文，slices.json 的 round_feedback_count 仍为 0(实际 5 条)，且 20k 遥测截断砍掉 code Run1 Att1-2 并产出非完整 JSON 头部",
+    "fix": "在 monarch_pipeline.py 实装按 '### 3. Findings' 段落提取写入 Feedback Ledger(剥离文件覆盖表与 Attack Matrix、上限提至 12,000 字符)，修复 round_feedback_count 持久化计数，并在 Ring 5 注入前生成结构化全轮 stage/phase token 与耗时预聚合表替代原始 20k 截断",
+    "expect": "Ring 5 缺陷正文与全轮 token/耗时账单覆盖率由 ~55% 升至 100%，自动化看板指标零失真",
+    "after": "W2b4-06"
   }
 ]
