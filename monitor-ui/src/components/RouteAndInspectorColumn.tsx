@@ -2,7 +2,12 @@ import { useState, type ReactElement } from "react";
 import { AlertTriangle, Lock, Play, SkipForward, SlidersHorizontal } from "lucide-react";
 import { formatDurationMs, formatNumber, formatUtcTime } from "../protocol/monitorFormatters";
 import type { LotView, PendingBreakpointRow, SplitMergeEdge } from "../protocol/readSideSchemas";
-import type { ControlActionKind, MonitorUiState } from "../state/monitorStateMachine";
+import {
+  computeNodeInFlightItems,
+  computeTotalRouteInFlightItems,
+  type ControlActionKind,
+  type MonitorUiState,
+} from "../state/monitorStateMachine";
 
 export interface ControlDispatchRequest {
   readonly actionKind: ControlActionKind;
@@ -24,6 +29,57 @@ export interface RouteAndInspectorColumnProps {
   readonly onSubmitControl: (req: ControlDispatchRequest) => void;
 }
 
+function RouteNodeCard({
+  nid,
+  hist,
+  inFlightCount,
+  isActive,
+  isBpTarget,
+}: {
+  readonly nid: string;
+  readonly hist: LotView["historySummary"][string] | undefined;
+  readonly inFlightCount: number;
+  readonly isActive: boolean;
+  readonly isBpTarget: boolean;
+}): ReactElement {
+  const cardClass = isBpTarget
+    ? "border-bp-bd bg-bp-bg"
+    : isActive
+      ? "border-info-bd bg-info-bg"
+      : "border-line-1 bg-canvas";
+  const okItems = hist === undefined ? 0 : hist.totalSucceededItems;
+  const failItems = hist === undefined ? 0 : hist.totalFailedItems;
+  const uncItems = hist === undefined ? 0 : hist.totalUncertainItems;
+  const visits = hist === undefined ? 0 : hist.visitCount;
+  return (
+    <div
+      data-testid={`route-node-card-${nid}`}
+      className={`p-2 rounded border text-[11px] ${cardClass}`}
+    >
+      <div className="flex items-center justify-between gap-1">
+        <span className="font-bold text-text-primary">{nid}</span>
+        <div className="flex items-center gap-1">
+          {inFlightCount > 0 ? (
+            <span
+              data-testid={`route-node-inflight-${nid}`}
+              className="px-1 rounded border border-info-bd bg-canvas text-info text-[9px] font-bold"
+            >
+              IN-FLIGHT {formatNumber(inFlightCount)}
+            </span>
+          ) : null}
+          {isBpTarget ? (
+            <span className="px-1 rounded bg-bp text-canvas text-[9px] font-bold">B</span>
+          ) : null}
+        </div>
+      </div>
+      <div className="text-[10px] text-text-secondary mt-1">
+        OK {okItems} · F {failItems} · U {uncItems}
+      </div>
+      <div className="text-[9px] text-text-muted">VISITS {visits}</div>
+    </div>
+  );
+}
+
 function RouteGraphSection({
   lot,
   lotEdges,
@@ -41,10 +97,13 @@ function RouteGraphSection({
   const historyNodes = Object.values(lot.historySummary);
   const bpTargets = new Set(lot.pendingBreakpoints.map((bp) => bp.targetNode));
   const activeSet = new Set(lot.activeNodes);
+  const inFlightByNode = computeNodeInFlightItems(lot);
+  const totalRouteInFlight = computeTotalRouteInFlightItems(lot);
   const nodeIds = Array.from(
     new Set([
       ...historyNodes.map((h) => h.nodeId),
       ...lot.activeNodes,
+      ...Array.from(inFlightByNode.keys()),
       ...lot.pendingBreakpoints.map((bp) => bp.targetNode),
     ])
   ).sort();
@@ -54,44 +113,33 @@ function RouteGraphSection({
       data-testid="route-graph-panel"
       className="p-3 rounded border border-line-1 bg-surface-2 flex flex-col gap-2"
     >
-      <div className="flex items-center justify-between text-xs border-b border-line-1 pb-1">
+      <div className="flex items-center justify-between text-xs border-b border-line-1 pb-1 gap-2">
         <span className="font-semibold text-text-primary">
           ROUTE GRAPH ({lot.originalLotId})
         </span>
-        <span className="text-[10px] text-text-muted">B = BREAKPOINT TARGET</span>
+        <div className="flex items-center gap-1.5">
+          <span
+            data-testid="route-graph-inflight-total"
+            className="px-1.5 py-0.5 rounded border border-info-bd bg-info-bg text-info text-[9px] font-bold"
+          >
+            IN-FLIGHT {formatNumber(totalRouteInFlight)}
+          </span>
+          <span className="text-[10px] text-text-muted">B = BREAKPOINT TARGET</span>
+        </div>
       </div>
 
       <div className="grid grid-cols-3 gap-2">
         {nodeIds.map((nid) => {
-          const hist = lot.historySummary[nid];
-          const isActive = activeSet.has(nid);
-          const isBpTarget = bpTargets.has(nid);
+          const inFlightCount = inFlightByNode.get(nid) ?? 0;
           return (
-            <div
+            <RouteNodeCard
               key={nid}
-              className={`p-2 rounded border text-[11px] ${
-                isBpTarget
-                  ? "border-bp-bd bg-bp-bg"
-                  : isActive
-                    ? "border-info-bd bg-info-bg"
-                    : "border-line-1 bg-canvas"
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-text-primary">{nid}</span>
-                {isBpTarget ? (
-                  <span className="px-1 rounded bg-bp text-canvas text-[9px] font-bold">B</span>
-                ) : null}
-              </div>
-              <div className="text-[10px] text-text-secondary mt-1">
-                OK {hist === undefined ? 0 : hist.totalSucceededItems} · F{" "}
-                {hist === undefined ? 0 : hist.totalFailedItems} · U{" "}
-                {hist === undefined ? 0 : hist.totalUncertainItems}
-              </div>
-              <div className="text-[9px] text-text-muted">
-                VISITS {hist === undefined ? 0 : hist.visitCount}
-              </div>
-            </div>
+              nid={nid}
+              hist={lot.historySummary[nid]}
+              inFlightCount={inFlightCount}
+              isActive={activeSet.has(nid) || inFlightCount > 0}
+              isBpTarget={bpTargets.has(nid)}
+            />
           );
         })}
       </div>

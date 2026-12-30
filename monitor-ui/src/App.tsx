@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { AdaptiveViewport, type ViewportScaleMode } from "./components/AdaptiveViewport";
 import { ControlPlaneAndViolationsPanel } from "./components/ControlPlaneAndViolationsPanel";
+import { CustodyZonesPanel } from "./components/CustodyZonesPanel";
 import {
   EquipmentAreasPanel,
   type EquipmentControlDispatchRequest,
@@ -26,6 +27,7 @@ import {
   isUnitStateEligibleForAction,
   type SubmitEquipmentControlActionCommand,
 } from "./state/monitorStateMachine";
+import { buildSpatialCustodyHighlightCommand } from "./streams/spatialAuditBuilder";
 import {
   useMonitorSession,
   useMonitorStoreState,
@@ -53,6 +55,9 @@ function computeReferenceNowMillis(state: MonitorStoreState): number {
     ...state.workOrders.map((w) => w.conwip.updatedAtMillis),
     ...state.lots.map((l) => l.updatedAtMillis),
     ...state.areas.map((a) => a.updatedAtMillis),
+    ...state.custodyPools.map((p) => p.updatedAtMillis),
+    ...state.deliveryTransfers.map((t) => t.updatedAtMillis),
+    ...state.custodyReBatches.map((r) => r.updatedAtMillis),
   ];
   return Math.max(0, ...candidates);
 }
@@ -217,6 +222,7 @@ export function App({
   const [scaleMode, setScaleMode] = useState<ViewportScaleMode>("fit");
   const [selectedWorkOrderId, setSelectedWorkOrderId] = useState<string | undefined>(undefined);
   const [selectedLotId, setSelectedLotId] = useState<string | undefined>(undefined);
+  const [highlightedLotId, setHighlightedLotId] = useState<string | undefined>(undefined);
   const [selectedAreaId, setSelectedAreaId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
@@ -356,6 +362,35 @@ export function App({
     });
   };
 
+  const highlightedLotAliasIds = new Set(
+    highlightedLotId === undefined
+      ? []
+      : storeState.lots
+          .filter((l) => l.originalLotId === highlightedLotId || l.lotId === highlightedLotId)
+          .flatMap((l) => [l.originalLotId, l.lotId])
+  );
+
+  const handleHighlightCustodyLot = (targetLotId: string): void => {
+    const matched = storeState.lots.find(
+      (l) => l.originalLotId === targetLotId || l.lotId === targetLotId
+    );
+    activeStore.dispatch({
+      type: MonitorStoreActionTypes.RenderSpatialCustody,
+      cmd: buildSpatialCustodyHighlightCommand(
+        storeState,
+        matched ?? effectiveLot,
+        matched !== undefined
+      ),
+    });
+    if (matched !== undefined && activeStore.getSnapshot().lastRejectCode === undefined) {
+      if (selectedWorkOrderId !== undefined && selectedWorkOrderId !== matched.workOrderId) {
+        setSelectedWorkOrderId(undefined);
+      }
+      setSelectedLotId(matched.originalLotId);
+      setHighlightedLotId(matched.originalLotId);
+    }
+  };
+
   return (
     <AdaptiveViewport scaleMode={scaleMode}>
       <TopConservationBar
@@ -380,8 +415,12 @@ export function App({
             branches={storeState.branches}
             selectedWorkOrderId={selectedWorkOrderId}
             selectedLotId={effectiveLotId}
+            highlightedLotId={highlightedLotId}
             onSelectWorkOrder={setSelectedWorkOrderId}
-            onSelectLot={setSelectedLotId}
+            onSelectLot={(lotId) => {
+              setSelectedLotId(lotId);
+              setHighlightedLotId(undefined);
+            }}
           />
         </div>
 
@@ -409,13 +448,25 @@ export function App({
           />
         </div>
 
-        <div className="col-span-4 flex flex-col gap-3 min-h-0 overflow-hidden">
+        <div className="col-span-4 flex flex-col gap-2 min-h-0 overflow-y-auto pr-0.5">
           <EquipmentAreasPanel
             ui={storeState.ui}
             areas={storeState.areas}
             selectedAreaId={selectedAreaId}
+            referenceNowMillis={referenceNowMillis}
             onSelectArea={setSelectedAreaId}
             onSubmitEquipmentControl={handleSubmitEquipmentControl}
+            onHighlightLot={handleHighlightCustodyLot}
+          />
+          <CustodyZonesPanel
+            custodyPools={storeState.custodyPools}
+            deliveryTransfers={storeState.deliveryTransfers}
+            custodyReBatches={storeState.custodyReBatches}
+            spatialSummary={storeState.spatialSummary}
+            referenceNowMillis={referenceNowMillis}
+            highlightedLotId={highlightedLotId}
+            highlightedLotAliasIds={highlightedLotAliasIds}
+            onHighlightLot={handleHighlightCustodyLot}
           />
           <ControlPlaneAndViolationsPanel
             ui={storeState.ui}

@@ -22,6 +22,14 @@ export function formatUtcTime(epochMillis: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+/** UX-1 explicit timezone timestamp formatter (`HH:mm:ss UTC`). */
+export function formatUtcTimeWithTz(epochMillis: number): string {
+  if (epochMillis <= 0) {
+    return "--:--:-- UTC";
+  }
+  return `${formatUtcTime(epochMillis)} UTC`;
+}
+
 export function formatDurationMs(durationMillis: number): string {
   const safeMs = Math.max(0, durationMillis);
   const totalSec = Math.floor(safeMs / MS_PER_SECOND);

@@ -20,14 +20,24 @@ export {
   type EquipmentControlActionKind,
   type SubmitEquipmentControlActionCommand,
 } from "./equipmentControlStateMachine";
+export {
+  computeNodeInFlightItems,
+  computeTotalRouteInFlightItems,
+  isBusyEquipmentUnit,
+  isBusyUnitContextComplete,
+  isTransferActive,
+  renderSpatialCustody,
+  type RenderSpatialCustodyCommand,
+} from "./spatialCustodyStateMachine";
 
 /**
- * Pure Immutable State Machine for ALL 62 locked `MonitorUi` EARS rules:
+ * Pure Immutable State Machine for ALL 85 locked `MonitorUi` EARS rules:
  *   - MonitorUi.SwitchMode (10 rules)
  *   - MonitorUi.ApplyProjectionPatch (16 rules)
  *   - MonitorUi.SubmitControlAction (12 rules)
  *   - MonitorUi.SubmitEquipmentControlAction (18 rules)
  *   - MonitorUi.ConfigureSplitMergeDrawer (6 rules)
+ *   - MonitorUi.RenderSpatialCustody (23 rules)
  *
  * Strictly zero React/RxJS/DOM imports, zero `let`, zero `throw`, zero `Date.now()`,
  * CCN <= 10 per function (R-30). Single source of truth for both browser UI and Scala TCK bridge.

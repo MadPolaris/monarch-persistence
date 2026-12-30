@@ -333,14 +333,40 @@ function createInitialSnapshotObservable(cfg: LiveStreamConfig): Observable<Moni
   });
 }
 
+function isAuxPhaseRebuilding(
+  evt: Extract<MonitorStoreEvent, { readonly type: typeof MonitorStoreActionTypes.AuxViewsLoaded }>
+): boolean {
+  return (
+    evt.health.projectionPhase === MonitorStatusLabels.PhaseRebuilding ||
+    evt.custodyProjectionPhase === MonitorStatusLabels.PhaseRebuilding ||
+    evt.transfersProjectionPhase === MonitorStatusLabels.PhaseRebuilding
+  );
+}
+
+function isAuxModeMismatch(
+  evt: Extract<MonitorStoreEvent, { readonly type: typeof MonitorStoreActionTypes.AuxViewsLoaded }>
+): boolean {
+  const custodyMismatch =
+    evt.custodyDataSourceMode !== undefined &&
+    evt.custodyDataSourceMode !== MonitorStatusLabels.ModeLive;
+  const transfersMismatch =
+    evt.transfersDataSourceMode !== undefined &&
+    evt.transfersDataSourceMode !== MonitorStatusLabels.ModeLive;
+  return (
+    evt.health.dataSourceMode !== MonitorStatusLabels.ModeLive ||
+    custodyMismatch ||
+    transfersMismatch
+  );
+}
+
 function isTerminalAuxEvent(evt: MonitorStoreEvent): boolean {
   if (evt.type === MonitorStoreActionTypes.SseMessage && evt.message.kind === "disconnected") {
     return true;
   }
-  return (
-    evt.type === MonitorStoreActionTypes.AuxViewsLoaded &&
-    evt.health.projectionPhase === MonitorStatusLabels.PhaseRebuilding
-  );
+  if (evt.type !== MonitorStoreActionTypes.AuxViewsLoaded) {
+    return false;
+  }
+  return isAuxPhaseRebuilding(evt) || isAuxModeMismatch(evt);
 }
 
 function isLiveRebuildingInitial(
@@ -365,6 +391,9 @@ function attachLiveSseAndAux(
     workOrders: initialEvent.snapshot.workOrders,
     lots: initialEvent.snapshot.lots,
     areas: initialEvent.snapshot.areas,
+    custodyPools: initialEvent.snapshot.custodyPools,
+    deliveryTransfers: initialEvent.snapshot.deliveryTransfers,
+    custodyReBatches: initialEvent.snapshot.custodyReBatches,
   };
   const sseEnded$ = new Subject<void>();
   const auxEnded$ = new Subject<void>();

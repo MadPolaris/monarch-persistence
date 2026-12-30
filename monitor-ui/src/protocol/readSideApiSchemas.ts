@@ -10,7 +10,11 @@ import {
   AreaQueuedBatchRowSchema,
   BranchViewSchema,
   ControlPlaneViewSchema,
+  CustodyPoolViewSchema,
+  CustodyReBatchViewSchema,
   DataSourceModeSchema,
+  DeliveryTransferStageSchema,
+  DeliveryTransferViewSchema,
   EquipmentAreaViewSchema,
   EquipmentIdSchema,
   EquipmentUnitRowSchema,
@@ -25,8 +29,10 @@ import {
   ProjectionHealthSchema,
   ProjectionPhaseSchema,
   ProvenanceAnchorDtoSchema,
+  SpatialConservationSummarySchema,
   SplitMergeEdgeSchema,
   TimelineViewSchema,
+  WorkOrderIdSchema,
   WorkOrderViewSchema,
   type EquipmentAreaView,
   type WorkOrderView,
@@ -66,6 +72,33 @@ export const MonitorSnapshotResponseSchema = z.object({
   controlPlane: ControlPlaneViewSchema,
   areas: z.array(EquipmentAreaViewSchema),
   violations: z.array(InvariantViolationViewSchema),
+  limit: NonNegIntSchema,
+  offset: NonNegIntSchema,
+  custodyPools: z.array(CustodyPoolViewSchema),
+  deliveryTransfers: z.array(DeliveryTransferViewSchema),
+  custodyReBatches: z.array(CustodyReBatchViewSchema),
+  spatialSummary: SpatialConservationSummarySchema,
+}).strict();
+
+export const CustodyPoolsQueryResponseSchema = z.object({
+  snapshotSeq: NonNegIntSchema,
+  projectionPhase: ProjectionPhaseSchema,
+  dataSourceMode: DataSourceModeSchema,
+  boundAreaFilter: AreaIdSchema.optional(),
+  custodyPools: z.array(CustodyPoolViewSchema),
+  spatialSummary: SpatialConservationSummarySchema,
+  limit: NonNegIntSchema,
+  offset: NonNegIntSchema,
+}).strict();
+
+export const DeliveryTransfersQueryResponseSchema = z.object({
+  snapshotSeq: NonNegIntSchema,
+  projectionPhase: ProjectionPhaseSchema,
+  dataSourceMode: DataSourceModeSchema,
+  workOrderFilter: WorkOrderIdSchema.optional(),
+  stageFilter: DeliveryTransferStageSchema.optional(),
+  transfers: z.array(DeliveryTransferViewSchema),
+  reBatches: z.array(CustodyReBatchViewSchema),
   limit: NonNegIntSchema,
   offset: NonNegIntSchema,
 }).strict();
@@ -208,6 +241,9 @@ export const SsePatchEnvelopeSchema = z.union([
   pairedSseRowSchema(MonitorTableNames.InvariantViolationView, InvariantViolationViewSchema),
   pairedSseRowSchema(MonitorTableNames.SplitMergeEdge, SplitMergeEdgeSchema),
   pairedSseRowSchema(MonitorTableNames.BranchView, BranchViewSchema),
+  pairedSseRowSchema(MonitorTableNames.CustodyPoolView, CustodyPoolViewSchema),
+  pairedSseRowSchema(MonitorTableNames.DeliveryTransferView, DeliveryTransferViewSchema),
+  pairedSseRowSchema(MonitorTableNames.CustodyReBatchView, CustodyReBatchViewSchema),
 ]);
 
 export const MonarchReplayFixtureSchema = z.object({
@@ -224,6 +260,8 @@ export const MonarchReplayFixtureSchema = z.object({
 export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>;
 export type MonitorHealthResponse = z.infer<typeof MonitorHealthResponseSchema>;
 export type MonitorSnapshotResponse = z.infer<typeof MonitorSnapshotResponseSchema>;
+export type CustodyPoolsQueryResponse = z.infer<typeof CustodyPoolsQueryResponseSchema>;
+export type DeliveryTransfersQueryResponse = z.infer<typeof DeliveryTransfersQueryResponseSchema>;
 export type WorkOrderDetailResponse = z.infer<typeof WorkOrderDetailResponseSchema>;
 export type LotDetailResponse = z.infer<typeof LotDetailResponseSchema>;
 export type LotBranchesResponse = z.infer<typeof LotBranchesResponseSchema>;

@@ -8,10 +8,14 @@ import {
   type MonitorRejectCode,
 } from "../protocol/monitorConstants";
 import {
+  CustodyPoolsQueryResponseSchema,
+  DeliveryTransfersQueryResponseSchema,
   LotBranchesResponseSchema,
   MonitorHealthResponseSchema,
   TimelineQueryResponseSchema,
   ViolationsQueryResponseSchema,
+  type CustodyPoolsQueryResponse,
+  type DeliveryTransfersQueryResponse,
   type LotBranchesResponse,
   type MonitorHealthResponse,
   type TimelineQueryResponse,
@@ -19,6 +23,9 @@ import {
 } from "../protocol/readSideApiSchemas";
 import {
   decodeJson,
+  type CustodyPoolView,
+  type CustodyReBatchView,
+  type DeliveryTransferView,
   type EquipmentAreaView,
   type LotView,
   type TimelineView,
@@ -43,6 +50,9 @@ export interface AuxTargetSnapshot {
   readonly workOrders: ReadonlyArray<WorkOrderView>;
   readonly lots: ReadonlyArray<LotView>;
   readonly areas: ReadonlyArray<EquipmentAreaView>;
+  readonly custodyPools?: ReadonlyArray<CustodyPoolView>;
+  readonly deliveryTransfers?: ReadonlyArray<DeliveryTransferView>;
+  readonly custodyReBatches?: ReadonlyArray<CustodyReBatchView>;
 }
 
 type FetchResult<T> =
@@ -101,6 +111,11 @@ export function collectHydrationTargets(snap: AuxTargetSnapshot): {
     ...lotIds,
     ...snap.areas.map((a) => a.areaId),
     ...deviceIds,
+    ...(snap.custodyPools === undefined ? [] : snap.custodyPools.map((p) => p.poolId)),
+    ...(snap.deliveryTransfers === undefined
+      ? []
+      : snap.deliveryTransfers.map((t) => t.transferId)),
+    ...(snap.custodyReBatches === undefined ? [] : snap.custodyReBatches.map((r) => r.reBatchId)),
   ];
   return {
     lotIds,
@@ -129,6 +144,49 @@ function unwrapAll<T>(results: ReadonlyArray<FetchResult<T>>): ReadonlyArray<T> 
   return out;
 }
 
+function assembleAuxViewsEvent(
+  healthRes: FetchResult<MonitorHealthResponse>,
+  violRes: FetchResult<ViolationsQueryResponse>,
+  custodyRes: FetchResult<CustodyPoolsQueryResponse>,
+  transfersRes: FetchResult<DeliveryTransfersQueryResponse>,
+  timelineResList: ReadonlyArray<FetchResult<TimelineQueryResponse>>,
+  branchResList: ReadonlyArray<FetchResult<LotBranchesResponse>>
+): MonitorStoreEvent {
+  const err =
+    firstFailure<unknown>([healthRes, violRes, custodyRes, transfersRes]) ??
+    firstFailure(timelineResList) ??
+    firstFailure(branchResList);
+  if (err !== undefined) {
+    return disconnectEvt(err.code, err.detail);
+  }
+  if (!healthRes.ok || !violRes.ok || !custodyRes.ok || !transfersRes.ok) {
+    return disconnectEvt(
+      MonitorRejectCodes.UI_HTTP_REQUEST_FAILED,
+      "aux hydration invariant check failed"
+    );
+  }
+  const timelineEntries = unwrapAll(timelineResList).flatMap((t) => t.entries);
+  const branchPayloads = unwrapAll(branchResList);
+  return {
+    type: MonitorStoreActionTypes.AuxViewsLoaded,
+    health: healthRes.value,
+    violations: violRes.value.violations,
+    timeline: dedupeAndSortTimeline(timelineEntries),
+    branches: branchPayloads.flatMap((b) => b.branches),
+    splitMergeEdges: branchPayloads.flatMap((b) => b.edges),
+    custodyPools: custodyRes.value.custodyPools,
+    spatialSummary: custodyRes.value.spatialSummary,
+    custodyProjectionPhase: custodyRes.value.projectionPhase,
+    custodyDataSourceMode: custodyRes.value.dataSourceMode,
+    custodySnapshotSeq: custodyRes.value.snapshotSeq,
+    deliveryTransfers: transfersRes.value.transfers,
+    custodyReBatches: transfersRes.value.reBatches,
+    transfersProjectionPhase: transfersRes.value.projectionPhase,
+    transfersDataSourceMode: transfersRes.value.dataSourceMode,
+    transfersSnapshotSeq: transfersRes.value.snapshotSeq,
+  };
+}
+
 export async function fetchLiveAuxiliaryViews(
   cfg: AuxHydrationConfig,
   lotIds: ReadonlyArray<string>,
@@ -142,54 +200,50 @@ export async function fetchLiveAuxiliaryViews(
   try {
     const healthUrl = `${cfg.baseUrl}${MonitorEndpoints.Health}`;
     const violUrl = `${cfg.baseUrl}${MonitorEndpoints.Violations}?limit=${cfg.pageLimit}&offset=0`;
-    const [healthRes, violRes, timelineResList, branchResList] = await Promise.all([
-      fetchTyped<MonitorHealthResponse, unknown>(healthUrl, MonitorHealthResponseSchema, init),
-      fetchTyped<ViolationsQueryResponse, unknown>(violUrl, ViolationsQueryResponseSchema, init),
-      Promise.all(
-        aggregateIds.map((id) =>
-          fetchTyped<TimelineQueryResponse, unknown>(
-            `${cfg.baseUrl}${MonitorEndpoints.Timeline}?aggregateId=${encodeURIComponent(id)}&limit=${cfg.pageLimit}`,
-            TimelineQueryResponseSchema,
-            init
+    const custodyUrl = `${cfg.baseUrl}${MonitorEndpoints.Custody}?limit=${cfg.pageLimit}&offset=0`;
+    const transfersUrl = `${cfg.baseUrl}${MonitorEndpoints.Transfers}?limit=${cfg.pageLimit}&offset=0`;
+    const [healthRes, violRes, custodyRes, transfersRes, timelineResList, branchResList] =
+      await Promise.all([
+        fetchTyped<MonitorHealthResponse, unknown>(healthUrl, MonitorHealthResponseSchema, init),
+        fetchTyped<ViolationsQueryResponse, unknown>(violUrl, ViolationsQueryResponseSchema, init),
+        fetchTyped<CustodyPoolsQueryResponse, unknown>(
+          custodyUrl,
+          CustodyPoolsQueryResponseSchema,
+          init
+        ),
+        fetchTyped<DeliveryTransfersQueryResponse, unknown>(
+          transfersUrl,
+          DeliveryTransfersQueryResponseSchema,
+          init
+        ),
+        Promise.all(
+          aggregateIds.map((id) =>
+            fetchTyped<TimelineQueryResponse, unknown>(
+              `${cfg.baseUrl}${MonitorEndpoints.Timeline}?aggregateId=${encodeURIComponent(id)}&limit=${cfg.pageLimit}`,
+              TimelineQueryResponseSchema,
+              init
+            )
           )
-        )
-      ),
-      Promise.all(
-        lotIds.map((id) =>
-          fetchTyped<LotBranchesResponse, unknown>(
-            `${cfg.baseUrl}${MonitorEndpoints.Lots}/${encodeURIComponent(id)}/branches`,
-            LotBranchesResponseSchema,
-            init
+        ),
+        Promise.all(
+          lotIds.map((id) =>
+            fetchTyped<LotBranchesResponse, unknown>(
+              `${cfg.baseUrl}${MonitorEndpoints.Lots}/${encodeURIComponent(id)}/branches`,
+              LotBranchesResponseSchema,
+              init
+            )
           )
-        )
-      ),
-    ]);
+        ),
+      ]);
 
-    if (!healthRes.ok) {
-      return disconnectEvt(healthRes.code, healthRes.detail);
-    }
-    if (!violRes.ok) {
-      return disconnectEvt(violRes.code, violRes.detail);
-    }
-    const tlErr = firstFailure(timelineResList);
-    if (tlErr !== undefined) {
-      return disconnectEvt(tlErr.code, tlErr.detail);
-    }
-    const brErr = firstFailure(branchResList);
-    if (brErr !== undefined) {
-      return disconnectEvt(brErr.code, brErr.detail);
-    }
-
-    const timelineEntries = unwrapAll(timelineResList).flatMap((t) => t.entries);
-    const branchPayloads = unwrapAll(branchResList);
-    return {
-      type: MonitorStoreActionTypes.AuxViewsLoaded,
-      health: healthRes.value,
-      violations: violRes.value.violations,
-      timeline: dedupeAndSortTimeline(timelineEntries),
-      branches: branchPayloads.flatMap((b) => b.branches),
-      splitMergeEdges: branchPayloads.flatMap((b) => b.edges),
-    };
+    return assembleAuxViewsEvent(
+      healthRes,
+      violRes,
+      custodyRes,
+      transfersRes,
+      timelineResList,
+      branchResList
+    );
   } catch (err: unknown) {
     if (signal?.aborted === true) {
       return undefined;

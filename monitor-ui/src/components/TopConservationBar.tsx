@@ -1,6 +1,7 @@
 import type { ReactElement } from "react";
-import { Activity, ShieldAlert, ShieldCheck, Sliders } from "lucide-react";
+import { Activity, Boxes, ShieldAlert, ShieldCheck, Sliders } from "lucide-react";
 import { MonitorStatusLabels } from "../protocol/monitorConstants";
+import { formatNumber } from "../protocol/monitorFormatters";
 import type { MonitorStoreState } from "../streams/monitorStore";
 import type { ViewportScaleMode } from "./AdaptiveViewport";
 
@@ -270,6 +271,58 @@ function AnomalyPills({
   );
 }
 
+function SpatialConservationStrip({
+  storeState,
+}: {
+  readonly storeState: MonitorStoreState;
+}): ReactElement {
+  const { spatialSummary, violations } = storeState;
+  const hasI11Violation =
+    spatialSummary.i11Status !== MonitorStatusLabels.InvariantPass ||
+    violations.some((v) => v.invariantCode === MonitorStatusLabels.InvariantI11);
+  const spatialPass = !hasI11Violation;
+
+  return (
+    <div
+      data-testid="spatial-conservation-strip"
+      className="flex items-center gap-2 text-xs px-2.5 py-1.5 rounded border border-line-2 bg-surface-2"
+    >
+      <span
+        data-testid="badge-spatial-i11"
+        className={`px-2 py-0.5 rounded border text-[11px] font-semibold flex items-center gap-1 ${
+          spatialPass
+            ? "border-ok-bd bg-ok-bg text-ok"
+            : "border-err-bd bg-err-bg text-err"
+        }`}
+      >
+        <Boxes className="w-3 h-3" />
+        SPATIAL I-11:{" "}
+        {spatialPass ? MonitorStatusLabels.InvariantPass : MonitorStatusLabels.InvariantFailHalted}
+      </span>
+      <span data-testid="spatial-staged-total" className="text-[11px] text-text-secondary">
+        STAGED <strong className="text-ok">{formatNumber(spatialSummary.custodyPoolItems)}</strong>
+      </span>
+      <span data-testid="spatial-intransit-total" className="text-[11px] text-text-secondary">
+        IN-TRANSIT{" "}
+        <strong className="text-info">{formatNumber(spatialSummary.inTransitItems)}</strong>
+      </span>
+    </div>
+  );
+}
+
+function isInvariantHealthy(storeState: MonitorStoreState): boolean {
+  const { ui, health, spatialSummary, violations } = storeState;
+  const healthInvariantPass =
+    health === undefined || health.invariantStatus === MonitorStatusLabels.InvariantPass;
+  return (
+    healthInvariantPass &&
+    !ui.conservationRedAlert &&
+    spatialSummary.i11Status === MonitorStatusLabels.InvariantPass &&
+    violations.length === 0 &&
+    ui.connectionState !== MonitorStatusLabels.ConnProjectionHalted
+  );
+}
+
 /**
  * Top Conservation & Mode Control Bar matching `monarch-monitor-4k-12areas-2026-12-23.html`
  * (Must-Fix 1 live `d`, Must-Fix 2 LIVE|REPLAY mutex, Missing-2 projection honesty, Missing-5 Control switch).
@@ -282,14 +335,11 @@ export function TopConservationBar({
   onLoadReplayFixture,
   onRequestModeSwitch,
 }: TopConservationBarProps): ReactElement {
-  const { ui, health } = storeState;
+  const { ui } = storeState;
   const totals = summarizeWorkOrderTotals(storeState);
   const isControlArmed =
     ui.authzMode === MonitorStatusLabels.AuthzControl && ui.controlChannelEnabled;
-  const invariantPass =
-    health === undefined
-      ? !ui.conservationRedAlert
-      : health.invariantStatus === MonitorStatusLabels.InvariantPass && !ui.conservationRedAlert;
+  const invariantPass = isInvariantHealthy(storeState);
   const controlBlocked =
     ui.dataSourceMode === MonitorStatusLabels.ModeReplay ||
     ui.connectionState === MonitorStatusLabels.ConnProjectionHalted;
@@ -330,6 +380,7 @@ export function TopConservationBar({
             d={ui.conservationDeltaItems} / amt={ui.conservationDeltaAmountMinor}
           </span>
         </div>
+        <SpatialConservationStrip storeState={storeState} />
         <AnomalyPills storeState={storeState} />
       </div>
 

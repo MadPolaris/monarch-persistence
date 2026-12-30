@@ -1,40 +1,62 @@
 import { z } from "zod";
+import {
+  AreaIdSchema,
+  BranchIdSchema,
+  BreakpointRuleIdSchema,
+  EquipmentAreaBatchIdSchema,
+  EquipmentIdSchema,
+  ExecutionTokenIdSchema,
+  ForkIdSchema,
+  HoldIdSchema,
+  IntSchema,
+  LotIdSchema,
+  NodeIdSchema,
+  NonNegIntSchema,
+  OriginalLotIdSchema,
+  PosIntSchema,
+  ProcessBatchIdSchema,
+  WorkOrderIdSchema,
+} from "./brandSchemas";
 import { MonitorRejectCodes, type MonitorRejectCode } from "./monitorConstants";
 
 /**
  * Fail-closed Zod schemas for core read-table views & branded domain IDs
- * matching Scala `ReadSideJsonCodecs` byte-for-byte (R-21 / R-30).
+ * matching Scala `ReadSideJsonCodecs` byte-for-byte (R-21 / R-30 / R-38).
  */
 
-// --- 1. Branded Domain Identifiers (Scala Rule 4 parity) ---
+// --- 1. Branded Domain Identifiers (Single-Source re-export from brandSchemas.ts) ---
 
-export const WorkOrderIdSchema = z.string().min(1).brand<"WorkOrderId">();
-export const OriginalLotIdSchema = z.string().min(1).brand<"OriginalLotId">();
-export const LotIdSchema = z.string().min(1).brand<"LotId">();
-export const NodeIdSchema = z.string().min(1).brand<"NodeId">();
-export const AreaIdSchema = z.string().min(1).brand<"AreaId">();
-export const EquipmentIdSchema = z.string().min(1).brand<"EquipmentId">();
-export const ProcessBatchIdSchema = z.string().min(1).brand<"ProcessBatchId">();
-export const EquipmentAreaBatchIdSchema = z.string().min(1).brand<"EquipmentAreaBatchId">();
-export const ExecutionTokenIdSchema = z.string().min(1).brand<"ExecutionTokenId">();
-export const HoldIdSchema = z.string().min(1).brand<"HoldId">();
-export const BranchIdSchema = z.string().min(1).brand<"BranchId">();
-export const ForkIdSchema = z.string().min(1).brand<"ForkId">();
-export const BreakpointRuleIdSchema = z.string().min(1).brand<"BreakpointRuleId">();
-
-export type WorkOrderId = z.infer<typeof WorkOrderIdSchema>;
-export type OriginalLotId = z.infer<typeof OriginalLotIdSchema>;
-export type LotId = z.infer<typeof LotIdSchema>;
-export type NodeId = z.infer<typeof NodeIdSchema>;
-export type AreaId = z.infer<typeof AreaIdSchema>;
-export type EquipmentId = z.infer<typeof EquipmentIdSchema>;
-export type ProcessBatchId = z.infer<typeof ProcessBatchIdSchema>;
-export type EquipmentAreaBatchId = z.infer<typeof EquipmentAreaBatchIdSchema>;
-export type ExecutionTokenId = z.infer<typeof ExecutionTokenIdSchema>;
-export type HoldId = z.infer<typeof HoldIdSchema>;
-export type BranchId = z.infer<typeof BranchIdSchema>;
-export type ForkId = z.infer<typeof ForkIdSchema>;
-export type BreakpointRuleId = z.infer<typeof BreakpointRuleIdSchema>;
+export {
+  AreaIdSchema,
+  BranchIdSchema,
+  BreakpointRuleIdSchema,
+  EquipmentAreaBatchIdSchema,
+  EquipmentIdSchema,
+  ExecutionTokenIdSchema,
+  ForkIdSchema,
+  HoldIdSchema,
+  IntSchema,
+  LotIdSchema,
+  NodeIdSchema,
+  NonNegIntSchema,
+  OriginalLotIdSchema,
+  PosIntSchema,
+  ProcessBatchIdSchema,
+  WorkOrderIdSchema,
+  type AreaId,
+  type BranchId,
+  type BreakpointRuleId,
+  type EquipmentAreaBatchId,
+  type EquipmentId,
+  type ExecutionTokenId,
+  type ForkId,
+  type HoldId,
+  type LotId,
+  type NodeId,
+  type OriginalLotId,
+  type ProcessBatchId,
+  type WorkOrderId,
+} from "./brandSchemas";
 
 // --- 2. Strict Closed Enums (Scala Rule 10 fail-closed parity) ---
 
@@ -120,9 +142,6 @@ export type LifecycleCommandKind = z.infer<typeof LifecycleCommandKindSchema>;
 export type VerificationResolution = z.infer<typeof VerificationResolutionSchema>;
 
 // --- 3. Sub-DTO & Read-Table Schemas (exact Scala play-json wire layout) ---
-
-export const NonNegIntSchema = z.number().int().nonnegative();
-export const IntSchema = z.number().int();
 
 export const HoldSummaryDtoSchema = z.object({
   holdId: HoldIdSchema,
@@ -310,6 +329,8 @@ export const AreaQueuedBatchRowSchema = z.object({
   itemCount: NonNegIntSchema,
   byteSize: NonNegIntSchema,
   originalLotId: OriginalLotIdSchema.optional(),
+  registeredAtMillis: NonNegIntSchema,
+  amountMinor: NonNegIntSchema,
 }).strict();
 
 export const EquipmentUnitRowSchema = z.object({
@@ -333,7 +354,18 @@ export const EquipmentUnitRowSchema = z.object({
     .refine((items) => new Set(items).size === items.length, {
       message: "duplicate equipment capabilities",
     }),
-}).strict();
+  activeWorkOrderId: WorkOrderIdSchema.optional(),
+  activeLotId: LotIdSchema.optional(),
+  activeItemCount: PosIntSchema.optional(),
+}).strict().refine(
+  (u) =>
+    u.occupancyPhase !== "Available" ||
+    (u.activeAreaBatchId === undefined &&
+      u.activeWorkOrderId === undefined &&
+      u.activeLotId === undefined &&
+      u.activeItemCount === undefined),
+  { message: "available equipment unit must not carry active batch context" }
+);
 
 export const EquipmentAreaViewSchema = z.object({
   areaId: AreaIdSchema,
@@ -424,11 +456,68 @@ export type LotView = z.infer<typeof LotViewSchema>;
 export type PendingBreakpointRow = z.infer<typeof PendingBreakpointRowSchema>;
 export type ControlPlaneView = z.infer<typeof ControlPlaneViewSchema>;
 export type EquipmentAreaView = z.infer<typeof EquipmentAreaViewSchema>;
+export type AreaQueuedBatchRow = z.infer<typeof AreaQueuedBatchRowSchema>;
 export type EquipmentUnitRow = z.infer<typeof EquipmentUnitRowSchema>;
 export type TimelineView = z.infer<typeof TimelineViewSchema>;
 export type InvariantViolationView = z.infer<typeof InvariantViolationViewSchema>;
 export type SplitMergeEdge = z.infer<typeof SplitMergeEdgeSchema>;
 export type BranchView = z.infer<typeof BranchViewSchema>;
+
+export {
+  ConveyanceUnitIdSchema,
+  CustodyEntryIdSchema,
+  CustodyEntryRowSchema,
+  CustodyLocationRefSchema,
+  CustodyPartitionIdSchema,
+  CustodyPartitionRowSchema,
+  CustodyPoolIdSchema,
+  CustodyPoolPhaseSchema,
+  CustodyPoolViewSchema,
+  CustodyReBatchPhaseSchema,
+  CustodyReBatchViewSchema,
+  CustodyReservationIdSchema,
+  CustodySlotIdSchema,
+  CustodySlotStateSchema,
+  CustodyZoneKindSchema,
+  DeliveryTransferStageSchema,
+  DeliveryTransferViewSchema,
+  DwellAlertLevelSchema,
+  EMPTY_SPATIAL_CONSERVATION_SUMMARY,
+  ReBatchIdSchema,
+  ReBatchVerificationResolutionSchema,
+  ReBatchVerificationStatusSchema,
+  SpatialConservationSummarySchema,
+  TransferDestBindingSchema,
+  TransferIdSchema,
+  TransferVerificationResolutionSchema,
+  TransferVerificationStatusSchema,
+  type ConveyanceUnitId,
+  type CustodyEntryId,
+  type CustodyEntryRow,
+  type CustodyLocationRef,
+  type CustodyPartitionId,
+  type CustodyPartitionRow,
+  type CustodyPoolId,
+  type CustodyPoolPhase,
+  type CustodyPoolView,
+  type CustodyReBatchPhase,
+  type CustodyReBatchView,
+  type CustodyReservationId,
+  type CustodySlotId,
+  type CustodySlotState,
+  type CustodyZoneKind,
+  type DeliveryTransferStage,
+  type DeliveryTransferView,
+  type DwellAlertLevel,
+  type ReBatchId,
+  type ReBatchVerificationResolution,
+  type ReBatchVerificationStatus,
+  type SpatialConservationSummary,
+  type TransferDestBinding,
+  type TransferId,
+  type TransferVerificationResolution,
+  type TransferVerificationStatus,
+} from "./custodySchemas";
 
 // --- 4. Fail-Closed Boundary Decoders (Zero `any`, Never Throw) ---
 

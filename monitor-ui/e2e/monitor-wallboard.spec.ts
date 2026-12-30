@@ -28,9 +28,20 @@ test.describe("Monarch v0.4 4K & 1080p Real-Chromium Visual & Functional E2E (W2
     await expect(page.getByTestId("badge-live")).toHaveCount(0);
     await expect(page.getByTestId("conservation-delta")).toHaveText("d=0 / amt=0");
     await expect(page.getByTestId("badge-invariant")).toHaveText("INVARIANT: PASS");
+    await expect(page.getByTestId("badge-spatial-i11")).toHaveText("SPATIAL I-11: PASS");
+    await expect(page.getByTestId("spatial-staged-total")).toHaveText("STAGED 53");
+    await expect(page.getByTestId("spatial-intransit-total")).toHaveText("IN-TRANSIT 30");
     await expect(page.getByTestId("wo-conwip-WO-1042")).toHaveText("422/450");
     await expect(page.getByTestId("areas-dev-header-count")).toHaveText("3 AREAS / 4 DEV");
     await expect(page.getByTestId("area-waitrate-AREA-01")).toHaveText("WAIT RATE 29%");
+    await expect(page.getByTestId("device-active-ctx-DEV-01")).toHaveText("WO WO-1042 · LOT LOT-2201QTY 120");
+    await expect(page.getByTestId("device-provenance-DEV-01")).toContainText("UTC");
+    await expect(page.getByTestId("route-graph-inflight-total")).toHaveText("IN-FLIGHT 120");
+    await expect(page.getByTestId("route-node-inflight-NODE-A3")).toHaveText("IN-FLIGHT 120");
+    await expect(page.getByTestId("custody-zones-panel")).toBeVisible();
+    await expect(page.getByTestId("custody-pool-card-POOL-AREA01-OUT")).toBeVisible();
+    await expect(page.getByTestId("custody-pool-card-POOL-STAGING-01")).toBeVisible();
+    await expect(page.getByTestId("transfer-row-XFER-901")).toBeVisible();
     await expect(page.getByTestId("l0-branch-summary")).toHaveText("BR 4 · LIVE 3 · TERM 1");
     await expect(page.getByTestId("i10-conservation-footer")).toHaveText(
       "I-10: LIVE (180) + TERM (320) = 500 / LOT TOTAL 500CONSERVATION OK"
@@ -38,6 +49,14 @@ test.describe("Monarch v0.4 4K & 1080p Real-Chromium Visual & Functional E2E (W2
     await expect(page.getByTestId("timeline-lane-PHYSICAL")).toBeVisible();
     await expect(page.getByTestId("timeline-lane-JUDGMENT")).toBeVisible();
     await expect(page.getByTestId("timeline-lane-CONTROL")).toBeVisible();
+
+    // Click custody dwell entry for LOT-2207 -> highlights LOT-2207 and switches Route Graph IN-FLIGHT to 60
+    await page.getByTestId("custody-entry-SLOT-STG-01").click();
+    await expect(page.getByTestId("lot-card-LOT-2207")).toHaveAttribute("data-highlighted", "true");
+    await expect(page.getByTestId("route-graph-inflight-total")).toHaveText("IN-FLIGHT 60");
+    await expect(page.getByTestId("route-node-inflight-NODE-A5")).toHaveText("IN-FLIGHT 60");
+    await page.getByTestId("custody-entry-SLOT-A1-01").click();
+    await expect(page.getByTestId("lot-card-LOT-2201")).toHaveAttribute("data-highlighted", "true");
 
     await page.screenshot({
       path: `${SHOT_DIR}/monarch_4k_replay_readonly.png`,
@@ -58,6 +77,34 @@ test.describe("Monarch v0.4 4K & 1080p Real-Chromium Visual & Functional E2E (W2
         await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(liveSnapshot) });
       } else if (url.includes("/monitor/violations")) {
         await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(demoFixture.violations) });
+      } else if (url.includes("/monitor/custody")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            snapshotSeq: liveSnapshot.snapshotSeq,
+            projectionPhase: liveSnapshot.projectionPhase,
+            dataSourceMode: "Live",
+            custodyPools: liveSnapshot.custodyPools,
+            spatialSummary: liveSnapshot.spatialSummary,
+            limit: 50,
+            offset: 0,
+          }),
+        });
+      } else if (url.includes("/monitor/transfers")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            snapshotSeq: liveSnapshot.snapshotSeq,
+            projectionPhase: liveSnapshot.projectionPhase,
+            dataSourceMode: "Live",
+            transfers: liveSnapshot.deliveryTransfers,
+            reBatches: liveSnapshot.custodyReBatches,
+            limit: 50,
+            offset: 0,
+          }),
+        });
       } else if (url.includes("/monitor/timeline")) {
         await route.fulfill({
           status: 200,

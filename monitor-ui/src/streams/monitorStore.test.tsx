@@ -16,7 +16,11 @@ import {
   type MonitorHealthResponse,
   type MonitorSnapshotResponse,
 } from "../protocol/readSideApiSchemas";
-import { decodeJson, decodeValue } from "../protocol/readSideSchemas";
+import {
+  EMPTY_SPATIAL_CONSERVATION_SUMMARY,
+  decodeJson,
+  decodeValue,
+} from "../protocol/readSideSchemas";
 import {
   INITIAL_MONITOR_STORE_STATE,
   MonitorRxStore,
@@ -167,6 +171,10 @@ function buildSnapshot(
       violations: [],
       limit: 50,
       offset: 0,
+      custodyPools: [],
+      deliveryTransfers: [],
+      custodyReBatches: [],
+      spatialSummary: EMPTY_SPATIAL_CONSERVATION_SUMMARY,
       ...extra,
     },
     MonitorSnapshotResponseSchema
@@ -407,6 +415,8 @@ describe("MonitorRxStore & Golden Exemplar UI (React + RxJS Observable)", () => 
               lotId: "lot-1",
               itemCount: 0,
               byteSize: 64,
+              registeredAtMillis: 1700001000000,
+              amountMinor: 0,
             },
           ],
           units: [],

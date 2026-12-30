@@ -3,19 +3,23 @@ import { MonitorRejectCodes } from "../protocol/monitorConstants";
 import {
   INITIAL_MONITOR_UI_STATE,
   applyProjectionPatch,
+  computeNodeInFlightItems,
+  computeTotalRouteInFlightItems,
   configureSplitMergeDrawer,
   isUnitCapableForAction,
   isUnitStateEligibleForAction,
+  renderSpatialCustody,
   submitControlAction,
   submitEquipmentControlAction,
   switchMode,
   type ApplyProjectionPatchCommand,
   type ConfigureSplitMergeDrawerCommand,
   type MonitorUiState,
+  type RenderSpatialCustodyCommand,
   type SubmitControlActionCommand,
   type SubmitEquipmentControlActionCommand,
 } from "./monitorStateMachine";
-import { EquipmentUnitRowSchema, decodeValue } from "../protocol/readSideSchemas";
+import { EquipmentUnitRowSchema, LotViewSchema, decodeValue } from "../protocol/readSideSchemas";
 
 function basePatch(
   overrides: Partial<ApplyProjectionPatchCommand> = {}
@@ -545,5 +549,245 @@ describe("monitorStateMachine — Golden Exemplar (62 EARS rules)", () => {
       EquipmentUnitRowSchema
     );
     expect(dupUnitRes.ok).toBe(false);
+  });
+
+  it("enforces all 23 RenderSpatialCustody rules (single-field perturbation across I-11, pool caps, UX-1, UX-2, highlight)", () => {
+    const busyState: MonitorUiState = {
+      ...liveControlState(),
+      inFlightItems: 30,
+      uncertainHeldItems: 5,
+      pendingBreakpointItems: 10,
+      conwipActiveWipItems: 45,
+      totalUnits: 2,
+      availableUnits: 1,
+      busyUnits: 1,
+    };
+    const idleState: MonitorUiState = {
+      ...busyState,
+      availableUnits: 2,
+      busyUnits: 0,
+    };
+    const baseSpatialCmd: RenderSpatialCustodyCommand = {
+      patchSourceMatchesMode: true,
+      spatialViolationActive: false,
+      spatialEquipmentQueuedItems: 10,
+      spatialEquipmentActiveItems: 20,
+      spatialCustodyPoolItems: 10,
+      spatialInTransitItems: 5,
+      poolMaxBatchSlots: 4,
+      poolMaxTotalItems: 100,
+      poolOccupiedSlots: 1,
+      poolReservedSlots: 1,
+      poolOccupiedItems: 10,
+      poolReservedItems: 15,
+      routeInFlightBadgeItems: 20,
+      activeInFlightNodeItems: 20,
+      busyUnitContextComplete: true,
+      busyUnitActiveItemCount: 20,
+      highlightLotRequested: true,
+      highlightLotExists: true,
+    };
+
+    expect(renderSpatialCustody(busyState, baseSpatialCmd)).toEqual({
+      kind: "SucceededEmpty",
+      nextState: busyState,
+    });
+    expect(
+      renderSpatialCustody(idleState, {
+        ...baseSpatialCmd,
+        busyUnitContextComplete: false,
+        busyUnitActiveItemCount: 0,
+      })
+    ).toEqual({
+      kind: "SucceededEmpty",
+      nextState: idleState,
+    });
+
+    const perturbationCases: ReadonlyArray<{
+      readonly state: MonitorUiState;
+      readonly override: Partial<RenderSpatialCustodyCommand>;
+      readonly expected: string;
+    }> = [
+      { state: busyState, override: { patchSourceMatchesMode: false }, expected: MonitorRejectCodes.UI_PATCH_MODE_MISMATCH },
+      { state: busyState, override: { spatialViolationActive: true }, expected: MonitorRejectCodes.UI_SPATIAL_CONSERVATION_HALT },
+      { state: busyState, override: { spatialEquipmentQueuedItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { spatialEquipmentActiveItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { spatialCustodyPoolItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { spatialInTransitItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { poolMaxBatchSlots: 0 }, expected: MonitorRejectCodes.UI_SPATIAL_INVALID_POOL_CAP },
+      { state: busyState, override: { poolMaxTotalItems: 0 }, expected: MonitorRejectCodes.UI_SPATIAL_INVALID_POOL_CAP },
+      { state: busyState, override: { poolOccupiedSlots: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { poolReservedSlots: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { poolOccupiedItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { poolReservedItems: -1 }, expected: MonitorRejectCodes.UI_SPATIAL_NEGATIVE_METRIC },
+      { state: busyState, override: { poolOccupiedSlots: 3, poolReservedSlots: 2 }, expected: MonitorRejectCodes.UI_SPATIAL_CAP_EXCEEDED },
+      { state: busyState, override: { poolOccupiedItems: 60, poolReservedItems: 41 }, expected: MonitorRejectCodes.UI_SPATIAL_CAP_EXCEEDED },
+      { state: busyState, override: { spatialInTransitItems: 6 }, expected: MonitorRejectCodes.UI_SPATIAL_I11_MISMATCH },
+      { state: busyState, override: { poolOccupiedItems: 11 }, expected: MonitorRejectCodes.UI_SPATIAL_I11_MISMATCH },
+      { state: busyState, override: { routeInFlightBadgeItems: -1 }, expected: MonitorRejectCodes.UI_UX2_INFLIGHT_BADGE_MISMATCH },
+      { state: busyState, override: { routeInFlightBadgeItems: 19 }, expected: MonitorRejectCodes.UI_UX2_INFLIGHT_BADGE_MISMATCH },
+      { state: busyState, override: { busyUnitContextComplete: false }, expected: MonitorRejectCodes.UI_UX1_UNIT_CONTEXT_MISSING },
+      { state: busyState, override: { busyUnitActiveItemCount: 0 }, expected: MonitorRejectCodes.UI_UX1_UNIT_CONTEXT_MISSING },
+      { state: idleState, override: { highlightLotExists: false }, expected: MonitorRejectCodes.UI_CUSTODY_HIGHLIGHT_TARGET_MISSING },
+      { state: busyState, override: { highlightLotExists: false }, expected: MonitorRejectCodes.UI_CUSTODY_HIGHLIGHT_TARGET_MISSING },
+    ];
+
+    for (const tc of perturbationCases) {
+      expect(renderSpatialCustody(tc.state, { ...baseSpatialCmd, ...tc.override })).toEqual({
+        kind: "Rejected",
+        code: tc.expected,
+        nextState: tc.state,
+      });
+    }
+
+    // Exact BigInt I-11 sum above IEEE-754 2^53 precision boundary (Finding #5 / R-34)
+    const twoPow53 = 9007199254740992;
+    const hugeState: MonitorUiState = {
+      ...idleState,
+      conwipActiveWipItems: twoPow53,
+    };
+    const hugeCmd: RenderSpatialCustodyCommand = {
+      ...baseSpatialCmd,
+      spatialEquipmentQueuedItems: twoPow53,
+      spatialEquipmentActiveItems: 0,
+      spatialCustodyPoolItems: 0,
+      spatialInTransitItems: 1,
+      poolOccupiedItems: 0,
+      poolReservedItems: 0,
+    };
+    expect(renderSpatialCustody(hugeState, hugeCmd)).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_SPATIAL_I11_MISMATCH,
+      nextState: hugeState,
+    });
+    expect(
+      renderSpatialCustody(hugeState, {
+        ...hugeCmd,
+        spatialInTransitItems: 0,
+      })
+    ).toEqual({
+      kind: "SucceededEmpty",
+      nextState: hugeState,
+    });
+    expect(
+      renderSpatialCustody(busyState, {
+        ...baseSpatialCmd,
+        spatialInTransitItems: 5.5,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_SPATIAL_I11_MISMATCH,
+      nextState: busyState,
+    });
+
+    // Exact BigInt dual-cap checks above IEEE-754 2^53 precision boundary (2^54 - 1 === 2^54 in Number; Finding #3 / R-34)
+    const twoPow54 = 18014398509481984;
+    expect(
+      renderSpatialCustody(idleState, {
+        ...baseSpatialCmd,
+        poolMaxBatchSlots: twoPow54,
+        poolOccupiedSlots: twoPow54,
+        poolReservedSlots: 1,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_SPATIAL_CAP_EXCEEDED,
+      nextState: idleState,
+    });
+    expect(
+      renderSpatialCustody(idleState, {
+        ...baseSpatialCmd,
+        poolMaxTotalItems: twoPow54,
+        poolOccupiedItems: 1,
+        poolReservedItems: twoPow54,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_SPATIAL_CAP_EXCEEDED,
+      nextState: idleState,
+    });
+    expect(
+      renderSpatialCustody(idleState, {
+        ...baseSpatialCmd,
+        poolOccupiedSlots: 1.5,
+      })
+    ).toEqual({
+      kind: "Rejected",
+      code: MonitorRejectCodes.UI_SPATIAL_CAP_EXCEEDED,
+      nextState: idleState,
+    });
+    expect(
+      renderSpatialCustody(idleState, {
+        ...baseSpatialCmd,
+        poolMaxBatchSlots: twoPow54,
+        poolOccupiedSlots: twoPow54,
+        poolReservedSlots: 0,
+      })
+    ).toEqual({
+      kind: "SucceededEmpty",
+      nextState: idleState,
+    });
+  });
+
+  it("excludes countsTowardConservation=false Fork side branches from UX-2 Route Graph IN-FLIGHT counts (R-18)", () => {
+    const lotRes = decodeValue(
+      {
+        workOrderId: "WO-1",
+        originalLotId: "LOT-1",
+        lotId: "LOT-1",
+        lotPhase: "Active",
+        counters: {
+          totalItems: 200,
+          totalAmountMinor: 20000,
+          completedItems: 80,
+          failedItems: 0,
+          uncertainItems: 0,
+          inFlightItems: 120,
+          pendingBreakpointItems: 0,
+          completedAmountMinor: 8000,
+          failedAmountMinor: 0,
+          uncertainAmountMinor: 0,
+          inFlightAmountMinor: 12000,
+          pendingBreakpointAmountMinor: 0,
+        },
+        awaitingToken: false,
+        activeHolds: [],
+        activeNodes: ["NODE-A3"],
+        activeProcessBatches: [
+          {
+            processBatchId: "PB-MAIN",
+            nodeId: "NODE-A3",
+            areaId: "AREA-01",
+            itemCount: 120,
+            amountMinor: 12000,
+            executionTokenId: "TK-1",
+            isDecisionPoint: true,
+            countsTowardConservation: true,
+          },
+          {
+            processBatchId: "PB-SIDE",
+            nodeId: "NODE-A3",
+            areaId: "AREA-02",
+            itemCount: 40,
+            amountMinor: 4000,
+            executionTokenId: "TK-2",
+            isDecisionPoint: false,
+            countsTowardConservation: false,
+          },
+        ],
+        pendingBreakpoints: [],
+        historySummary: {},
+        updatedAtMillis: 1700001000000,
+        lastGlobalSeq: 10,
+      },
+      LotViewSchema
+    );
+    expect(lotRes.ok).toBe(true);
+    if (lotRes.ok) {
+      expect(computeTotalRouteInFlightItems(lotRes.value)).toBe(120);
+      expect(Array.from(computeNodeInFlightItems(lotRes.value).entries())).toEqual([
+        ["NODE-A3", 120],
+      ]);
+    }
   });
 });

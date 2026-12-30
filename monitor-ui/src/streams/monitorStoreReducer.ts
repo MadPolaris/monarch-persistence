@@ -1,8 +1,6 @@
 import {
-  MonitorSseOps,
   MonitorStatusLabels,
   MonitorStoreActionTypes,
-  MonitorTableNames,
   type MonitorRejectCode,
 } from "../protocol/monitorConstants";
 import type {
@@ -13,37 +11,49 @@ import type {
   SsePatchEnvelope,
   SseSnapshotRequiredPayload,
 } from "../protocol/readSideApiSchemas";
-import type {
-  BranchView,
-  ConnectionState,
-  ControlPlaneView,
-  EquipmentAreaView,
-  InvariantViolationView,
-  LotView,
-  SplitMergeEdge,
-  TimelineView,
-  WorkOrderView,
+import {
+  EMPTY_SPATIAL_CONSERVATION_SUMMARY,
+  type BranchView,
+  type ConnectionState,
+  type ControlPlaneView,
+  type CustodyPoolView,
+  type CustodyReBatchView,
+  type DataSourceMode,
+  type DeliveryTransferView,
+  type EquipmentAreaView,
+  type InvariantViolationView,
+  type LotView,
+  type SpatialConservationSummary,
+  type SplitMergeEdge,
+  type TimelineView,
+  type WorkOrderView,
 } from "../protocol/readSideSchemas";
 import {
   INITIAL_MONITOR_UI_STATE,
   applyProjectionPatch,
   configureSplitMergeDrawer,
+  renderSpatialCustody,
   submitControlAction,
   submitEquipmentControlAction,
   switchMode,
   type ConfigureSplitMergeDrawerCommand,
   type MonitorUiState,
+  type RenderSpatialCustodyCommand,
   type SubmitControlActionCommand,
   type SubmitEquipmentControlActionCommand,
   type SwitchModeCommand,
   type UiTransitionOutcome,
 } from "../state/monitorStateMachine";
 import {
+  auxModesMatchLive,
   computeDerivedUiMetrics,
   deriveConnectionStateFromHealth,
+  detectAuxRebuildingSeq,
+  isAnySpatialHaltActive,
   mergeByKey,
-  upsertByKey,
+  mergeSpatialAuxMonotonic,
 } from "./monitorStoreHelpers";
+import { applySseTableRow } from "./monitorSsePatchFold";
 
 /**
  * Pure immutable reducer & atomic fold for `MonitorRxStore` (P0-1..P0-4, P1-1, R-30).
@@ -69,6 +79,10 @@ export interface MonitorStoreState {
   readonly timeline: ReadonlyArray<TimelineView>;
   readonly branches: ReadonlyArray<BranchView>;
   readonly splitMergeEdges: ReadonlyArray<SplitMergeEdge>;
+  readonly custodyPools: ReadonlyArray<CustodyPoolView>;
+  readonly deliveryTransfers: ReadonlyArray<DeliveryTransferView>;
+  readonly custodyReBatches: ReadonlyArray<CustodyReBatchView>;
+  readonly spatialSummary: SpatialConservationSummary;
   readonly lastRejectCode: MonitorRejectCode | undefined;
   readonly lastRejectDetail: string | undefined;
   readonly lastControlNotice: string | undefined;
@@ -89,6 +103,10 @@ export const INITIAL_MONITOR_STORE_STATE: MonitorStoreState = {
   timeline: [],
   branches: [],
   splitMergeEdges: [],
+  custodyPools: [],
+  deliveryTransfers: [],
+  custodyReBatches: [],
+  spatialSummary: EMPTY_SPATIAL_CONSERVATION_SUMMARY,
   lastRejectCode: undefined,
   lastRejectDetail: undefined,
   lastControlNotice: undefined,
@@ -102,6 +120,16 @@ export interface AuxViewsLoadedEvent {
   readonly timeline: ReadonlyArray<TimelineView>;
   readonly branches: ReadonlyArray<BranchView>;
   readonly splitMergeEdges: ReadonlyArray<SplitMergeEdge>;
+  readonly custodyPools?: ReadonlyArray<CustodyPoolView>;
+  readonly spatialSummary?: SpatialConservationSummary;
+  readonly custodyProjectionPhase?: MonitorHealthResponse["projectionPhase"];
+  readonly custodyDataSourceMode?: DataSourceMode;
+  readonly custodySnapshotSeq?: number;
+  readonly deliveryTransfers?: ReadonlyArray<DeliveryTransferView>;
+  readonly custodyReBatches?: ReadonlyArray<CustodyReBatchView>;
+  readonly transfersProjectionPhase?: MonitorHealthResponse["projectionPhase"];
+  readonly transfersDataSourceMode?: DataSourceMode;
+  readonly transfersSnapshotSeq?: number;
 }
 
 export type MonitorStoreEvent =
@@ -139,63 +167,11 @@ export type MonitorStoreEvent =
   | {
       readonly type: typeof MonitorStoreActionTypes.ConfigureSplitMerge;
       readonly cmd: ConfigureSplitMergeDrawerCommand;
+    }
+  | {
+      readonly type: typeof MonitorStoreActionTypes.RenderSpatialCustody;
+      readonly cmd: RenderSpatialCustodyCommand;
     };
-
-function applyControlPlaneRow(
-  state: MonitorStoreState,
-  op: "upsert" | "delete",
-  view: ControlPlaneView | null
-): MonitorStoreState {
-  return {
-    ...state,
-    controlPlane: op === MonitorSseOps.Delete || view === null ? undefined : view,
-  };
-}
-
-function applySseTableRow(
-  state: MonitorStoreState,
-  env: SsePatchEnvelope
-): MonitorStoreState {
-  switch (env.table) {
-    case MonitorTableNames.WorkOrderView:
-      return {
-        ...state,
-        workOrders: upsertByKey(state.workOrders, (w) => w.identity.workOrderId, env.key, env.op, env.view),
-      };
-    case MonitorTableNames.LotView:
-      return {
-        ...state,
-        lots: upsertByKey(state.lots, (l) => l.originalLotId, env.key, env.op, env.view),
-      };
-    case MonitorTableNames.ControlPlaneView:
-      return applyControlPlaneRow(state, env.op, env.view);
-    case MonitorTableNames.EquipmentAreaView:
-      return {
-        ...state,
-        areas: upsertByKey(state.areas, (a) => a.areaId, env.key, env.op, env.view),
-      };
-    case MonitorTableNames.TimelineView:
-      return {
-        ...state,
-        timeline: upsertByKey(state.timeline, (t) => String(t.globalSeq), env.key, env.op, env.view),
-      };
-    case MonitorTableNames.InvariantViolationView:
-      return {
-        ...state,
-        violations: upsertByKey(state.violations, (v) => v.violationId, env.key, env.op, env.view),
-      };
-    case MonitorTableNames.SplitMergeEdge:
-      return {
-        ...state,
-        splitMergeEdges: upsertByKey(state.splitMergeEdges, (e) => e.edgeId, env.key, env.op, env.view),
-      };
-    case MonitorTableNames.BranchView:
-      return {
-        ...state,
-        branches: upsertByKey(state.branches, (b) => b.branchId, env.key, env.op, env.view),
-      };
-  }
-}
 
 interface TransportErrorInfo {
   readonly code: MonitorRejectCode;
@@ -264,7 +240,9 @@ function reduceSsePatch(
     ...updated,
     lastEventSeq: Math.max(updated.lastEventSeq, payload.seq),
   };
-  const conn = deriveConnectionStateFromHealth(candidate.health, candidate.violations.length);
+  const conn = deriveConnectionStateFromHealth(candidate.health, candidate.violations.length, {
+    spatialSummary: candidate.spatialSummary,
+  });
   return foldUiMetricsPatch(state, candidate, conn, isLiveMode);
 }
 
@@ -304,7 +282,8 @@ function reduceSseMessage(
 function enterRebuildingState(
   state: MonitorStoreState,
   health: MonitorHealthResponse,
-  replaySeq: number
+  replaySeq: number,
+  preserveSpatialHalt: boolean
 ): MonitorStoreState {
   const modeRes = switchMode(state.ui, {
     modeAction: "EnterReplay",
@@ -312,13 +291,27 @@ function enterRebuildingState(
     controlTokenValid: false,
     controlTokenRoleMatches: false,
   });
+  const rebuildingHealth: MonitorHealthResponse = {
+    ...health,
+    projectionPhase: MonitorStatusLabels.PhaseRebuilding,
+    invariantStatus: preserveSpatialHalt
+      ? MonitorStatusLabels.InvariantFailHalted
+      : health.invariantStatus,
+  };
+  const spatialSummary: SpatialConservationSummary = preserveSpatialHalt
+    ? {
+        ...EMPTY_SPATIAL_CONSERVATION_SUMMARY,
+        i11Status: MonitorStatusLabels.InvariantFailHalted,
+      }
+    : EMPTY_SPATIAL_CONSERVATION_SUMMARY;
   const candidate: MonitorStoreState = {
     ...INITIAL_MONITOR_STORE_STATE,
     ui: modeRes.nextState,
-    health,
+    health: rebuildingHealth,
     snapshotSeq: replaySeq,
     lastEventSeq: replaySeq,
     lastHeartbeatSeq: replaySeq,
+    spatialSummary,
     snapshotRequiredReason: MonitorStatusLabels.PhaseRebuilding,
   };
   return foldUiMetricsPatch(state, candidate, MonitorStatusLabels.ConnSnapshotRequired, true);
@@ -333,10 +326,14 @@ function reduceSnapshotLoaded(
     snapshot.projectionPhase === MonitorStatusLabels.PhaseRebuilding ||
     health.projectionPhase === MonitorStatusLabels.PhaseRebuilding
   ) {
-    return enterRebuildingState(state, health, snapshot.snapshotSeq);
+    const haltActive = isAnySpatialHaltActive(state.spatialSummary, health, snapshot.spatialSummary);
+    return enterRebuildingState(state, health, snapshot.snapshotSeq, haltActive);
   }
   const sourceMatches = snapshot.dataSourceMode === state.ui.dataSourceMode;
-  const conn = deriveConnectionStateFromHealth(health, snapshot.violations.length);
+  const conn = deriveConnectionStateFromHealth(health, snapshot.violations.length, {
+    extraProjectionPhases: [snapshot.projectionPhase],
+    spatialSummary: snapshot.spatialSummary,
+  });
   const candidate: MonitorStoreState = {
     ...state,
     health,
@@ -351,6 +348,10 @@ function reduceSnapshotLoaded(
     timeline: [],
     branches: [],
     splitMergeEdges: [],
+    custodyPools: snapshot.custodyPools,
+    deliveryTransfers: snapshot.deliveryTransfers,
+    custodyReBatches: snapshot.custodyReBatches,
+    spatialSummary: snapshot.spatialSummary,
     lastControlNotice: undefined,
     snapshotRequiredReason: undefined,
   };
@@ -364,9 +365,16 @@ function reduceAuxViewsLoaded(
   if (state.ui.dataSourceMode !== MonitorStatusLabels.ModeLive) {
     return state;
   }
-  if (event.health.projectionPhase === MonitorStatusLabels.PhaseRebuilding) {
-    return enterRebuildingState(state, event.health, event.health.projectedSeq);
+  const rebuildingSeq = detectAuxRebuildingSeq(event);
+  if (rebuildingSeq !== undefined) {
+    const haltActive = isAnySpatialHaltActive(
+      state.spatialSummary,
+      event.health,
+      event.spatialSummary
+    );
+    return enterRebuildingState(state, event.health, rebuildingSeq, haltActive);
   }
+  const mergedSpatial = mergeSpatialAuxMonotonic(state, event);
   const candidate: MonitorStoreState = {
     ...state,
     health: event.health,
@@ -383,9 +391,13 @@ function reduceAuxViewsLoaded(
       event.splitMergeEdges,
       (e) => e.edgeId
     ),
+    ...mergedSpatial,
   };
-  const conn = deriveConnectionStateFromHealth(event.health, event.violations.length);
-  return foldUiMetricsPatch(state, candidate, conn, true);
+  const conn = deriveConnectionStateFromHealth(event.health, event.violations.length, {
+    extraProjectionPhases: [event.custodyProjectionPhase, event.transfersProjectionPhase],
+    spatialSummary: mergedSpatial.spatialSummary,
+  });
+  return foldUiMetricsPatch(state, candidate, conn, auxModesMatchLive(event));
 }
 
 function reduceReplayFixtureLoaded(
@@ -413,10 +425,21 @@ function reduceReplayFixtureLoaded(
     timeline: fixture.timelinesByCorrelation.flatMap((t) => t.entries),
     branches: fixture.branchesByLot.flatMap((b) => b.branches),
     splitMergeEdges: fixture.branchesByLot.flatMap((b) => b.edges),
+    custodyPools: fixture.snapshot.custodyPools,
+    deliveryTransfers: fixture.snapshot.deliveryTransfers,
+    custodyReBatches: fixture.snapshot.custodyReBatches,
+    spatialSummary: fixture.snapshot.spatialSummary,
     lastControlNotice: undefined,
     snapshotRequiredReason: undefined,
   };
-  const conn = deriveConnectionStateFromHealth(fixture.health, fixture.violations.violations.length);
+  const conn = deriveConnectionStateFromHealth(
+    fixture.health,
+    fixture.violations.violations.length,
+    {
+      extraProjectionPhases: [fixture.snapshot.projectionPhase],
+      spatialSummary: fixture.snapshot.spatialSummary,
+    }
+  );
   return foldUiMetricsPatch(state, candidate, conn, true);
 }
 
@@ -497,28 +520,53 @@ function reduceControlActionResult(
       };
 }
 
+function tryReduceDataEvent(
+  state: MonitorStoreState,
+  event: MonitorStoreEvent
+): MonitorStoreState | undefined {
+  if (event.type === MonitorStoreActionTypes.SnapshotLoaded) {
+    return reduceSnapshotLoaded(state, event.snapshot, event.health);
+  }
+  if (event.type === MonitorStoreActionTypes.AuxViewsLoaded) {
+    return reduceAuxViewsLoaded(state, event);
+  }
+  if (event.type === MonitorStoreActionTypes.ReplayFixtureLoaded) {
+    return reduceReplayFixtureLoaded(state, event.fixture);
+  }
+  if (event.type === MonitorStoreActionTypes.SseMessage) {
+    return reduceSseMessage(state, event.message);
+  }
+  if (event.type === MonitorStoreActionTypes.ControlActionResult) {
+    return reduceControlActionResult(state, event);
+  }
+  return undefined;
+}
+
+function reduceUiCommandEvent(
+  state: MonitorStoreState,
+  event: MonitorStoreEvent
+): MonitorStoreState {
+  if (event.type === MonitorStoreActionTypes.SwitchMode) {
+    return reduceSwitchMode(state, event.cmd);
+  }
+  if (event.type === MonitorStoreActionTypes.SubmitControl) {
+    return applyUiOutcome(state, submitControlAction(state.ui, event.cmd));
+  }
+  if (event.type === MonitorStoreActionTypes.SubmitEquipmentControl) {
+    return applyUiOutcome(state, submitEquipmentControlAction(state.ui, event.cmd));
+  }
+  if (event.type === MonitorStoreActionTypes.ConfigureSplitMerge) {
+    return applyUiOutcome(state, configureSplitMergeDrawer(state.ui, event.cmd));
+  }
+  if (event.type === MonitorStoreActionTypes.RenderSpatialCustody) {
+    return applyUiOutcome(state, renderSpatialCustody(state.ui, event.cmd));
+  }
+  return state;
+}
+
 export function reduceMonitorStore(
   state: MonitorStoreState,
   event: MonitorStoreEvent
 ): MonitorStoreState {
-  switch (event.type) {
-    case MonitorStoreActionTypes.SnapshotLoaded:
-      return reduceSnapshotLoaded(state, event.snapshot, event.health);
-    case MonitorStoreActionTypes.AuxViewsLoaded:
-      return reduceAuxViewsLoaded(state, event);
-    case MonitorStoreActionTypes.ReplayFixtureLoaded:
-      return reduceReplayFixtureLoaded(state, event.fixture);
-    case MonitorStoreActionTypes.SseMessage:
-      return reduceSseMessage(state, event.message);
-    case MonitorStoreActionTypes.SwitchMode:
-      return reduceSwitchMode(state, event.cmd);
-    case MonitorStoreActionTypes.SubmitControl:
-      return applyUiOutcome(state, submitControlAction(state.ui, event.cmd));
-    case MonitorStoreActionTypes.SubmitEquipmentControl:
-      return applyUiOutcome(state, submitEquipmentControlAction(state.ui, event.cmd));
-    case MonitorStoreActionTypes.ControlActionResult:
-      return reduceControlActionResult(state, event);
-    case MonitorStoreActionTypes.ConfigureSplitMerge:
-      return applyUiOutcome(state, configureSplitMergeDrawer(state.ui, event.cmd));
-  }
+  return tryReduceDataEvent(state, event) ?? reduceUiCommandEvent(state, event);
 }

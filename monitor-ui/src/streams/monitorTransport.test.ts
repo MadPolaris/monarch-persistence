@@ -16,7 +16,14 @@ import {
   executeControlHttpAction,
   type ControlPlaneConfig,
 } from "./controlPlaneClient";
-import type { MonitorStoreEvent } from "./monitorStore";
+import {
+  INITIAL_MONITOR_STORE_STATE,
+  reduceMonitorStore,
+  type MonitorStoreEvent,
+} from "./monitorStore";
+import { loadBuiltInReplayFixture } from "../protocol/demoReplayFixture";
+import { decodeValue } from "../protocol/readSideSchemas";
+import { SsePatchEnvelopeSchema } from "../protocol/readSideApiSchemas";
 
 const TEST_CFG: LiveStreamConfig = {
   baseUrl: "http://127.0.0.1:8082",
@@ -57,6 +64,50 @@ const VALID_SNAPSHOT_JSON = JSON.stringify({
   },
   areas: [],
   violations: [],
+  limit: 50,
+  offset: 0,
+  custodyPools: [],
+  deliveryTransfers: [],
+  custodyReBatches: [],
+  spatialSummary: {
+    equipmentQueuedItems: 0,
+    equipmentActiveItems: 0,
+    custodyPoolItems: 0,
+    inTransitItems: 0,
+    equipmentQueuedAmountMinor: 0,
+    equipmentActiveAmountMinor: 0,
+    custodyPoolAmountMinor: 0,
+    inTransitAmountMinor: 0,
+    i11Status: "PASS",
+  },
+});
+
+const VALID_CUSTODY_JSON = JSON.stringify({
+  snapshotSeq: 20,
+  projectionPhase: "Running",
+  dataSourceMode: "Live",
+  custodyPools: [],
+  spatialSummary: {
+    equipmentQueuedItems: 0,
+    equipmentActiveItems: 0,
+    custodyPoolItems: 0,
+    inTransitItems: 0,
+    equipmentQueuedAmountMinor: 0,
+    equipmentActiveAmountMinor: 0,
+    custodyPoolAmountMinor: 0,
+    inTransitAmountMinor: 0,
+    i11Status: "PASS",
+  },
+  limit: 50,
+  offset: 0,
+});
+
+const VALID_TRANSFERS_JSON = JSON.stringify({
+  snapshotSeq: 20,
+  projectionPhase: "Running",
+  dataSourceMode: "Live",
+  transfers: [],
+  reBatches: [],
   limit: 50,
   offset: 0,
 });
@@ -359,7 +410,7 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
     expect(events.length).toBe(0);
   });
 
-  it("hydrates /monitor/health, /monitor/violations, /monitor/timeline?aggregateId=..., and /monitor/lots/{id}/branches fail-closed with Bearer auth (P0-2, P0-3)", async () => {
+  it("hydrates /monitor/health, /monitor/violations, /monitor/custody, /monitor/transfers, /monitor/timeline?aggregateId=..., and /monitor/lots/{id}/branches fail-closed with Bearer auth (P0-2, P0-3)", async () => {
     const requestedUrls: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -375,6 +426,12 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
           return Promise.resolve(
             new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
           );
+        }
+        if (url.includes("/monitor/custody")) {
+          return Promise.resolve(new Response(VALID_CUSTODY_JSON, { status: 200 }));
+        }
+        if (url.includes("/monitor/transfers")) {
+          return Promise.resolve(new Response(VALID_TRANSFERS_JSON, { status: 200 }));
         }
         if (url.includes("/monitor/timeline?aggregateId=")) {
           return Promise.resolve(
@@ -429,6 +486,8 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
     expect(requestedUrls).toEqual([
       "http://127.0.0.1:8082/monitor/health",
       "http://127.0.0.1:8082/monitor/violations?limit=50&offset=0",
+      "http://127.0.0.1:8082/monitor/custody?limit=50&offset=0",
+      "http://127.0.0.1:8082/monitor/transfers?limit=50&offset=0",
       "http://127.0.0.1:8082/monitor/timeline?aggregateId=control-plane&limit=50",
       "http://127.0.0.1:8082/monitor/timeline?aggregateId=WO-1&limit=50",
       "http://127.0.0.1:8082/monitor/lots/LOT-1/branches",
@@ -438,6 +497,45 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
       expect(evt.timeline.map((t) => t.globalSeq)).toEqual([5, 12]);
       expect(evt.health.projectedSeq).toBe(20);
       expect(evt.violations).toEqual([]);
+      expect(evt.custodyPools).toEqual([]);
+      expect(evt.deliveryTransfers).toEqual([]);
+      expect(evt.spatialSummary?.i11Status).toBe("PASS");
+    }
+
+    // Fail-closed check: malformed /monitor/custody payload MUST emit disconnected (never swallow!)
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string | URL | Request): Promise<Response> => {
+        const url = requestUrl(input);
+        if (url.endsWith("/monitor/health")) {
+          return Promise.resolve(new Response(VALID_HEALTH_JSON, { status: 200 }));
+        }
+        if (url.includes("/monitor/violations")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
+          );
+        }
+        if (url.includes("/monitor/custody")) {
+          return Promise.resolve(new Response(JSON.stringify({ badCustody: true }), { status: 200 }));
+        }
+        if (url.includes("/monitor/transfers")) {
+          return Promise.resolve(new Response(VALID_TRANSFERS_JSON, { status: 200 }));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ originalLotId: "LOT-1", edges: [], branches: [], limit: 50, offset: 0 }),
+            { status: 200 }
+          )
+        );
+      })
+    );
+    const badCustody = await fetchLiveAuxiliaryViews(TEST_CFG, ["LOT-1"], []);
+    expect(badCustody?.type).toBe(MonitorStoreActionTypes.SseMessage);
+    if (badCustody?.type === MonitorStoreActionTypes.SseMessage) {
+      expect(badCustody.message.kind).toBe("disconnected");
+      if (badCustody.message.kind === "disconnected") {
+        expect(badCustody.message.code).toBe(MonitorRejectCodes.UI_INVALID_SCHEMA_PAYLOAD);
+      }
     }
 
     // Fail-closed check: malformed /monitor/lots/{id}/branches payload MUST emit disconnected (never swallow!)
@@ -452,6 +550,12 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
           return Promise.resolve(
             new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
           );
+        }
+        if (url.includes("/monitor/custody")) {
+          return Promise.resolve(new Response(VALID_CUSTODY_JSON, { status: 200 }));
+        }
+        if (url.includes("/monitor/transfers")) {
+          return Promise.resolve(new Response(VALID_TRANSFERS_JSON, { status: 200 }));
         }
         return Promise.resolve(
           new Response(JSON.stringify({ originalLotId: "LOT-1", edges: [], branches: [] }), {
@@ -618,6 +722,12 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
             new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
           );
         }
+        if (url.includes("/monitor/custody")) {
+          return Promise.resolve(new Response(VALID_CUSTODY_JSON, { status: 200 }));
+        }
+        if (url.includes("/monitor/transfers")) {
+          return Promise.resolve(new Response(VALID_TRANSFERS_JSON, { status: 200 }));
+        }
         if (url.includes("/monitor/stream")) {
           init?.signal?.addEventListener("abort", () => {
             sseAborted = true;
@@ -698,6 +808,12 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
             new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
           );
         }
+        if (url.includes("/monitor/custody")) {
+          return Promise.resolve(new Response(VALID_CUSTODY_JSON, { status: 200 }));
+        }
+        if (url.includes("/monitor/transfers")) {
+          return Promise.resolve(new Response(VALID_TRANSFERS_JSON, { status: 200 }));
+        }
         if (url.includes("/monitor/stream")) {
           init?.signal?.addEventListener("abort", () => {
             sseAborted = true;
@@ -740,6 +856,352 @@ describe("monitorTransport — Authenticated Fetch + ReadableStream SSE", () => 
     expect(events[1]?.type).toBe(MonitorStoreActionTypes.AuxViewsLoaded);
     if (events[1]?.type === MonitorStoreActionTypes.AuxViewsLoaded) {
       expect(events[1].health.projectionPhase).toBe("Rebuilding");
+    }
+  });
+
+  it("aborts SSE and enters honest Rebuilding when /monitor/custody or /monitor/transfers reports Rebuilding while /monitor/health is still Running (Finding #1)", async () => {
+    const rebuildingCustody = JSON.stringify({
+      snapshotSeq: 0,
+      projectionPhase: "Rebuilding",
+      dataSourceMode: "Replay",
+      custodyPools: [],
+      spatialSummary: {
+        equipmentQueuedItems: 0,
+        equipmentActiveItems: 0,
+        custodyPoolItems: 0,
+        inTransitItems: 0,
+        equipmentQueuedAmountMinor: 0,
+        equipmentActiveAmountMinor: 0,
+        custodyPoolAmountMinor: 0,
+        inTransitAmountMinor: 0,
+        i11Status: "PASS",
+      },
+      limit: 50,
+      offset: 0,
+    });
+    const rebuildingTransfers = JSON.stringify({
+      snapshotSeq: 0,
+      projectionPhase: "Rebuilding",
+      dataSourceMode: "Replay",
+      transfers: [],
+      reBatches: [],
+      limit: 50,
+      offset: 0,
+    });
+
+    for (const which of ["custody", "transfers"] as const) {
+      let sseAborted = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          const url = requestUrl(input);
+          if (url.endsWith("/monitor/health")) {
+            return Promise.resolve(new Response(VALID_HEALTH_JSON, { status: 200 }));
+          }
+          if (url.includes("/monitor/snapshot")) {
+            return Promise.resolve(new Response(VALID_SNAPSHOT_JSON, { status: 200 }));
+          }
+          if (url.includes("/monitor/violations")) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ limit: 50, offset: 0, violations: [] }), { status: 200 })
+            );
+          }
+          if (url.includes("/monitor/custody")) {
+            return Promise.resolve(
+              new Response(which === "custody" ? rebuildingCustody : VALID_CUSTODY_JSON, { status: 200 })
+            );
+          }
+          if (url.includes("/monitor/transfers")) {
+            return Promise.resolve(
+              new Response(which === "transfers" ? rebuildingTransfers : VALID_TRANSFERS_JSON, { status: 200 })
+            );
+          }
+          if (url.includes("/monitor/stream")) {
+            init?.signal?.addEventListener("abort", () => {
+              sseAborted = true;
+            });
+            const openStream = new ReadableStream<Uint8Array>({
+              start(): void {
+                // Remains open until aborted on Rebuilding
+              },
+            });
+            return Promise.resolve(
+              new Response(openStream, {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+              })
+            );
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ aggregateId: "control-plane", fromSeq: 0, limit: 50, entries: [] }), {
+              status: 200,
+            })
+          );
+        })
+      );
+
+      const events: MonitorStoreEvent[] = [];
+      await new Promise<void>((resolve) => {
+        createLiveMonitorStream(TEST_CFG).subscribe({
+          next: (evt) => {
+            events.push(evt);
+          },
+          complete: () => {
+            resolve();
+          },
+        });
+      });
+
+      expect(sseAborted).toBe(true);
+      expect(events.length).toBe(2);
+      const reduced = events.reduce(reduceMonitorStore, INITIAL_MONITOR_STORE_STATE);
+      expect(reduced.ui.dataSourceMode).toBe("Replay");
+      expect(reduced.ui.connectionState).toBe("SnapshotRequired");
+      expect(reduced.health?.projectionPhase).toBe("Rebuilding");
+      expect(reduced.custodyPools).toEqual([]);
+      expect(reduced.deliveryTransfers).toEqual([]);
+    }
+  });
+
+  it("rejects non-rebuilding aux payload with dataSourceMode!=Live and guards spatial state against stale snapshotSeq rollback (Finding #1)", () => {
+    const fixture = loadBuiltInReplayFixture();
+    if (fixture === undefined) {
+      throw new Error("expected fixture");
+    }
+    const liveHealth = { ...fixture.health, dataSourceMode: "Live" as const };
+    const liveSnap = { ...fixture.snapshot, dataSourceMode: "Live" as const };
+    const loaded = reduceMonitorStore(INITIAL_MONITOR_STORE_STATE, {
+      type: MonitorStoreActionTypes.SnapshotLoaded,
+      health: liveHealth,
+      snapshot: liveSnap,
+    });
+
+    // Apply newer SSE DeliveryTransferView delete at seq=490 -> deliveryTransfers becomes []
+    const delPatch = decodeValue(
+      {
+        seq: 490,
+        table: MonitorTableNames.DeliveryTransferView,
+        key: "XFER-901",
+        op: "delete",
+        view: null,
+      },
+      SsePatchEnvelopeSchema
+    );
+    expect(delPatch.ok).toBe(true);
+    if (!delPatch.ok) {
+      return;
+    }
+    const afterSse = reduceMonitorStore(loaded, {
+      type: MonitorStoreActionTypes.SseMessage,
+      message: { kind: "patch", payload: delPatch.value },
+    });
+    expect(afterSse.lastEventSeq).toBe(490);
+    expect(afterSse.deliveryTransfers).toEqual([]);
+    expect(afterSse.spatialSummary.inTransitItems).toBe(0);
+
+    // Stale aux poll at snapshotSeq=482 (< 490) MUST NOT overwrite newer SSE spatial state
+    const afterStalePoll = reduceMonitorStore(afterSse, {
+      type: MonitorStoreActionTypes.AuxViewsLoaded,
+      health: liveHealth,
+      violations: [],
+      timeline: [],
+      branches: [],
+      splitMergeEdges: [],
+      custodyPools: [],
+      spatialSummary: { ...liveSnap.spatialSummary, custodyPoolItems: 999 },
+      custodyProjectionPhase: "Running",
+      custodyDataSourceMode: "Live",
+      custodySnapshotSeq: 482,
+      deliveryTransfers: liveSnap.deliveryTransfers,
+      custodyReBatches: [],
+      transfersProjectionPhase: "Running",
+      transfersDataSourceMode: "Live",
+      transfersSnapshotSeq: 482,
+    });
+    expect(afterStalePoll.lastRejectCode).toBeUndefined();
+    expect(afterStalePoll.custodyPools.length).toBe(2);
+    expect(afterStalePoll.deliveryTransfers).toEqual([]);
+    expect(afterStalePoll.spatialSummary.custodyPoolItems).toBe(53);
+
+    // Fresh aux poll at snapshotSeq=490 (>= 490) with dataSourceMode="Replay" MUST reject UI_PATCH_MODE_MISMATCH atomically
+    const afterModeMismatch = reduceMonitorStore(afterSse, {
+      type: MonitorStoreActionTypes.AuxViewsLoaded,
+      health: liveHealth,
+      violations: [],
+      timeline: [],
+      branches: [],
+      splitMergeEdges: [],
+      custodyPools: [],
+      spatialSummary: liveSnap.spatialSummary,
+      custodyProjectionPhase: "Running",
+      custodyDataSourceMode: "Replay",
+      custodySnapshotSeq: 490,
+      deliveryTransfers: liveSnap.deliveryTransfers,
+      custodyReBatches: [],
+      transfersProjectionPhase: "Running",
+      transfersDataSourceMode: "Live",
+      transfersSnapshotSeq: 490,
+    });
+    expect(afterModeMismatch.lastRejectCode).toBe(MonitorRejectCodes.UI_PATCH_MODE_MISMATCH);
+    expect(afterModeMismatch.custodyPools.length).toBe(2);
+    expect(afterModeMismatch.deliveryTransfers).toEqual([]);
+  });
+
+  it("preserves sticky FAIL_HALTED spatialSummary across Rebuilding and disarms armed Control on cross-endpoint Halted/FAIL_HALTED races (Finding #1 / R-20 / R-24)", () => {
+    const fixture = loadBuiltInReplayFixture();
+    if (fixture === undefined) {
+      throw new Error("expected fixture");
+    }
+    const liveHealth = { ...fixture.health, dataSourceMode: "Live" as const };
+    const liveSnap = { ...fixture.snapshot, dataSourceMode: "Live" as const };
+
+    // 1. SnapshotLoaded Rebuilding with incoming FAIL_HALTED preserves sticky i11Status="FAIL_HALTED"
+    const rebuildFromHaltedSnap = reduceMonitorStore(INITIAL_MONITOR_STORE_STATE, {
+      type: MonitorStoreActionTypes.SnapshotLoaded,
+      health: {
+        ...liveHealth,
+        projectionPhase: "Rebuilding",
+        invariantStatus: "FAIL_HALTED",
+        dataSourceMode: "Replay",
+      },
+      snapshot: {
+        ...liveSnap,
+        snapshotSeq: 0,
+        projectionPhase: "Rebuilding",
+        dataSourceMode: "Replay",
+        custodyPools: [],
+        deliveryTransfers: [],
+        custodyReBatches: [],
+        spatialSummary: {
+          equipmentQueuedItems: 0,
+          equipmentActiveItems: 0,
+          custodyPoolItems: 0,
+          inTransitItems: 0,
+          equipmentQueuedAmountMinor: 0,
+          equipmentActiveAmountMinor: 0,
+          custodyPoolAmountMinor: 0,
+          inTransitAmountMinor: 0,
+          i11Status: "FAIL_HALTED",
+        },
+      },
+    });
+    expect(rebuildFromHaltedSnap.ui.dataSourceMode).toBe("Replay");
+    expect(rebuildFromHaltedSnap.ui.connectionState).toBe("SnapshotRequired");
+    expect(rebuildFromHaltedSnap.ui.controlChannelEnabled).toBe(false);
+    expect(rebuildFromHaltedSnap.spatialSummary.i11Status).toBe("FAIL_HALTED");
+    expect(rebuildFromHaltedSnap.spatialSummary.custodyPoolItems).toBe(0);
+    expect(rebuildFromHaltedSnap.health?.invariantStatus).toBe("FAIL_HALTED");
+
+    // 2. Armed Live Control + AuxViewsLoaded entering Rebuilding from halted spatialSummary preserves FAIL_HALTED
+    const liveLoaded = reduceMonitorStore(INITIAL_MONITOR_STORE_STATE, {
+      type: MonitorStoreActionTypes.SnapshotLoaded,
+      health: liveHealth,
+      snapshot: liveSnap,
+    });
+    const armedLive = reduceMonitorStore(liveLoaded, {
+      type: MonitorStoreActionTypes.SwitchMode,
+      cmd: {
+        modeAction: "EnableControl",
+        targetReplaySeq: 0,
+        controlTokenValid: true,
+        controlTokenRoleMatches: true,
+      },
+    });
+    expect(armedLive.ui.controlChannelEnabled).toBe(true);
+
+    const auxRebuildHalted = reduceMonitorStore(armedLive, {
+      type: MonitorStoreActionTypes.AuxViewsLoaded,
+      health: liveHealth,
+      violations: [],
+      timeline: [],
+      branches: [],
+      splitMergeEdges: [],
+      custodyProjectionPhase: "Rebuilding",
+      custodyDataSourceMode: "Replay",
+      custodySnapshotSeq: 0,
+      custodyPools: [],
+      spatialSummary: {
+        equipmentQueuedItems: 0,
+        equipmentActiveItems: 0,
+        custodyPoolItems: 0,
+        inTransitItems: 0,
+        equipmentQueuedAmountMinor: 0,
+        equipmentActiveAmountMinor: 0,
+        custodyPoolAmountMinor: 0,
+        inTransitAmountMinor: 0,
+        i11Status: "FAIL_HALTED",
+      },
+    });
+    expect(auxRebuildHalted.ui.dataSourceMode).toBe("Replay");
+    expect(auxRebuildHalted.ui.connectionState).toBe("SnapshotRequired");
+    expect(auxRebuildHalted.ui.controlChannelEnabled).toBe(false);
+    expect(auxRebuildHalted.spatialSummary.i11Status).toBe("FAIL_HALTED");
+    expect(auxRebuildHalted.health?.invariantStatus).toBe("FAIL_HALTED");
+
+    // 3. Cross-endpoint Promise.all race: health is Running/PASS, while snapshot/custody/transfers reports Halted or FAIL_HALTED
+    const raceCases = [
+      reduceMonitorStore(armedLive, {
+        type: MonitorStoreActionTypes.SnapshotLoaded,
+        health: liveHealth,
+        snapshot: { ...liveSnap, projectionPhase: "Halted" },
+      }),
+      reduceMonitorStore(armedLive, {
+        type: MonitorStoreActionTypes.SnapshotLoaded,
+        health: liveHealth,
+        snapshot: {
+          ...liveSnap,
+          spatialSummary: { ...liveSnap.spatialSummary, i11Status: "FAIL_HALTED" },
+        },
+      }),
+      reduceMonitorStore(armedLive, {
+        type: MonitorStoreActionTypes.AuxViewsLoaded,
+        health: liveHealth,
+        violations: [],
+        timeline: [],
+        branches: [],
+        splitMergeEdges: [],
+        custodyProjectionPhase: "Halted",
+        custodyDataSourceMode: "Live",
+        custodySnapshotSeq: 490,
+      }),
+      reduceMonitorStore(armedLive, {
+        type: MonitorStoreActionTypes.AuxViewsLoaded,
+        health: liveHealth,
+        violations: [],
+        timeline: [],
+        branches: [],
+        splitMergeEdges: [],
+        transfersProjectionPhase: "Halted",
+        transfersDataSourceMode: "Live",
+        transfersSnapshotSeq: 490,
+      }),
+      reduceMonitorStore(armedLive, {
+        type: MonitorStoreActionTypes.AuxViewsLoaded,
+        health: liveHealth,
+        violations: [],
+        timeline: [],
+        branches: [],
+        splitMergeEdges: [],
+        spatialSummary: { ...liveSnap.spatialSummary, i11Status: "FAIL_HALTED" },
+        custodyProjectionPhase: "Running",
+        custodyDataSourceMode: "Live",
+        custodySnapshotSeq: 490,
+      }),
+      reduceMonitorStore(INITIAL_MONITOR_STORE_STATE, {
+        type: MonitorStoreActionTypes.ReplayFixtureLoaded,
+        fixture: {
+          ...fixture,
+          snapshot: {
+            ...fixture.snapshot,
+            spatialSummary: { ...fixture.snapshot.spatialSummary, i11Status: "FAIL_HALTED" },
+          },
+        },
+      }),
+    ];
+
+    for (const raced of raceCases) {
+      expect(raced.ui.connectionState).toBe("ProjectionHalted");
+      expect(raced.ui.controlChannelEnabled).toBe(false);
     }
   });
 });

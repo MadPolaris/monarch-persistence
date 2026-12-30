@@ -46,6 +46,16 @@ export const MonitorRejectCodes = {
   UI_LOT_IDENTITY_MISMATCH: "UI_LOT_IDENTITY_MISMATCH",
   UI_INVALID_BRANCH_COUNT: "UI_INVALID_BRANCH_COUNT",
 
+  // MonitorUi.RenderSpatialCustody (23 rules — Wave 2b4)
+  UI_SPATIAL_CONSERVATION_HALT: "UI_SPATIAL_CONSERVATION_HALT",
+  UI_SPATIAL_NEGATIVE_METRIC: "UI_SPATIAL_NEGATIVE_METRIC",
+  UI_SPATIAL_INVALID_POOL_CAP: "UI_SPATIAL_INVALID_POOL_CAP",
+  UI_SPATIAL_CAP_EXCEEDED: "UI_SPATIAL_CAP_EXCEEDED",
+  UI_SPATIAL_I11_MISMATCH: "UI_SPATIAL_I11_MISMATCH",
+  UI_UX2_INFLIGHT_BADGE_MISMATCH: "UI_UX2_INFLIGHT_BADGE_MISMATCH",
+  UI_UX1_UNIT_CONTEXT_MISSING: "UI_UX1_UNIT_CONTEXT_MISSING",
+  UI_CUSTODY_HIGHLIGHT_TARGET_MISSING: "UI_CUSTODY_HIGHLIGHT_TARGET_MISSING",
+
   // Protocol / Transport Boundary Reject Codes
   UI_INVALID_JSON_SYNTAX: "UI_INVALID_JSON_SYNTAX",
   UI_INVALID_SCHEMA_PAYLOAD: "UI_INVALID_SCHEMA_PAYLOAD",
@@ -66,6 +76,9 @@ export const MonitorTableNames = {
   InvariantViolationView: "InvariantViolationView",
   SplitMergeEdge: "SplitMergeEdge",
   BranchView: "BranchView",
+  CustodyPoolView: "CustodyPoolView",
+  DeliveryTransferView: "DeliveryTransferView",
+  CustodyReBatchView: "CustodyReBatchView",
 } as const;
 
 export const MonitorSseEventNames = {
@@ -87,6 +100,8 @@ export const MonitorEndpoints = {
   Timeline: "/monitor/timeline",
   Violations: "/monitor/violations",
   Lots: "/monitor/lots",
+  Custody: "/monitor/custody",
+  Transfers: "/monitor/transfers",
 } as const;
 
 export const ControlEndpoints = {
@@ -128,16 +143,19 @@ export const MonitorStoreActionTypes = {
   SubmitEquipmentControl: "SUBMIT_EQUIPMENT_CONTROL",
   ControlActionResult: "CONTROL_ACTION_RESULT",
   ConfigureSplitMerge: "CONFIGURE_SPLIT_MERGE",
+  RenderSpatialCustody: "RENDER_SPATIAL_CUSTODY",
 } as const;
 
 export const MonitorStatusLabels = {
   InvariantPass: "PASS",
   InvariantFailHalted: "FAIL_HALTED",
+  InvariantI11: "I-11",
   ExecIdle: "Idle",
   ExecRunning: "Running",
   ExecPaused: "Paused",
   OccAvailable: "Available",
   OccOccupied: "Occupied",
+  OccPostConditioning: "PostConditioning",
   MaintenanceNormal: "Normal",
   MaintenanceDraining: "Draining",
   VerificationConfirmedNotStarted: "ConfirmedNotStarted",
@@ -168,4 +186,26 @@ export const MonitorStatusLabels = {
   TargetAuthzMode: "authzMode",
   TargetConnectionState: "connectionState",
   LotBpPaused: "BP_PAUSED",
+  PoolPhaseActive: "Active",
+  PoolPhaseDraining: "Draining",
+  PoolPhaseClosed: "Closed",
+  SlotStateReserved: "Reserved",
+  SlotStateOccupied: "Occupied",
+  DwellAlertNone: "None",
+  DwellAlertWarning: "Warning",
+  DwellAlertEscalated: "Escalated",
+  TransferStagePlanned: "Planned",
+  TransferStageAcquiring: "Acquiring",
+  TransferStageInTransit: "InTransit",
+  TransferStageDepositing: "Depositing",
+  TransferStageDelivered: "Delivered",
+  TransferStageAbortedAtSource: "AbortedAtSource",
+  TransferBindingReserved: "Reserved",
+  TransferBindingUnbound: "Unbound",
+  VerificationClear: "Clear",
+  VerificationRequired: "VerificationRequired",
+  ZoneSharedStaging: "SharedStaging",
+  ReBatchPhaseLockingSources: "LockingSources",
+  ReBatchPhaseCompleted: "Completed",
+  ReBatchPhaseAborted: "Aborted",
 } as const;

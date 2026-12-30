@@ -286,6 +286,9 @@ export function useMonitorSession(
             workOrders: snap.workOrders,
             lots: snap.lots,
             areas: snap.areas,
+            custodyPools: snap.custodyPools,
+            deliveryTransfers: snap.deliveryTransfers,
+            custodyReBatches: snap.custodyReBatches,
           };
         }
       )

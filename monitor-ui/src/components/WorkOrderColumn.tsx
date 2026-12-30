@@ -15,6 +15,7 @@ export interface WorkOrderColumnProps {
   readonly branches: ReadonlyArray<BranchView>;
   readonly selectedWorkOrderId: string | undefined;
   readonly selectedLotId: string | undefined;
+  readonly highlightedLotId?: string | undefined;
   readonly onSelectWorkOrder: (workOrderId: string | undefined) => void;
   readonly onSelectLot: (originalLotId: string) => void;
 }
@@ -155,22 +156,27 @@ function LotRowCard({
   lot,
   lotBranches,
   selected,
+  highlighted,
   onSelect,
 }: {
   readonly lot: LotView;
   readonly lotBranches: ReadonlyArray<BranchView>;
   readonly selected: boolean;
+  readonly highlighted: boolean;
   readonly onSelect: () => void;
 }): ReactElement {
   return (
     <button
       type="button"
       data-testid={`lot-card-${lot.originalLotId}`}
+      data-highlighted={highlighted ? "true" : "false"}
       onClick={onSelect}
       className={`w-full text-left p-2.5 rounded border transition-colors ${
-        selected
-          ? "border-info bg-surface-3"
-          : "border-line-1 bg-surface-2 hover:border-line-2"
+        highlighted
+          ? "border-warn bg-warn-bg"
+          : selected
+            ? "border-info bg-surface-3"
+            : "border-line-1 bg-surface-2 hover:border-line-2"
       }`}
     >
       <div className="flex items-center justify-between gap-1 text-xs">
@@ -235,6 +241,7 @@ export function WorkOrderColumn({
   branches,
   selectedWorkOrderId,
   selectedLotId,
+  highlightedLotId,
   onSelectWorkOrder,
   onSelectLot,
 }: WorkOrderColumnProps): ReactElement {
@@ -403,6 +410,9 @@ export function WorkOrderColumn({
             lot={lot}
             lotBranches={branches.filter((b) => b.originalLotId === lot.originalLotId)}
             selected={selectedLotId === lot.originalLotId}
+            highlighted={
+              highlightedLotId === lot.originalLotId || highlightedLotId === lot.lotId
+            }
             onSelect={() => {
               onSelectLot(lot.originalLotId);
             }}

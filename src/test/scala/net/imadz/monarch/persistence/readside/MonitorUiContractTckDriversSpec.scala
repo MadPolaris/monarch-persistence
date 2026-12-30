@@ -9,7 +9,7 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.{Callable, Executors, TimeUnit}
 
 /** Single-source Node bridge invoking the real TypeScript `monitor-ui/src/state/monitorStateMachine.ts` via
-  * `monitor-ui/src/bridge/earsContractCli.ts` for all 5 locked `MonitorUi*EarsContractSpec` suites (zero duplicate
+  * `monitor-ui/src/bridge/earsContractCli.ts` for all 6 locked `MonitorUi*EarsContractSpec` suites (zero duplicate
   * Scala UI state-machine logic; fail-closed non-optional response schema & bounded read timeout).
   */
 private[readside] object MonitorUiNodeBridge {
@@ -142,6 +142,29 @@ private[readside] object MonitorUiNodeBridge {
       branchCount: Long
   )
 
+  final case class RenderSpatialCustodyBridgeReq(
+      slice: String,
+      state: RequestStatePayload,
+      patchSourceMatchesMode: Boolean,
+      spatialViolationActive: Boolean,
+      spatialEquipmentQueuedItems: Long,
+      spatialEquipmentActiveItems: Long,
+      spatialCustodyPoolItems: Long,
+      spatialInTransitItems: Long,
+      poolMaxBatchSlots: Long,
+      poolMaxTotalItems: Long,
+      poolOccupiedSlots: Long,
+      poolReservedSlots: Long,
+      poolOccupiedItems: Long,
+      poolReservedItems: Long,
+      routeInFlightBadgeItems: Long,
+      activeInFlightNodeItems: Long,
+      busyUnitContextComplete: Boolean,
+      busyUnitActiveItemCount: Long,
+      highlightLotRequested: Boolean,
+      highlightLotExists: Boolean
+  )
+
   implicit val requestStateFormat: OFormat[RequestStatePayload] = Json.format[RequestStatePayload]
   implicit val fullBridgeStateFormat: OFormat[FullBridgeStatePayload] = Json.format[FullBridgeStatePayload]
   implicit val bridgeOutcomeFormat: OFormat[BridgeOutcomePayload] = Json.format[BridgeOutcomePayload]
@@ -152,6 +175,8 @@ private[readside] object MonitorUiNodeBridge {
   implicit val submitEquipControlReqFormat: OFormat[SubmitEquipmentControlBridgeReq] =
     Json.format[SubmitEquipmentControlBridgeReq]
   implicit val configureSmReqFormat: OFormat[ConfigureSplitMergeBridgeReq] = Json.format[ConfigureSplitMergeBridgeReq]
+  implicit val renderSpatialCustodyReqFormat: OFormat[RenderSpatialCustodyBridgeReq] =
+    Json.format[RenderSpatialCustodyBridgeReq]
 
   private val monitorUiDir: Path = {
     val direct = Paths.get("monitor-ui").toAbsolutePath.normalize()
@@ -580,12 +605,88 @@ final class MonitorUiSubmitEquipmentControlActionDriverSpec
   }
 }
 
-/** Umbrella suite running all 5 locked `MonitorUi` EARS Contract TCKs against the real TypeScript state machine. */
+final class MonitorUiRenderSpatialCustodyDriverSpec extends MonitorUiRenderSpatialCustodyEarsContractSpec {
+  import MonitorUiNodeBridge._
+  import MonitorUiRenderSpatialCustodyEarsContract._
+
+  private def toSnapshot(p: FullBridgeStatePayload): StateSnapshot = StateSnapshot(
+    authzMode = p.authzMode,
+    availableUnits = p.availableUnits,
+    busyUnits = p.busyUnits,
+    connectionState = p.connectionState,
+    controlChannelEnabled = p.controlChannelEnabled,
+    conwipActiveWipItems = p.conwipActiveWipItems,
+    dataSourceMode = p.dataSourceMode,
+    escalationAlertLevel = p.escalationAlertLevel,
+    inFlightItems = p.inFlightItems,
+    liveBadgeVisible = p.liveBadgeVisible,
+    pendingBreakpointItems = p.pendingBreakpointItems,
+    replayBadgeVisible = p.replayBadgeVisible,
+    replaySeq = p.replaySeq,
+    totalUnits = p.totalUnits,
+    uncertainHeldItems = p.uncertainHeldItems
+  )
+
+  override protected def driveRenderSpatialCustody(w: Witness): ExecutionResult = {
+    val s = w.state
+    val resp = call(
+      RenderSpatialCustodyBridgeReq(
+        slice = "RenderSpatialCustody",
+        state = RequestStatePayload(
+          authzMode = s.authzMode,
+          availableUnits = s.availableUnits,
+          bandwidthEncoding = None,
+          busyUnits = s.busyUnits,
+          connectionState = s.connectionState,
+          conservationDeltaAmountMinor = None,
+          conservationDeltaItems = None,
+          conservationRedAlert = None,
+          controlChannelEnabled = s.controlChannelEnabled,
+          conwipActiveWipItems = s.conwipActiveWipItems,
+          dataSourceMode = s.dataSourceMode,
+          escalationAlertLevel = Some(s.escalationAlertLevel),
+          inFlightItems = s.inFlightItems,
+          liveBadgeVisible = s.liveBadgeVisible,
+          pendingBreakpointItems = s.pendingBreakpointItems,
+          replayBadgeVisible = s.replayBadgeVisible,
+          replaySeq = s.replaySeq,
+          timelineAxisMode = None,
+          totalUnits = s.totalUnits,
+          uncertainHeldItems = s.uncertainHeldItems
+        ),
+        patchSourceMatchesMode = w.patchSourceMatchesMode,
+        spatialViolationActive = w.spatialViolationActive,
+        spatialEquipmentQueuedItems = w.spatialEquipmentQueuedItems,
+        spatialEquipmentActiveItems = w.spatialEquipmentActiveItems,
+        spatialCustodyPoolItems = w.spatialCustodyPoolItems,
+        spatialInTransitItems = w.spatialInTransitItems,
+        poolMaxBatchSlots = w.poolMaxBatchSlots,
+        poolMaxTotalItems = w.poolMaxTotalItems,
+        poolOccupiedSlots = w.poolOccupiedSlots,
+        poolReservedSlots = w.poolReservedSlots,
+        poolOccupiedItems = w.poolOccupiedItems,
+        poolReservedItems = w.poolReservedItems,
+        routeInFlightBadgeItems = w.routeInFlightBadgeItems,
+        activeInFlightNodeItems = w.activeInFlightNodeItems,
+        busyUnitContextComplete = w.busyUnitContextComplete,
+        busyUnitActiveItemCount = w.busyUnitActiveItemCount,
+        highlightLotRequested = w.highlightLotRequested,
+        highlightLotExists = w.highlightLotExists
+      )
+    )
+    val outcome =
+      mapOutcome(resp.outcome, Outcome.Rejected, Outcome.Transitioned, Outcome.SucceededEmpty, Outcome.Other)
+    ExecutionResult(toSnapshot(resp.before), outcome, toSnapshot(resp.after))
+  }
+}
+
+/** Umbrella suite running all 6 locked `MonitorUi` EARS Contract TCKs against the real TypeScript state machine. */
 final class MonitorUiContractTckDriversSpec
     extends Suites(
       new MonitorUiSwitchModeDriverSpec,
       new MonitorUiApplyProjectionPatchDriverSpec,
       new MonitorUiSubmitControlActionDriverSpec,
       new MonitorUiSubmitEquipmentControlActionDriverSpec,
-      new MonitorUiConfigureSplitMergeDrawerDriverSpec
+      new MonitorUiConfigureSplitMergeDrawerDriverSpec,
+      new MonitorUiRenderSpatialCustodyDriverSpec
     )

@@ -13,6 +13,7 @@ import {
   INITIAL_MONITOR_UI_STATE,
   applyProjectionPatch,
   configureSplitMergeDrawer,
+  renderSpatialCustody,
   submitControlAction,
   submitEquipmentControlAction,
   switchMode,
@@ -21,7 +22,7 @@ import {
 } from "../state/monitorStateMachine";
 
 /**
- * Single-Source Node CLI Bridge for all 5 locked Scala `MonitorUi*EarsContractSpec.scala` TCKs.
+ * Single-Source Node CLI Bridge for all 6 locked Scala `MonitorUi*EarsContractSpec.scala` TCKs.
  *
  * Reads newline-delimited JSON witness requests from stdin, validates strictly via Zod,
  * executes the REAL TypeScript `monitorStateMachine.ts`, and emits JSON results on stdout.
@@ -135,12 +136,36 @@ const ConfigureSplitMergeDrawerRequestSchema = z.object({
   branchCount: IntSchema,
 }).strict();
 
+const RenderSpatialCustodyRequestSchema = z.object({
+  slice: z.literal("RenderSpatialCustody"),
+  state: PartialStateSchema,
+  patchSourceMatchesMode: z.boolean(),
+  spatialViolationActive: z.boolean(),
+  spatialEquipmentQueuedItems: IntSchema,
+  spatialEquipmentActiveItems: IntSchema,
+  spatialCustodyPoolItems: IntSchema,
+  spatialInTransitItems: IntSchema,
+  poolMaxBatchSlots: IntSchema,
+  poolMaxTotalItems: IntSchema,
+  poolOccupiedSlots: IntSchema,
+  poolReservedSlots: IntSchema,
+  poolOccupiedItems: IntSchema,
+  poolReservedItems: IntSchema,
+  routeInFlightBadgeItems: IntSchema,
+  activeInFlightNodeItems: IntSchema,
+  busyUnitContextComplete: z.boolean(),
+  busyUnitActiveItemCount: IntSchema,
+  highlightLotRequested: z.boolean(),
+  highlightLotExists: z.boolean(),
+}).strict();
+
 const BridgeRequestSchema = z.discriminatedUnion("slice", [
   SwitchModeRequestSchema,
   ApplyProjectionPatchRequestSchema,
   SubmitControlActionRequestSchema,
   SubmitEquipmentControlActionRequestSchema,
   ConfigureSplitMergeDrawerRequestSchema,
+  RenderSpatialCustodyRequestSchema,
 ]);
 
 type PartialState = z.infer<typeof PartialStateSchema>;
@@ -188,6 +213,8 @@ function executeRequest(req: BridgeRequest): {
       return { before, outcome: submitEquipmentControlAction(before, req) };
     case "ConfigureSplitMergeDrawer":
       return { before, outcome: configureSplitMergeDrawer(before, req) };
+    case "RenderSpatialCustody":
+      return { before, outcome: renderSpatialCustody(before, req) };
   }
 }
 

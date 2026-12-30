@@ -349,7 +349,9 @@
             "lotId": "LOT-2201",
             "itemCount": 80,
             "byteSize": 8000,
-            "originalLotId": "LOT-2201"
+            "originalLotId": "LOT-2201",
+            "registeredAtMillis": 1700001800000,
+            "amountMinor": 80000
           },
           {
             "processBatchId": "PB-772",
@@ -357,7 +359,9 @@
             "lotId": "LOT-2201",
             "itemCount": 60,
             "byteSize": 6000,
-            "originalLotId": "LOT-2201"
+            "originalLotId": "LOT-2201",
+            "registeredAtMillis": 1700001920000,
+            "amountMinor": 60000
           }
         ],
         "units": [
@@ -380,7 +384,10 @@
               "enteredAtMillis": 1700001010000,
               "departedAtMillis": 1700001045000
             },
-            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"]
+            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"],
+            "activeWorkOrderId": "WO-1042",
+            "activeLotId": "LOT-2201",
+            "activeItemCount": 120
           },
           {
             "equipmentId": "DEV-02",
@@ -413,26 +420,20 @@
         "maxBytes": 65536,
         "maxBatchItems": 200,
         "maxConcurrentBatches": 3,
-        "allocatedItems": 320,
-        "queuedItems": 200,
-        "inFlightItems": 120,
-        "usedBytes": 38000,
+        "allocatedItems": 140,
+        "queuedItems": 80,
+        "inFlightItems": 60,
+        "usedBytes": 24000,
         "queuedBatches": [
           {
             "processBatchId": "PB-801",
             "workOrderId": "WO-1045",
             "lotId": "LOT-2207",
-            "itemCount": 120,
-            "byteSize": 12000,
-            "originalLotId": "LOT-2207"
-          },
-          {
-            "processBatchId": "PB-802",
-            "workOrderId": "WO-1042",
-            "lotId": "LOT-2201",
             "itemCount": 80,
             "byteSize": 8000,
-            "originalLotId": "LOT-2201"
+            "originalLotId": "LOT-2207",
+            "registeredAtMillis": 1700001840000,
+            "amountMinor": 80000
           }
         ],
         "units": [
@@ -440,7 +441,7 @@
             "equipmentId": "DEV-03",
             "areaId": "AREA-02",
             "executionState": "Paused",
-            "occupancyPhase": "PostConditioning",
+            "occupancyPhase": "Occupied",
             "activeAreaBatchId": "EAB-389",
             "taskRunEpoch": 11,
             "transitionEpoch": 4,
@@ -457,7 +458,10 @@
               "enteredAtMillis": 1700001012000,
               "departedAtMillis": 1700001055000
             },
-            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"]
+            "capabilities": ["Abort", "GracefulStop", "Pause", "Prepare", "Resume", "Start"],
+            "activeWorkOrderId": "WO-1045",
+            "activeLotId": "LOT-2207",
+            "activeItemCount": 60
           }
         ],
         "updatedAtMillis": 1700002140000,
@@ -504,7 +508,172 @@
     ],
     "violations": [],
     "limit": 50,
-    "offset": 0
+    "offset": 0,
+    "custodyPools": [
+      {
+        "poolId": "POOL-AREA01-OUT",
+        "zoneKind": "AreaOutput",
+        "boundAreaId": "AREA-01",
+        "poolPhase": "Active",
+        "maxBatchSlots": 6,
+        "maxTotalItems": 200,
+        "occupiedSlots": 1,
+        "reservedSlots": 0,
+        "occupiedItems": 33,
+        "reservedItems": 0,
+        "occupiedAmountMinor": 33000,
+        "reservedAmountMinor": 0,
+        "partitions": [
+          {
+            "partitionId": "PART-A1-MAIN",
+            "maxBatchSlots": 4,
+            "maxTotalItems": 120,
+            "occupiedSlots": 1,
+            "reservedSlots": 0,
+            "occupiedItems": 33,
+            "reservedItems": 0,
+            "occupiedAmountMinor": 33000,
+            "reservedAmountMinor": 0
+          },
+          {
+            "partitionId": "PART-A1-OVERFLOW",
+            "maxBatchSlots": 2,
+            "maxTotalItems": 80,
+            "occupiedSlots": 0,
+            "reservedSlots": 0,
+            "occupiedItems": 0,
+            "reservedItems": 0,
+            "occupiedAmountMinor": 0,
+            "reservedAmountMinor": 0
+          }
+        ],
+        "entries": [
+          {
+            "slotId": "SLOT-A1-01",
+            "partitionId": "PART-A1-MAIN",
+            "processBatchId": "PB-773",
+            "workOrderId": "WO-1042",
+            "lotId": "LOT-2201",
+            "originalLotId": "LOT-2201",
+            "entryId": "ENT-773",
+            "reservationId": "RES-773",
+            "itemCount": 33,
+            "amountMinor": 33000,
+            "slotState": "Occupied",
+            "dwellAlertLevel": "Warning",
+            "storedAtMillis": 1700001300000,
+            "targetNextNode": "NODE-A4"
+          }
+        ],
+        "updatedAtMillis": 1700002200000,
+        "lastGlobalSeq": 482
+      },
+      {
+        "poolId": "POOL-STAGING-01",
+        "zoneKind": "SharedStaging",
+        "poolPhase": "Active",
+        "maxBatchSlots": 8,
+        "maxTotalItems": 300,
+        "occupiedSlots": 1,
+        "reservedSlots": 1,
+        "occupiedItems": 20,
+        "reservedItems": 30,
+        "occupiedAmountMinor": 20000,
+        "reservedAmountMinor": 30000,
+        "partitions": [
+          {
+            "partitionId": "PART-STG-FAST",
+            "maxBatchSlots": 4,
+            "maxTotalItems": 150,
+            "occupiedSlots": 1,
+            "reservedSlots": 1,
+            "occupiedItems": 20,
+            "reservedItems": 30,
+            "occupiedAmountMinor": 20000,
+            "reservedAmountMinor": 30000
+          },
+          {
+            "partitionId": "PART-STG-HOLD",
+            "maxBatchSlots": 4,
+            "maxTotalItems": 150,
+            "occupiedSlots": 0,
+            "reservedSlots": 0,
+            "occupiedItems": 0,
+            "reservedItems": 0,
+            "occupiedAmountMinor": 0,
+            "reservedAmountMinor": 0
+          }
+        ],
+        "entries": [
+          {
+            "slotId": "SLOT-STG-01",
+            "partitionId": "PART-STG-FAST",
+            "processBatchId": "PB-803",
+            "workOrderId": "WO-1045",
+            "lotId": "LOT-2207",
+            "originalLotId": "LOT-2207",
+            "entryId": "ENT-803",
+            "reservationId": "RES-803",
+            "itemCount": 20,
+            "amountMinor": 20000,
+            "slotState": "Occupied",
+            "dwellAlertLevel": "Escalated",
+            "storedAtMillis": 1699998600000,
+            "targetNextNode": "NODE-A6"
+          },
+          {
+            "slotId": "SLOT-STG-02",
+            "partitionId": "PART-STG-FAST",
+            "processBatchId": "PB-802",
+            "workOrderId": "WO-1045",
+            "lotId": "LOT-2207",
+            "originalLotId": "LOT-2207",
+            "reservationId": "RES-901",
+            "itemCount": 30,
+            "amountMinor": 30000,
+            "slotState": "Reserved",
+            "dwellAlertLevel": "None",
+            "reservationExpiresAtMillis": 1700002800000
+          }
+        ],
+        "updatedAtMillis": 1700002200000,
+        "lastGlobalSeq": 482
+      }
+    ],
+    "deliveryTransfers": [
+      {
+        "transferId": "XFER-901",
+        "processBatchId": "PB-802",
+        "workOrderId": "WO-1045",
+        "lotId": "LOT-2207",
+        "itemCount": 30,
+        "amountMinor": 30000,
+        "custodyStage": "InTransit",
+        "destBinding": "Reserved",
+        "verificationStatus": "Clear",
+        "sourceLocation": "POOL-AREA01-OUT",
+        "destLocation": "POOL-STAGING-01",
+        "reservationId": "RES-901",
+        "leaseExpiresAtMillis": 1700002800000,
+        "attemptEpoch": 1,
+        "divertCount": 0,
+        "conveyanceUnitId": "AGV-07",
+        "updatedAtMillis": 1700002190000,
+        "lastGlobalSeq": 482
+      }
+    ],
+    "custodyReBatches": [],
+    "spatialSummary": {
+      "equipmentQueuedItems": 220,
+      "equipmentActiveItems": 400,
+      "custodyPoolItems": 53,
+      "inTransitItems": 30,
+      "equipmentQueuedAmountMinor": 220000,
+      "equipmentActiveAmountMinor": 400000,
+      "custodyPoolAmountMinor": 53000,
+      "inTransitAmountMinor": 30000,
+      "i11Status": "PASS"
+    }
   },
   "controlPlane": {
     "controlPlane": {
