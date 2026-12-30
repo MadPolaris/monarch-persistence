@@ -3129,16 +3129,20 @@ def run_ring5_retrospective(
         else collect_cross_repo_diff(config, base_ref=base_sha)
     )
 
-    def _compact_feedback_items(items: list[dict[str, Any]], per_item_excerpt_cap: int = 8000) -> list[dict[str, Any]]:
+    def _compact_feedback_items(items: list[dict[str, Any]], per_item_excerpt_cap: int = 12000) -> list[dict[str, Any]]:
         compacted: list[dict[str, Any]] = []
         for item in items[-20:]:
             entry = dict(item)
             excerpt = entry.get("excerpt")
             if isinstance(excerpt, str):
-                # R-37: Strip verbose File Audit Coverage markdown tables so Findings #1..#N are never truncated away
+                # R-37 / R-41: Jump directly to Findings section (stripping verbose coverage tables & attack matrix)
                 if entry.get("source") == "reviewer_reject" and len(excerpt) > per_item_excerpt_cap:
-                    kept_lines = [ln for ln in excerpt.splitlines() if not ln.lstrip().startswith("|")]
-                    excerpt = "\n".join(kept_lines)
+                    findings_match = re.search(r"(?m)^#{2,3}\s+(?:3\.\s+)?Findings\b", excerpt)
+                    if findings_match:
+                        excerpt = excerpt[findings_match.start() :]
+                    else:
+                        kept_lines = [ln for ln in excerpt.splitlines() if not ln.lstrip().startswith("|")]
+                        excerpt = "\n".join(kept_lines)
                 if len(excerpt) > per_item_excerpt_cap:
                     excerpt = (
                         excerpt[: per_item_excerpt_cap // 2]

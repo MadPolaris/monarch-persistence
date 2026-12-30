@@ -446,5 +446,45 @@
     "fix": "在 monarch_pipeline.py 实装按 '### 3. Findings' 段落提取写入 Feedback Ledger(剥离文件覆盖表与 Attack Matrix、上限提至 12,000 字符)，修复 round_feedback_count 持久化计数，并在 Ring 5 注入前生成结构化全轮 stage/phase token 与耗时预聚合表替代原始 20k 截断",
     "expect": "Ring 5 缺陷正文与全轮 token/耗时账单覆盖率由 ~55% 升至 100%，自动化看板指标零失真",
     "after": "W2b4-06"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "specifier",
+    "problem": "回填 W2b4-05/06 切片与规约改进：拆分为 W2b4-07a(5 生产文件/+2,376 prod LOC)成功将 --tier2 由 42-47m 压至 15.9-16.9m(均 16.52m)且 rc=124 归零(0/4)，但将含 30 个新 *RejectCodes、Split/Merge I-10 血缘与 Saga 预检逻辑的 W2b4-07a 标为 infra(ears_files=[])跳过 specify，致 code approve 率由 33.3% 跌至 25.0%(1/4，3 轮 REJECT 共 14 code-defect + 3 test-gap)",
+    "fix": "在 ../.agents/skills/ub-mode-workflow/SKILL.md、AGENTS.md、scripts/verify-p0-contract.mjs 与 ../metarch-truthsrc/lib/ears/ 收紧 infra 豁免边界，强制新增 *RejectCodes 或跨聚合守恒/血缘/状态机逻辑的 Glue 切片(含 W2b4-07b)先落轻量契约矩阵与拒码 1:1 校验，登记 R-41",
+    "expect": "yield(code reviewer approve率)↑（由 25.0% 提升至 >=50%），消除无规约 Glue 切片 14 项级 code-defect 逃逸，cost(tok/rule)↓",
+    "after": "W2b4-07a"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "gate",
+    "problem": "回填 W2b4-05/06 门禁改进：--tier2 保持 100%(3/3)，但 harden approve 率由 100%(W2b4-06)回落至 50.0%(1/2)——ActorBackedReBatchExecutor#17(- -> +)/#23(<= -> <)、Executors#25/#101(>=1L -> >1L)及双文件复制的 formatAskFailure 存活变异穿透 --tier2，且 r.take(prefix.length) shouldBe prefix 绕过 startWith 弱断言禁令、3 处 .head/.min 迟至 79.99s sbt 才被 Scapegoat 拦截",
+    "fix": "在 scripts/monarch-persistence-gate.sh 接入 Tier-0 传感器(HYGIENE_UNSAFE_TRAVERSABLE_METHOD、HYGIENE_WEAK_ASSERTION_PREFIX_SLICE、HYGIENE_DUPLICATE_LOCAL_HELPER、HYGIENE_PASSIVE_ACTOR_STUB)，并在 --tier2 变异门禁启用高危 ARITHMETIC/RELATIONAL_BOUNDARY/BOOLEAN_CONNECTOR --max-high-risk-survived 0 与 R-41 双夹具下边界法则",
+    "expect": "yield(harden reviewer approve率)↑（由 50.0% 恢复至 >=85%），将 Scapegoat 与高危存活变异返工前置拦截，cycle(min/rule)↓",
+    "after": "W2b4-07a"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "pipeline",
+    "problem": "回填 W2b4-04/05/06 pipeline 改进连续 4 波未完全兑现：rc=124 与 rc=3 维持 0%(0/4)，但同 diff 门禁缓存仍未落地致 W2b4-07a harden Run1(15.91m)中断后 Run2 原样重跑 --tier2(16.75m)纯浪费 15.91m，且 harden Run2 Att2 worker 修复 4 项 test-gap 仍耗时 16.80m(较 W2b4-04 17.61m/W2b4-05 17.3m 几乎持平，未达 <=5-6m 目标)",
+    "fix": "在启动 W2b4-07b 前优先落地 monarch_pipeline.py 基于 (HEAD, git_status_hash, gate_cmd) 的同提交门禁缓存，并向 harden worker 注入精确存活变异行号与单文件 --targets 命令，在 .pipeline/prompts/harden.md 硬禁 worker 内跑全量 --tier2",
+    "expect": "cycle(min/rule)↓（harden worker 由 16.8m 压至 <=6m，消除中断重启 15.9m+ 重复 --tier2，单轮总耗时由 154m 降至 <=85m）",
+    "after": "W2b4-07a"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "reviewer",
+    "problem": "回填 W2b4-04/05/06 审查优化连续 4 波未兑现：W2b4-07a 审查 token 占比仍高达 63.1%(1.66M/2.62M tok，与 W2b4-05 63.5%/W2b4-06 63.25% 持平，远高于 <=40% 目标)，code Att3(343.1k, +33.6%)与 Run2 Att2 0 缺陷 APPROVE(283.0k, +10.2%)均高于首审(256.9k)，harden Att2 0 缺陷 APPROVE(227.5k)仅降 12.3% 且全部 6 审钉死 gemini-4-neon-high",
+    "fix": "在启动 W2b4-07b 前合入 monarch_pipeline.py 与 .pipeline/prompts/code_reviewer.md、harden_reviewer.md 的 attempt>=2 增量复审上下文裁剪(仅注前轮 Findings 与增量 diff)，并对 --tier2 全绿且仅核验 test-gap 的 harden 复审启用低成本模型阶梯",
+    "expect": "cost(tok/rule)↓（复审 token 降 45%-55%，审查总占比由 63.1% 压至 <=40%），同时维持 yield 稳定",
+    "after": "W2b4-07a"
+  },
+  {
+    "date": "2026-12-30",
+    "link": "ledger",
+    "problem": "回填 W2b4-04/05/06 ledger 修复连续 4 波未兑现：run_id 对齐维持 100%(18/18 行)，但 W2b4-07a 全部 4 次 reviewer REJECT(14.9k-23.3k 字符)仍因未剥离 10-Dimension Attack Matrix 被 8,000 字符截断丢失 Findings #1-#5(>70% 缺陷正文)，slices.json 的 round_feedback_count 仍为 0(实际 5 条)，且 Run1 Att1/Run2 Att1 handoff 修改缺 audit.jsonl worker 账单",
+    "fix": "在 monarch_pipeline.py 实装按 '### 3. Findings' 段落提取写入 Feedback Ledger(剥离覆盖表与 Attack Matrix、上限提至 12,000 字符)、修复 round_feedback_count 持久化计数，并为 handoff/重跑入口补齐 audit.jsonl 遥测记录",
+    "expect": "Ring 5 缺陷正文与全轮耗时/token 账单覆盖率由 <30% 升至 100%，看板与自动复盘统计零失真",
+    "after": "W2b4-07a"
   }
 ]

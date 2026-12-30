@@ -62,6 +62,7 @@ const ZERO_TOLERANCE_RULES = new Set([
   "HYGIENE_FAIL_OPEN_OPTION_FORALL",
   "HYGIENE_JDBC_OPTION_EMPTY_STRING",
   "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
+  "HYGIENE_UNSAFE_TRAVERSABLE_METHOD",
 ]);
 
 const RULES = [
@@ -96,6 +97,7 @@ const RULES = [
   "HYGIENE_FAIL_OPEN_OPTION_FORALL",
   "HYGIENE_JDBC_OPTION_EMPTY_STRING",
   "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
+  "HYGIENE_UNSAFE_TRAVERSABLE_METHOD",
   "HYGIENE_FILE_SIZE_LIMIT",
   "HYGIENE_TEST_FILE_LOC_CAP",
   "HYGIENE_SWALLOWED_ERROR",
@@ -602,6 +604,21 @@ function scanFile(filePath, repoRoot) {
         line: lineNo,
         rule: "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE",
         excerpt: `${raw.trim().slice(0, 100)} (use targeted store query / loadStateWithoutTimeline on hot read paths per R-39)`,
+      });
+    }
+
+    // R-41 (ZERO TOLERANCE): unsafe traversable methods (.head/.tail/.init/.last/.min/.max) in custody/ & readside/
+    // Catches Scapegoat UnsafeTraversableMethods in < 1s Tier-0 instead of waiting for sbt compilation.
+    if (
+      /(?:^|\/)(?:custody|readside)\//.test(rel) &&
+      !trimmed.startsWith("|") &&
+      /(?<!\bmath)\.(?:head|tail|init|last|min|max)\b(?!\s*=|-)/.test(codeWithoutStrings)
+    ) {
+      findings.push({
+        file: rel,
+        line: lineNo,
+        rule: "HYGIENE_UNSAFE_TRAVERSABLE_METHOD",
+        excerpt: `${raw.trim().slice(0, 100)} (use .headOption/.lastOption/.minOption/.maxOption instead of unsafe traversable methods per R-41)`,
       });
     }
 

@@ -1916,19 +1916,109 @@
     }
   },
   {
-    "id": "W2b4-07",
+    "id": "W2b4-07a",
     "slice_kind": "infra",
     "profile": "scala-persistence",
     "stages": [
       "code",
       "harden"
     ],
-    "title": "Slice 7 [Glue 4 · Runtime Orchestration] CustodyDeliveryCoordinator (Outbox->Classifier->Lot->RouteEdge.convert->DeliveryTransfer->Pull) & Bootstrap End-to-End Wiring (Zero Scope Relaxation, 88/88 TCKs)",
-    "status": "pending",
+    "title": "Slice 7a [Glue 4a · Routing, Planning & Actor SPI Executors] StepRouteRegistry (F-01), CustodyDeliveryPlanner (I-11 Raw-ID & Overflow-Safe Capacity) & ActorBacked Conveyance/ReBatch Executors",
+    "status": "done",
     "depends_on": [
       "W2b4-06"
     ],
-    "slice_spec": "CustodyDeliveryCoordinator*Spec Custody*Spec Equipment*Spec Lot*Spec",
+    "slice_spec": "CustodyDeliveryFoundationUnitSpec CustodyDeliveryExecutorUnitSpec Custody*Spec Equipment*Spec Lot*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-4.1",
+      "REQ-5.1"
+    ],
+    "anti_regression": [
+      "F-01",
+      "F-05",
+      "F-10",
+      "R-01",
+      "R-10",
+      "R-15",
+      "R-17",
+      "R-21",
+      "R-22",
+      "R-26",
+      "R-34"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/custody/StepRouteRegistry.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryModel.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryPlanner.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryExecutors.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryReBatchExecutor.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryFoundationUnitSpec.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryExecutorUnitSpec.scala"
+    ],
+    "ears_focus": "Dedicated foundation glue slice (ZERO --tck-scope relaxation; 88/88 locked TCKs intact): deliver the pure F-01 single-source StepRouteRegistry (pass-through protection, conservation check, rework-edge validation), overflow-safe CustodyDeliveryPlanner (raw poolId/areaId I-11 LocationRef parity, BatchDispatchComparator ranking, dual-cap slot selection, CONWIP delta builders, LotTokenScope validation), and production ActorBackedConveyanceExecutor & ActorBackedReBatchExecutor SPI implementations with multi-slot SlotNotVacant retry and visitedNodes inheritance.",
+    "slice_start_sha": "4df1273",
+    "completed_stages": [
+      "code",
+      "harden"
+    ],
+    "approved_gates": [
+      "ring5_retro"
+    ],
+    "pending_human_gate": null,
+    "retro_report": "/Users/zhongdj/Workspaces/mad-polaris/monarch-persistence/.pipeline/retro/W2b4-07a_ring5_attribution.md",
+    "round_feedback_count": 5,
+    "last_commit": "34cf0d3",
+    "blocked_reason": null,
+    "human_signoff_log": [
+      {
+        "ts": "2026-12-30T22:41:44.892669+00:00",
+        "gate": "ring5_retro",
+        "note": "Ring 5 R-41: Tier-0 HYGIENE_UNSAFE_TRAVERSABLE_METHOD (57/57 Scala probes PASS), Feedback Ledger Findings extraction (12k cap), AGENTS.md & catalog aligned at R-01..R-41"
+      }
+    ],
+    "worker_sessions": {
+      "code": "c6518c7d-66ac-413c-b755-68075c82aaee",
+      "harden": "837a5fa5-043c-4fdb-a27b-69e616a6116f"
+    },
+    "worker_session_usage": {
+      "c6518c7d-66ac-413c-b755-68075c82aaee": {
+        "input_tokens": 207999,
+        "output_tokens": 57592,
+        "thinking_tokens": 23270,
+        "cache_read_tokens": 1916823,
+        "total_tokens": 265591
+      },
+      "837a5fa5-043c-4fdb-a27b-69e616a6116f": {
+        "input_tokens": 187704,
+        "output_tokens": 36665,
+        "thinking_tokens": 18988,
+        "cache_read_tokens": 3550009,
+        "total_tokens": 224369
+      }
+    },
+    "worker_resume_counts": {
+      "code": 0,
+      "harden": 0
+    }
+  },
+  {
+    "id": "W2b4-07b",
+    "slice_kind": "infra",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 7b [Glue 4b · ADT Coordinator & Full-Stack Bootstrap] Explicit BatchLifecycle/TransferPhase ADT CustodyDeliveryCoordinator & CustodyDeliveryBootstrap End-to-End Wiring (Zero Scope Relaxation, 88/88 TCKs)",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-07a"
+    ],
+    "slice_spec": "CustodyDelivery*Spec Custody*Spec Equipment*Spec Lot*Spec",
     "tier2_extra_args": "",
     "reqs": [
       "REQ-1.2",
@@ -1947,16 +2037,19 @@
       "R-15",
       "R-17",
       "R-21",
-      "R-22"
+      "R-22",
+      "R-26",
+      "R-27",
+      "R-34"
     ],
     "ears_files": [],
     "target_files": [
       "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinator.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryState.scala",
       "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryBootstrap.scala",
-      "src/main/scala/net/imadz/monarch/persistence/custody/StepRouteRegistry.scala",
       "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinatorSpec.scala"
     ],
-    "ears_focus": "Dedicated full-stack glue slice with ZERO --tck-scope relaxation (enforcing 88/88 locked TCKs wired): wire stateless CustodyDeliveryCoordinator + Bootstrap to replace all no-op LotCallbacks/EquipmentHostCallbacks and manual demo orchestration scripts — chaining EquipmentHost Outbox -> Classifier -> Lot.SettleFeedback -> RouteFactory/RouteEdge.convert (F-01 single source) -> DeliveryTransfer (direct transport when downstream open, AreaOutput/SharedStaging CustodyPool when busy/stopped) -> EquipmentManager.RegisterBatch/PullBatch (via BatchDispatchComparator) and explicit CustodyReBatch orchestration; verify zero dead islands from Bootstrap entrypoint to runtime execution.",
+    "ears_focus": "Dedicated full-stack runtime orchestration slice built on W2b4-07a with ZERO --tck-scope relaxation (88/88 locked TCKs wired): wire explicit single-source BatchLifecycle/TransferPhase ADT CustodyDeliveryCoordinator + pure ReBatchLineageLedger + CustodyDeliveryBootstrap to replace all no-op LotCallbacks/EquipmentHostCallbacks and manual demo scripts; verify real-time ReadSideFold I-11 parity, idempotent outbox redelivery, watched actor rollback, and zero dead islands.",
     "slice_start_sha": null,
     "completed_stages": [],
     "approved_gates": [],
@@ -1967,7 +2060,10 @@
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},
-    "worker_session_usage": {}
+    "worker_session_usage": {},
+    "worker_resume_counts": {
+      "code": 0
+    }
   },
   {
     "id": "W2b4-08",
@@ -1980,7 +2076,7 @@
     "title": "Slice 8 [Glue Verification & E2E Acceptance] Six-Area Real Play + PG16 + Monitor UI Chromium Acceptance, Zero-Dead-Island Wiring Audit & Full --tier3 Signoff",
     "status": "pending",
     "depends_on": [
-      "W2b4-07"
+      "W2b4-07b"
     ],
     "slice_spec": "CustodyDeliveryE2eSpec PostgresJdbcProjectionSpec",
     "tier2_extra_args": "",

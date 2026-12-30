@@ -683,6 +683,22 @@ results.push(
     "HYGIENE_READSIDE_HOT_QUERY_FULL_LOAD_STATE"
   )
 );
+results.push(
+  runHygieneProbe(
+    "probe-R41-unsafe-traversable-method-rejected",
+    "src/custody/BadPlanner.scala",
+    `package demo\nobject BadPlanner { def first(xs: Vector[Int]): Int = xs.head }\n`,
+    "HYGIENE_UNSAFE_TRAVERSABLE_METHOD"
+  )
+);
+results.push(
+  runHygieneProbe(
+    "probe-R41-math-max-allowed",
+    "src/custody/GoodPlanner.scala",
+    `package demo\nobject GoodPlanner { def clamp(a: Long, b: Long): Long = math.max(a, b) }\n`,
+    null
+  )
+);
 
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {
