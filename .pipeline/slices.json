@@ -2006,17 +2006,73 @@
     }
   },
   {
-    "id": "W2b4-07b",
+    "id": "W2b4-07b1",
     "slice_kind": "infra",
     "profile": "scala-persistence",
     "stages": [
       "code",
       "harden"
     ],
-    "title": "Slice 7b [Glue 4b · ADT Coordinator & Full-Stack Bootstrap] Explicit BatchLifecycle/TransferPhase ADT CustodyDeliveryCoordinator & CustodyDeliveryBootstrap End-to-End Wiring (Zero Scope Relaxation, 88/88 TCKs)",
+    "title": "Slice 7b1 [Glue 4b1 · Core Coordinator & Full-Stack Bootstrap] Explicit BatchStage/TransferPhase ADT Core Coordinator (Direct/Buffered Transport, GracefulStop Unload, HostPull/Redispatch, Terminal Exit & VerificationHold) + CustodyDeliveryBootstrap Wiring (Zero Scope Relaxation, 88/88 TCKs)",
     "status": "pending",
     "depends_on": [
       "W2b4-07a"
+    ],
+    "slice_spec": "CustodyDelivery*Spec Custody*Spec Equipment*Spec Lot*Spec",
+    "tier2_extra_args": "",
+    "reqs": [
+      "REQ-1.2",
+      "REQ-3.2",
+      "REQ-4.1",
+      "REQ-5.5"
+    ],
+    "anti_regression": [
+      "F-01",
+      "F-05",
+      "F-10",
+      "R-01",
+      "R-06",
+      "R-10",
+      "R-15",
+      "R-17",
+      "R-21",
+      "R-22",
+      "R-26",
+      "R-27",
+      "R-34"
+    ],
+    "ears_files": [],
+    "target_files": [
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinator.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryState.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryBootstrap.scala",
+      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinatorSpec.scala"
+    ],
+    "ears_focus": "Core full-stack runtime orchestration slice built on W2b4-07a with ZERO --tck-scope relaxation (88/88 locked TCKs wired): wire CustodyDeliveryBootstrap (8-Protobuf check, watched rollback with stoppedPromise, originalLotId parity) + Core CustodyDeliveryCoordinator (SubmitEntryBatch, HostPull/Prepare/Start/Redispatch, Direct & Buffered multi-area DeliveryTransfer + diversion, GracefulStop unload, StagedDrain, Terminal Exit, Rework loop, VerificationHold, real-time ReadSideFold I-11 parity). Explicitly defers Breakpoint-parked staging, ForkDispatch side-branches, and CustodyReBatch Saga orchestration to W2b4-07b2 (failing closed explicitly if encountered in 07b1).",
+    "slice_start_sha": null,
+    "completed_stages": [],
+    "approved_gates": [],
+    "pending_human_gate": null,
+    "retro_report": null,
+    "round_feedback_count": 0,
+    "last_commit": null,
+    "blocked_reason": null,
+    "human_signoff_log": [],
+    "worker_sessions": {},
+    "worker_session_usage": {}
+  },
+  {
+    "id": "W2b4-07b2",
+    "slice_kind": "infra",
+    "profile": "scala-persistence",
+    "stages": [
+      "code",
+      "harden"
+    ],
+    "title": "Slice 7b2 [Glue 4b2 · Breakpoint, ForkDispatch & CustodyReBatch Orchestration] Atomic Breakpoint/C-10 Parking & Early-Release Staging, ForkDispatch Side-Branches & CustodyReBatch Saga + ReBatchLineageLedger Mixed-Outcome Settlement",
+    "status": "pending",
+    "depends_on": [
+      "W2b4-07b1"
     ],
     "slice_spec": "CustodyDelivery*Spec Custody*Spec Equipment*Spec Lot*Spec",
     "tier2_extra_args": "",
@@ -2044,12 +2100,12 @@
     ],
     "ears_files": [],
     "target_files": [
-      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinator.scala",
-      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryState.scala",
-      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryBootstrap.scala",
-      "src/test/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryCoordinatorSpec.scala"
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryForkOps.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryReBatchLedger.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryReBatchLauncher.scala",
+      "src/main/scala/net/imadz/monarch/persistence/custody/CustodyDeliveryWorkflow.scala"
     ],
-    "ears_focus": "Dedicated full-stack runtime orchestration slice built on W2b4-07a with ZERO --tck-scope relaxation (88/88 locked TCKs wired): wire explicit single-source BatchLifecycle/TransferPhase ADT CustodyDeliveryCoordinator + pure ReBatchLineageLedger + CustodyDeliveryBootstrap to replace all no-op LotCallbacks/EquipmentHostCallbacks and manual demo scripts; verify real-time ReadSideFold I-11 parity, idempotent outbox redelivery, watched actor rollback, and zero dead islands.",
+    "ears_focus": "Incremental orchestration slice built on committed W2b4-07b1: add atomic Breakpoint/stepToNextOutcome/C-10 parking & early-release staging (PendingHopExpectation keyed by FeedbackId + atomic transition, supporting same-ProcessBatchId next-hop routes), ForkDispatch TopologyEdgeRequest.Split & conservation-free side-branches (fail-closed collision guard), and CustodyReBatch Saga + ReBatchLineageLedger mixed-outcome settlement (strict cross-WorkOrder/cross-Lot/OriginalLotId source ownership & active reBatchLedger.groups collision guards).",
     "slice_start_sha": null,
     "completed_stages": [],
     "approved_gates": [],
@@ -2060,10 +2116,7 @@
     "blocked_reason": null,
     "human_signoff_log": [],
     "worker_sessions": {},
-    "worker_session_usage": {},
-    "worker_resume_counts": {
-      "code": 0
-    }
+    "worker_session_usage": {}
   },
   {
     "id": "W2b4-08",
@@ -2076,7 +2129,7 @@
     "title": "Slice 8 [Glue Verification & E2E Acceptance] Six-Area Real Play + PG16 + Monitor UI Chromium Acceptance, Zero-Dead-Island Wiring Audit & Full --tier3 Signoff",
     "status": "pending",
     "depends_on": [
-      "W2b4-07b"
+      "W2b4-07b2"
     ],
     "slice_spec": "CustodyDeliveryE2eSpec PostgresJdbcProjectionSpec",
     "tier2_extra_args": "",
