@@ -649,8 +649,10 @@ final class CustodyDeliveryExecutorUnitSpec
       // Binding-parity fail-closed perturbation table across host/pool/area-input (Finding #4, R-36)
       emptyExec.acquire(acqReq.copy(sourceLocation = CustodyLocationRef("host:wrong:eq"))).futureValue shouldBe
         ConveyanceAcquireResult.AcquireFault(CustodyDeliveryRejectCodes.ConveyanceBindingMismatch)
+      // Next-hop RouteEdge.convert legitimately mints a new destination ProcessBatchId while FromEquipmentHost
+      // carries the completed source batch ID; blank sourceProcessBatchId MUST still fail closed.
       emptyExec.acquire(acqReq.copy(processBatchId = ProcessBatchId("pb-other"))).futureValue shouldBe
-        ConveyanceAcquireResult.AcquireFault(CustodyDeliveryRejectCodes.ConveyanceBindingMismatch)
+        ConveyanceAcquireResult.AcquireFault(CustodyDeliveryRejectCodes.UnknownHost)
       new ActorBackedConveyanceExecutor[WholeBatchInput[String], String](
         hostSrc.copy(sourceProcessBatchId = ProcessBatchId("   ")),
         new AtomicReference(poolDst),
@@ -659,7 +661,7 @@ final class CustodyDeliveryExecutorUnitSpec
         Map.empty,
         200.millis,
         () => baseEpochMs
-      ).acquire(acqReq.copy(processBatchId = ProcessBatchId("   "))).futureValue shouldBe
+      ).acquire(acqReq).futureValue shouldBe
         ConveyanceAcquireResult.AcquireFault(CustodyDeliveryRejectCodes.ConveyanceBindingMismatch)
       emptyExec
         .deposit(areaDepReq.copy(destLocation = CustodyDeliveryPlanner.areaInputLocationRef(areaA)))
@@ -671,6 +673,11 @@ final class CustodyDeliveryExecutorUnitSpec
         ),
         areaDst.copy(
           registration = reg.copy(processBatch = reg.processBatch.copy(processBatchId = ProcessBatchId("pb-other")))
+        ),
+        areaDst.copy(
+          registration = reg.copy(
+            processBatch = reg.processBatch.copy(input = sampleInput(ProcessBatchId("   "), 10L, 1000L))
+          )
         ),
         areaDst.copy(
           registration = reg.copy(

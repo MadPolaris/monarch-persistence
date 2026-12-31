@@ -300,7 +300,7 @@ private[custody] final class ActorBackedConveyanceExecutor[In <: BatchInputShape
       src.equipmentAreaBatchId.value.trim.nonEmpty &&
       src.taskRunEpoch > 0L &&
       src.leaseExpiresAtMillis > 0L &&
-      src.sourceProcessBatchId == request.processBatchId &&
+      src.sourceProcessBatchId.value.trim.nonEmpty &&
       request.sourceLocation == CustodyDeliveryPlanner.hostLocationRef(src.areaId, src.equipmentId)
 
   private def matchesPoolSourceRequest(
